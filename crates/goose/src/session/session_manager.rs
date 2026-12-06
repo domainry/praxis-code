@@ -1,11 +1,10 @@
-use crate::agents::Container;
 use crate::config::extensions::get_enabled_extensions_with_config;
 use crate::config::paths::Paths;
 use crate::config::Config;
 use crate::config::ExtensionConfig;
 use crate::config::GooseMode;
 use crate::conversation::message::{
-    ActionRequiredData, Message, MessageContent, MessageMetadata, MessageUsage, TokenState,
+    ActionRequiredData, Message, MessageContent, MessageUsage, TokenState,
 };
 use crate::conversation::Conversation;
 use crate::providers::base::CostSource;
@@ -27,17 +26,17 @@ use oi_kit_providers::model::ModelConfig;
 use rmcp::model::Role;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
-use sqlx::{AssertSqlSafe, Pool, Sqlite};
+#[cfg(test)]
+use sqlx::Pool;
+use sqlx::{AssertSqlSafe, Sqlite};
 use std::collections::HashMap;
+#[cfg(test)]
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
-use tracing::{info, warn};
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 18;
-pub const SESSIONS_FOLDER: &str = "sessions";
-pub const DB_NAME: &str = "sessions.db";
+pub use super::model::{Session, SessionType, LOCAL_WORKSPACE_ID};
+pub use super::repository::{SessionStorage, DB_NAME, SESSIONS_FOLDER, WORKSPACE_ID_ENV};
 const MILLISECOND_TIMESTAMP_THRESHOLD: i64 = 10_000_000_000;
 const SESSION_COUNT_BATCH_SIZE: usize = 900;
 
@@ -51,102 +50,8 @@ pub enum SessionCreationError {
     },
 }
 
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    Serialize,
-    Deserialize,
-    PartialEq,
-    Eq,
-    Default,
-    strum::Display,
-    strum::EnumString,
-)]
-#[serde(rename_all = "snake_case")]
-#[strum(serialize_all = "snake_case")]
-pub enum SessionType {
-    #[default]
-    User,
-    Scheduled,
-    SubAgent,
-    Hidden,
-    Terminal,
-    Gateway,
-    Acp,
-}
-
 static SESSION_STORAGE: LazyLock<Arc<SessionStorage>> =
     LazyLock::new(|| Arc::new(SessionStorage::new(Paths::data_dir())));
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Session {
-    pub id: String,
-    pub working_dir: PathBuf,
-    #[serde(alias = "description")]
-    pub name: String,
-    #[serde(default)]
-    pub user_set_name: bool,
-    #[serde(default)]
-    pub session_type: SessionType,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
-    pub extension_data: ExtensionData,
-    #[serde(default)]
-    pub usage: Usage,
-    #[serde(default)]
-    pub accumulated_usage: Usage,
-    pub accumulated_cost: Option<f64>,
-    pub schedule_id: Option<String>,
-    pub recipe: Option<Recipe>,
-    pub user_recipe_values: Option<HashMap<String, String>>,
-    pub conversation: Option<Conversation>,
-    pub message_count: usize,
-    #[serde(default)]
-    pub last_message_at: Option<DateTime<Utc>>,
-    pub provider_name: Option<String>,
-    pub model_config: Option<ModelConfig>,
-    #[serde(default)]
-    pub goose_mode: GooseMode,
-    #[serde(default)]
-    pub archived_at: Option<DateTime<Utc>>,
-    #[serde(default)]
-    pub project_id: Option<String>,
-    #[serde(default)]
-    pub parent_session_id: Option<String>,
-    #[serde(default)]
-    pub last_message_snippet: Option<String>,
-    #[serde(default)]
-    pub system_prompt_override: Option<String>,
-    #[serde(default)]
-    pub system_prompt_extras: IndexMap<String, String>,
-    #[serde(default)]
-    pub container: Option<Container>,
-}
-
-impl From<&Session> for TokenState {
-    fn from(session: &Session) -> Self {
-        Self {
-            input_tokens: session.usage.input_tokens.unwrap_or(0),
-            output_tokens: session.usage.output_tokens.unwrap_or(0),
-            total_tokens: session.usage.total_tokens.unwrap_or(0),
-            cache_read_tokens: session.usage.cache_read_input_tokens.unwrap_or(0),
-            cache_write_tokens: session.usage.cache_write_input_tokens.unwrap_or(0),
-            accumulated_input_tokens: session.accumulated_usage.input_tokens.unwrap_or(0),
-            accumulated_output_tokens: session.accumulated_usage.output_tokens.unwrap_or(0),
-            accumulated_total_tokens: session.accumulated_usage.total_tokens.unwrap_or(0),
-            accumulated_cache_read_tokens: session
-                .accumulated_usage
-                .cache_read_input_tokens
-                .unwrap_or(0),
-            accumulated_cache_write_tokens: session
-                .accumulated_usage
-                .cache_write_input_tokens
-                .unwrap_or(0),
-            accumulated_cost: session.accumulated_cost,
-        }
-    }
-}
 
 pub fn token_state_from_session_and_totals(
     session: &Session,
@@ -196,7 +101,6 @@ pub struct SessionUpdateBuilder<'a> {
     parent_session_id: Option<Option<String>>,
     system_prompt_override: Option<Option<String>>,
     system_prompt_extras: Option<IndexMap<String, String>>,
-    container: Option<Option<Container>>,
 }
 
 #[derive(Serialize, Debug)]
@@ -236,7 +140,6 @@ impl<'a> SessionUpdateBuilder<'a> {
             parent_session_id: None,
             system_prompt_override: None,
             system_prompt_extras: None,
-            container: None,
         }
     }
 
@@ -354,11 +257,6 @@ impl<'a> SessionUpdateBuilder<'a> {
         self.system_prompt_extras = Some(system_prompt_extras);
         self
     }
-
-    pub fn container(mut self, container: Option<Container>) -> Self {
-        self.container = Some(container);
-        self
-    }
 }
 
 pub struct SessionManager {
@@ -446,6 +344,15 @@ impl SessionManager {
     pub fn new(data_dir: PathBuf) -> Self {
         Self {
             storage: Arc::new(SessionStorage::new(data_dir)),
+        }
+    }
+
+    pub fn new_for_workspace(
+        data_dir: PathBuf,
+        workspace_id: domainry_code_protocol::WorkspaceId,
+    ) -> Self {
+        Self {
+            storage: Arc::new(SessionStorage::new_for_workspace(data_dir, workspace_id)),
         }
     }
 
@@ -848,12 +755,6 @@ impl SessionManager {
     }
 }
 
-pub struct SessionStorage {
-    pool: tokio::sync::OnceCell<Pool<Sqlite>>,
-    session_dir: PathBuf,
-    action_required: Arc<crate::action_required_manager::ActionRequiredManager>,
-}
-
 pub(crate) fn role_to_string(role: &Role) -> &'static str {
     match role {
         Role::User => "user",
@@ -882,47 +783,6 @@ fn user_visible_message_sql(column: &str) -> String {
 
 fn session_sort_at(session: &Session) -> DateTime<Utc> {
     session.last_message_at.unwrap_or(session.updated_at)
-}
-
-impl Default for Session {
-    fn default() -> Self {
-        Self {
-            id: String::new(),
-            working_dir: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
-            name: String::new(),
-            user_set_name: false,
-            session_type: SessionType::default(),
-            created_at: Default::default(),
-            updated_at: Default::default(),
-            extension_data: ExtensionData::default(),
-            usage: Usage::default(),
-            accumulated_usage: Usage::default(),
-            accumulated_cost: None,
-            schedule_id: None,
-            recipe: None,
-            user_recipe_values: None,
-            conversation: None,
-            message_count: 0,
-            last_message_at: None,
-            provider_name: None,
-            model_config: None,
-            goose_mode: GooseMode::default(),
-            archived_at: None,
-            project_id: None,
-            parent_session_id: None,
-            last_message_snippet: None,
-            system_prompt_override: None,
-            system_prompt_extras: IndexMap::new(),
-            container: None,
-        }
-    }
-}
-
-impl Session {
-    pub fn without_messages(mut self) -> Self {
-        self.conversation = None;
-        self
-    }
 }
 
 fn deserialize_session_model_config(
@@ -987,6 +847,7 @@ impl sqlx::FromRow<'_, sqlx::sqlite::SqliteRow> for Session {
 
         Ok(Session {
             id: row.try_get("id")?,
+            workspace_id: domainry_code_protocol::WorkspaceId(row.try_get("workspace_id")?),
             working_dir: PathBuf::from(row.try_get::<String, _>("working_dir")?),
             name,
             user_set_name,
@@ -1040,9 +901,6 @@ impl sqlx::FromRow<'_, sqlx::sqlite::SqliteRow> for Session {
                 .transpose()
                 .map_err(|e| sqlx::Error::Decode(Box::new(e)))?
                 .unwrap_or_default(),
-            container: row
-                .try_get::<Option<String>, _>("container_id")?
-                .map(Container::new),
         })
     }
 }
@@ -1085,755 +943,6 @@ async fn insert_usage_ledger_row(
 }
 
 impl SessionStorage {
-    fn create_pool(path: &Path, pool_options: SqlitePoolOptions) -> Pool<Sqlite> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).expect("Failed to create session database directory");
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
-                    .expect("Failed to secure session database directory");
-            }
-        }
-
-        let options = SqliteConnectOptions::new()
-            .filename(path)
-            .create_if_missing(true)
-            .foreign_keys(true)
-            .busy_timeout(std::time::Duration::from_secs(30))
-            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal);
-
-        pool_options.connect_lazy_with(options)
-    }
-
-    pub fn new(data_dir: PathBuf) -> Self {
-        let session_dir = data_dir.join(SESSIONS_FOLDER);
-        Self {
-            pool: tokio::sync::OnceCell::new(),
-            session_dir,
-            action_required: Arc::new(crate::action_required_manager::ActionRequiredManager::new()),
-        }
-    }
-
-    pub(crate) async fn pool(&self) -> Result<&Pool<Sqlite>> {
-        self.pool
-            .get_or_try_init(|| async {
-                let db_path = self.session_dir.join(DB_NAME);
-                // Bootstrap connections must never enter the application pool with
-                // schema metadata cached before migrations finished.
-                let bootstrap = Self::create_pool(&db_path, SqlitePoolOptions::new().max_connections(1));
-                let schema_exists = sqlx::query_scalar::<_, bool>(
-                    r#"SELECT EXISTS (SELECT name FROM sqlite_master WHERE type='table' AND name='schema_version')"#,
-                )
-                .fetch_one(&bootstrap)
-                .await?;
-
-                if schema_exists {
-                    Self::run_migrations(&bootstrap).await?;
-                } else {
-                    Self::create_schema(&bootstrap).await?;
-                    if let Err(e) = Self::import_legacy(&bootstrap, &self.session_dir).await {
-                        warn!("Failed to import some legacy sessions: {}", e);
-                    }
-                }
-                bootstrap.close().await;
-                Ok::<_, anyhow::Error>(Self::create_pool(&db_path, SqlitePoolOptions::new()))
-            })
-            .await
-    }
-
-    async fn create_schema(pool: &Pool<Sqlite>) -> Result<()> {
-        // Run schema creation under `BEGIN IMMEDIATE` so SQLite serializes
-        // writers across processes. Combined with `IF NOT EXISTS` on every
-        // DDL statement and `INSERT OR IGNORE` on the bootstrap version
-        // row, this makes init safe under concurrent first-run startup —
-        // the previous flow:
-        //
-        //   SELECT EXISTS('schema_version') → false
-        //   CREATE TABLE schema_version (...)
-        //
-        // raced when two processes both saw "doesn't exist" and the
-        // second one's CREATE TABLE failed with `table already exists`,
-        // which surfaced to callers as "Could not create session".
-        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-
-        sqlx::query(
-            r#"
-            CREATE TABLE IF NOT EXISTS schema_version (
-                version INTEGER PRIMARY KEY,
-                applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )
-        "#,
-        )
-        .execute(&mut *tx)
-        .await?;
-
-        sqlx::query("INSERT OR IGNORE INTO schema_version (version) VALUES (?)")
-            .bind(CURRENT_SCHEMA_VERSION)
-            .execute(&mut *tx)
-            .await?;
-
-        sqlx::query(
-            r#"
-            CREATE TABLE IF NOT EXISTS sessions (
-                id TEXT PRIMARY KEY,
-                name TEXT NOT NULL DEFAULT '',
-                description TEXT NOT NULL DEFAULT '',
-                user_set_name BOOLEAN DEFAULT FALSE,
-                session_type TEXT NOT NULL DEFAULT 'user',
-                working_dir TEXT NOT NULL,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                extension_data TEXT DEFAULT '{}',
-                total_tokens INTEGER,
-                input_tokens INTEGER,
-                output_tokens INTEGER,
-                cache_read_tokens INTEGER,
-                cache_write_tokens INTEGER,
-                accumulated_total_tokens INTEGER,
-                accumulated_input_tokens INTEGER,
-                accumulated_output_tokens INTEGER,
-                accumulated_cache_read_tokens INTEGER,
-                accumulated_cache_write_tokens INTEGER,
-                accumulated_cost REAL,
-                schedule_id TEXT,
-                recipe_json TEXT,
-                user_recipe_values_json TEXT,
-                provider_name TEXT,
-                model_config_json TEXT,
-                goose_mode TEXT NOT NULL DEFAULT 'auto',
-                archived_at TIMESTAMP,
-                project_id TEXT,
-                parent_session_id TEXT,
-                system_prompt_override TEXT,
-                system_prompt_extras_json TEXT,
-                container_id TEXT
-            )
-        "#,
-        )
-        .execute(&mut *tx)
-        .await?;
-
-        sqlx::query(
-            r#"
-            CREATE TABLE IF NOT EXISTS messages (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                message_id TEXT,
-                session_id TEXT NOT NULL REFERENCES sessions(id),
-                role TEXT NOT NULL,
-                content_json TEXT NOT NULL,
-                created_timestamp INTEGER NOT NULL,
-                timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                tokens INTEGER,
-                metadata_json TEXT
-            )
-        "#,
-        )
-        .execute(&mut *tx)
-        .await?;
-
-        sqlx::query(
-            r#"
-            CREATE TABLE IF NOT EXISTS usage_ledger (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-                created_timestamp INTEGER NOT NULL,
-                model TEXT,
-                input_tokens INTEGER,
-                output_tokens INTEGER,
-                total_tokens INTEGER,
-                cache_read_tokens INTEGER,
-                cache_write_tokens INTEGER,
-                cost REAL,
-                cost_source TEXT,
-                is_compaction INTEGER DEFAULT 0
-            )
-        "#,
-        )
-        .execute(&mut *tx)
-        .await?;
-
-        sqlx::query("CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id)")
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("CREATE INDEX IF NOT EXISTS idx_messages_timestamp ON messages(timestamp)")
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("CREATE INDEX IF NOT EXISTS idx_messages_message_id ON messages(message_id)")
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query(
-            "CREATE INDEX IF NOT EXISTS idx_messages_session_created ON messages(session_id, created_timestamp, id)",
-        )
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query("CREATE INDEX IF NOT EXISTS idx_sessions_updated ON sessions(updated_at DESC)")
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("CREATE INDEX IF NOT EXISTS idx_sessions_type ON sessions(session_type)")
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query(
-            "CREATE INDEX IF NOT EXISTS idx_sessions_parent ON sessions(parent_session_id)",
-        )
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query(
-            "CREATE INDEX IF NOT EXISTS idx_usage_ledger_session ON usage_ledger(session_id)",
-        )
-        .execute(&mut *tx)
-        .await?;
-        Self::create_session_tags_table(&mut tx).await?;
-
-        // Create the inventory tables inside the same transaction so that a
-        // second SessionStorage opening the same DB file never observes a
-        // committed schema_version (and thus takes the migration path) while
-        // the inventory tables don't yet exist — which raced as
-        // `no such table: provider_inventory_entries`.
-        crate::providers::inventory::create_tables(&mut tx).await?;
-
-        tx.commit().await?;
-
-        Ok(())
-    }
-
-    async fn import_legacy(pool: &Pool<Sqlite>, session_dir: &PathBuf) -> Result<()> {
-        use crate::session::legacy;
-
-        let sessions = match legacy::list_sessions(session_dir) {
-            Ok(sessions) => sessions,
-            Err(_) => {
-                warn!("No legacy sessions found to import");
-                return Ok(());
-            }
-        };
-
-        if sessions.is_empty() {
-            return Ok(());
-        }
-
-        let mut imported_count = 0;
-        let mut failed_count = 0;
-
-        for (session_name, session_path) in sessions {
-            match legacy::load_session(&session_name, &session_path) {
-                Ok(session) => match Self::import_legacy_session(pool, &session).await {
-                    Ok(_) => {
-                        imported_count += 1;
-                        info!("  ✓ Imported: {}", session_name);
-                    }
-                    Err(e) => {
-                        failed_count += 1;
-                        info!("  ✗ Failed to import {}: {}", session_name, e);
-                    }
-                },
-                Err(e) => {
-                    failed_count += 1;
-                    info!("  ✗ Failed to load {}: {}", session_name, e);
-                }
-            }
-        }
-
-        info!(
-            "Import complete: {} successful, {} failed",
-            imported_count, failed_count
-        );
-        Ok(())
-    }
-
-    async fn import_legacy_session(pool: &Pool<Sqlite>, session: &Session) -> Result<()> {
-        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-
-        let recipe_json = match &session.recipe {
-            Some(recipe) => Some(serde_json::to_string(&strip_unreferenced_parameters(
-                recipe.clone(),
-            ))?),
-            None => None,
-        };
-
-        let user_recipe_values_json = match &session.user_recipe_values {
-            Some(user_recipe_values) => Some(serde_json::to_string(user_recipe_values)?),
-            None => None,
-        };
-
-        let model_config_json = match &session.model_config {
-            Some(model_config) => Some(serde_json::to_string(model_config)?),
-            None => None,
-        };
-
-        sqlx::query(
-            r#"
-        INSERT INTO sessions (
-            id, name, user_set_name, session_type, working_dir, created_at, updated_at, extension_data,
-            total_tokens, input_tokens, output_tokens,
-            cache_read_tokens, cache_write_tokens,
-            accumulated_total_tokens, accumulated_input_tokens, accumulated_output_tokens,
-            accumulated_cache_read_tokens, accumulated_cache_write_tokens,
-            accumulated_cost,
-            schedule_id, recipe_json, user_recipe_values_json,
-            provider_name, model_config_json, goose_mode
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        "#,
-        )
-        .bind(&session.id)
-        .bind(&session.name)
-        .bind(session.user_set_name)
-        .bind(session.session_type.to_string())
-        .bind(&*session.working_dir.to_string_lossy())
-        .bind(session.created_at)
-        .bind(session.updated_at)
-        .bind(serde_json::to_string(&session.extension_data)?)
-        .bind(session.usage.total_tokens)
-        .bind(session.usage.input_tokens)
-        .bind(session.usage.output_tokens)
-        .bind(session.usage.cache_read_input_tokens)
-        .bind(session.usage.cache_write_input_tokens)
-        .bind(session.accumulated_usage.total_tokens)
-        .bind(session.accumulated_usage.input_tokens)
-        .bind(session.accumulated_usage.output_tokens)
-        .bind(session.accumulated_usage.cache_read_input_tokens)
-        .bind(session.accumulated_usage.cache_write_input_tokens)
-        .bind(session.accumulated_cost)
-        .bind(&session.schedule_id)
-        .bind(recipe_json)
-        .bind(user_recipe_values_json)
-        .bind(&session.provider_name)
-        .bind(model_config_json)
-        .bind(session.goose_mode.to_string())
-        .execute(&mut *tx)
-        .await?;
-
-        tx.commit().await?;
-
-        if let Some(conversation) = &session.conversation {
-            Self::replace_conversation_inner(pool, &session.id, conversation).await?;
-        }
-        Ok(())
-    }
-
-    async fn run_migrations(pool: &Pool<Sqlite>) -> Result<()> {
-        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-
-        let current_version = Self::get_schema_version(&mut tx).await?;
-
-        if current_version < CURRENT_SCHEMA_VERSION {
-            info!(
-                "Running database migrations from v{} to v{}...",
-                current_version, CURRENT_SCHEMA_VERSION
-            );
-
-            for version in (current_version + 1)..=CURRENT_SCHEMA_VERSION {
-                info!("  Applying migration v{}...", version);
-                Self::apply_migration(&mut tx, version).await?;
-                Self::update_schema_version(&mut tx, version).await?;
-                info!("  ✓ Migration v{} complete", version);
-            }
-
-            info!("All migrations complete");
-        }
-
-        tx.commit().await?;
-        Ok(())
-    }
-
-    async fn get_schema_version(tx: &mut sqlx::Transaction<'_, Sqlite>) -> Result<i32> {
-        let table_exists = sqlx::query_scalar::<_, bool>(
-            r#"
-            SELECT EXISTS (
-                SELECT name FROM sqlite_master
-                WHERE type='table' AND name='schema_version'
-            )
-        "#,
-        )
-        .fetch_one(&mut **tx)
-        .await?;
-
-        if !table_exists {
-            return Ok(0);
-        }
-
-        let version = sqlx::query_scalar::<_, i32>("SELECT MAX(version) FROM schema_version")
-            .fetch_one(&mut **tx)
-            .await?;
-
-        Ok(version)
-    }
-
-    async fn update_schema_version(
-        tx: &mut sqlx::Transaction<'_, Sqlite>,
-        version: i32,
-    ) -> Result<()> {
-        sqlx::query("INSERT INTO schema_version (version) VALUES (?)")
-            .bind(version)
-            .execute(&mut **tx)
-            .await?;
-        Ok(())
-    }
-
-    #[allow(clippy::too_many_lines)]
-    async fn apply_migration(tx: &mut sqlx::Transaction<'_, Sqlite>, version: i32) -> Result<()> {
-        match version {
-            1 => {
-                sqlx::query(
-                    r#"
-                    CREATE TABLE IF NOT EXISTS schema_version (
-                        version INTEGER PRIMARY KEY,
-                        applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                    )
-                "#,
-                )
-                .execute(&mut **tx)
-                .await?;
-            }
-            2 => {
-                sqlx::query(
-                    r#"
-                    ALTER TABLE sessions ADD COLUMN user_recipe_values_json TEXT
-                "#,
-                )
-                .execute(&mut **tx)
-                .await?;
-            }
-            3 => {
-                sqlx::query(
-                    r#"
-                    ALTER TABLE messages ADD COLUMN metadata_json TEXT
-                "#,
-                )
-                .execute(&mut **tx)
-                .await?;
-            }
-            4 => {
-                sqlx::query(
-                    r#"
-                    ALTER TABLE sessions ADD COLUMN name TEXT DEFAULT ''
-                "#,
-                )
-                .execute(&mut **tx)
-                .await?;
-
-                sqlx::query(
-                    r#"
-                    ALTER TABLE sessions ADD COLUMN user_set_name BOOLEAN DEFAULT FALSE
-                "#,
-                )
-                .execute(&mut **tx)
-                .await?;
-            }
-            5 => {
-                sqlx::query(
-                    r#"
-                    ALTER TABLE sessions ADD COLUMN session_type TEXT NOT NULL DEFAULT 'user'
-                "#,
-                )
-                .execute(&mut **tx)
-                .await?;
-
-                sqlx::query("CREATE INDEX idx_sessions_type ON sessions(session_type)")
-                    .execute(&mut **tx)
-                    .await?;
-            }
-            6 => {
-                sqlx::query(
-                    r#"
-                    ALTER TABLE sessions ADD COLUMN provider_name TEXT
-                "#,
-                )
-                .execute(&mut **tx)
-                .await?;
-
-                sqlx::query(
-                    r#"
-                    ALTER TABLE sessions ADD COLUMN model_config_json TEXT
-                "#,
-                )
-                .execute(&mut **tx)
-                .await?;
-            }
-            7 => {
-                sqlx::query(
-                    r#"
-                    ALTER TABLE messages ADD COLUMN message_id TEXT
-                "#,
-                )
-                .execute(&mut **tx)
-                .await?;
-
-                sqlx::query(
-                    r#"
-                    UPDATE messages
-                    SET message_id = 'msg_' || session_id || '_' || id
-                "#,
-                )
-                .execute(&mut **tx)
-                .await?;
-
-                sqlx::query("CREATE INDEX idx_messages_message_id ON messages(message_id)")
-                    .execute(&mut **tx)
-                    .await?;
-            }
-            8 => {
-                sqlx::query(
-                    r#"
-                    ALTER TABLE sessions ADD COLUMN goose_mode TEXT NOT NULL DEFAULT 'auto'
-                "#,
-                )
-                .execute(&mut **tx)
-                .await?;
-            }
-            9 => {
-                sqlx::query(
-                    r#"
-                    UPDATE sessions
-                    SET session_type = 'acp'
-                    WHERE session_type = 'user'
-                      AND name = 'ACP Session'
-                      AND user_set_name = FALSE
-                "#,
-                )
-                .execute(&mut **tx)
-                .await?;
-            }
-            10 => {
-                // Check if thread_id column already exists (e.g. fresh schema)
-                let has_thread_id = sqlx::query_scalar::<_, i32>(
-                    "SELECT COUNT(*) FROM pragma_table_info('sessions') WHERE name = 'thread_id'",
-                )
-                .fetch_one(&mut **tx)
-                .await?
-                    > 0;
-                if !has_thread_id {
-                    sqlx::query("ALTER TABLE sessions ADD COLUMN thread_id TEXT")
-                        .execute(&mut **tx)
-                        .await?;
-                }
-                sqlx::query(
-                    "CREATE INDEX IF NOT EXISTS idx_sessions_thread ON sessions(thread_id)",
-                )
-                .execute(&mut **tx)
-                .await?;
-                sqlx::query(
-                    "CREATE TABLE IF NOT EXISTS threads (
-                        id TEXT PRIMARY KEY,
-                        name TEXT NOT NULL DEFAULT 'New Chat',
-                        user_set_name BOOLEAN DEFAULT FALSE,
-                        working_dir TEXT,
-                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                        archived_at TIMESTAMP,
-                        metadata_json TEXT DEFAULT '{}'
-                    )",
-                )
-                .execute(&mut **tx)
-                .await?;
-                sqlx::query(
-                    "CREATE TABLE IF NOT EXISTS thread_messages (
-                        id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        thread_id TEXT NOT NULL REFERENCES threads(id),
-                        session_id TEXT,
-                        message_id TEXT,
-                        role TEXT NOT NULL,
-                        content_json TEXT NOT NULL,
-                        created_timestamp INTEGER NOT NULL,
-                        metadata_json TEXT DEFAULT '{}'
-                    )",
-                )
-                .execute(&mut **tx)
-                .await?;
-                sqlx::query("CREATE INDEX IF NOT EXISTS idx_thread_messages_thread ON thread_messages(thread_id)")
-                    .execute(&mut **tx)
-                    .await?;
-                sqlx::query("CREATE INDEX IF NOT EXISTS idx_thread_messages_message_id ON thread_messages(message_id)")
-                    .execute(&mut **tx)
-                    .await?;
-            }
-            11 => {
-                crate::providers::inventory::create_tables(tx).await?;
-            }
-            12 => {
-                // Add archived_at, project_id columns to sessions.
-                let has_archived_at = sqlx::query_scalar::<_, i32>(
-                    "SELECT COUNT(*) FROM pragma_table_info('sessions') WHERE name = 'archived_at'",
-                )
-                .fetch_one(&mut **tx)
-                .await?
-                    > 0;
-                if !has_archived_at {
-                    sqlx::query("ALTER TABLE sessions ADD COLUMN archived_at TIMESTAMP")
-                        .execute(&mut **tx)
-                        .await?;
-                }
-
-                let has_project_id = sqlx::query_scalar::<_, i32>(
-                    "SELECT COUNT(*) FROM pragma_table_info('sessions') WHERE name = 'project_id'",
-                )
-                .fetch_one(&mut **tx)
-                .await?
-                    > 0;
-                if !has_project_id {
-                    sqlx::query("ALTER TABLE sessions ADD COLUMN project_id TEXT")
-                        .execute(&mut **tx)
-                        .await?;
-                }
-            }
-            13 => {
-                let has_accumulated_cost = sqlx::query_scalar::<_, i32>(
-                    "SELECT COUNT(*) FROM pragma_table_info('sessions') WHERE name = 'accumulated_cost'",
-                )
-                .fetch_one(&mut **tx)
-                .await?
-                    > 0;
-                if !has_accumulated_cost {
-                    sqlx::query("ALTER TABLE sessions ADD COLUMN accumulated_cost REAL")
-                        .execute(&mut **tx)
-                        .await?;
-                }
-            }
-            14 => {
-                for column in [
-                    "cache_read_tokens",
-                    "cache_write_tokens",
-                    "accumulated_cache_read_tokens",
-                    "accumulated_cache_write_tokens",
-                ] {
-                    let has_column = sqlx::query_scalar::<_, i32>(
-                        "SELECT COUNT(*) FROM pragma_table_info('sessions') WHERE name = ?",
-                    )
-                    .bind(column)
-                    .fetch_one(&mut **tx)
-                    .await?
-                        > 0;
-                    if !has_column {
-                        sqlx::query(AssertSqlSafe(format!(
-                            "ALTER TABLE sessions ADD COLUMN {column} INTEGER"
-                        )))
-                        .execute(&mut **tx)
-                        .await?;
-                    }
-                }
-            }
-            15 => {
-                let has_parent = sqlx::query_scalar::<_, i32>(
-                    "SELECT COUNT(*) FROM pragma_table_info('sessions') WHERE name = 'parent_session_id'",
-                )
-                .fetch_one(&mut **tx)
-                .await?
-                    > 0;
-                if !has_parent {
-                    sqlx::query("ALTER TABLE sessions ADD COLUMN parent_session_id TEXT")
-                        .execute(&mut **tx)
-                        .await?;
-                    sqlx::query(
-                        "CREATE INDEX IF NOT EXISTS idx_sessions_parent ON sessions(parent_session_id)",
-                    )
-                    .execute(&mut **tx)
-                    .await?;
-                }
-
-                sqlx::query(
-                    r#"
-                    CREATE TABLE IF NOT EXISTS usage_ledger (
-                        id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-                        created_timestamp INTEGER NOT NULL,
-                        model TEXT,
-                        input_tokens INTEGER,
-                        output_tokens INTEGER,
-                        total_tokens INTEGER,
-                        cache_read_tokens INTEGER,
-                        cache_write_tokens INTEGER,
-                        cost REAL,
-                        cost_source TEXT,
-                        is_compaction INTEGER DEFAULT 0
-                    )
-                    "#,
-                )
-                .execute(&mut **tx)
-                .await?;
-                sqlx::query(
-                    "CREATE INDEX IF NOT EXISTS idx_usage_ledger_session ON usage_ledger(session_id)",
-                )
-                .execute(&mut **tx)
-                .await?;
-            }
-            16 => {
-                sqlx::query(
-                    "CREATE INDEX IF NOT EXISTS idx_messages_session_created ON messages(session_id, created_timestamp, id)",
-                )
-                .execute(&mut **tx)
-                .await?;
-            }
-            17 => {
-                for column in [
-                    "system_prompt_override",
-                    "system_prompt_extras_json",
-                    "container_id",
-                ] {
-                    let has_column = sqlx::query_scalar::<_, i32>(
-                        "SELECT COUNT(*) FROM pragma_table_info('sessions') WHERE name = ?",
-                    )
-                    .bind(column)
-                    .fetch_one(&mut **tx)
-                    .await?
-                        > 0;
-                    if !has_column {
-                        sqlx::query(AssertSqlSafe(format!(
-                            "ALTER TABLE sessions ADD COLUMN {column} TEXT"
-                        )))
-                        .execute(&mut **tx)
-                        .await?;
-                    }
-                }
-            }
-            18 => {
-                Self::create_session_tags_table(tx).await?;
-            }
-            _ => {
-                anyhow::bail!("Unknown migration version: {}", version);
-            }
-        }
-
-        Ok(())
-    }
-
-    async fn create_session_tags_table(tx: &mut sqlx::Transaction<'_, Sqlite>) -> Result<()> {
-        sqlx::query(
-            r#"
-            CREATE TABLE IF NOT EXISTS session_tags (
-                session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-                key TEXT NOT NULL,
-                value TEXT NOT NULL,
-                PRIMARY KEY (session_id, key)
-            )
-        "#,
-        )
-        .execute(&mut **tx)
-        .await?;
-        sqlx::query(
-            "CREATE INDEX IF NOT EXISTS idx_session_tags_key_value ON session_tags(key, value, session_id)",
-        )
-        .execute(&mut **tx)
-        .await?;
-        Ok(())
-    }
-
-    async fn set_session_tags(&self, session_id: &str, tags: &[(String, String)]) -> Result<()> {
-        let pool = self.pool().await?;
-        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-        for (key, value) in tags {
-            sqlx::query(
-                "INSERT INTO session_tags (session_id, key, value) VALUES (?, ?, ?) ON CONFLICT(session_id, key) DO UPDATE SET value = excluded.value",
-            )
-            .bind(session_id)
-            .bind(key)
-            .bind(value)
-            .execute(&mut *tx)
-            .await?;
-        }
-        tx.commit().await?;
-        Ok(())
-    }
-
     async fn create_session(
         &self,
         id: Option<&str>,
@@ -1863,11 +972,10 @@ impl SessionStorage {
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
 
         let today = chrono::Utc::now().format("%Y%m%d").to_string();
-        // An explicit projection avoids SQLx's stale column metadata when SQLite
-        // refreshes another pooled connection's pre-migration schema during execution.
+        // Keep the returned row shape explicit across SQLite pooled connections.
         let session = sqlx::query_as(
             r#"
-                INSERT INTO sessions (id, name, user_set_name, session_type, working_dir, extension_data, goose_mode)
+                INSERT INTO sessions (id, workspace_id, name, user_set_name, session_type, working_dir, extension_data, goose_mode)
                 VALUES (
                     COALESCE(?, ? || '_' || CAST(COALESCE((
                         SELECT MAX(CAST(SUBSTR(id, 10) AS INTEGER))
@@ -1875,13 +983,14 @@ impl SessionStorage {
                         WHERE id LIKE ? || '_%'
                     ), 0) + 1 AS TEXT)),
                     ?,
+                    ?,
                     FALSE,
                     ?,
                     ?,
                     '{}',
                     ?
                 )
-                RETURNING id, working_dir, name, description, user_set_name, session_type,
+                RETURNING id, workspace_id, working_dir, name, description, user_set_name, session_type,
                           created_at, updated_at, extension_data,
                           total_tokens, input_tokens, output_tokens,
                           cache_read_tokens, cache_write_tokens,
@@ -1890,12 +999,13 @@ impl SessionStorage {
                           accumulated_cost, schedule_id, recipe_json, user_recipe_values_json,
                           provider_name, model_config_json, goose_mode,
                           archived_at, project_id, parent_session_id,
-                          system_prompt_override, system_prompt_extras_json, container_id
+                          system_prompt_override, system_prompt_extras_json
                 "#,
         )
             .bind(id)
             .bind(&today)
             .bind(&today)
+            .bind(&self.workspace_id.0)
             .bind(&name)
             .bind(session_type.to_string())
             .bind(&*working_dir.to_string_lossy())
@@ -1923,7 +1033,7 @@ impl SessionStorage {
         let pool = self.pool().await?;
         let mut session = sqlx::query_as::<_, Session>(
             r#"
-        SELECT id, working_dir, name, description, user_set_name, session_type, created_at, updated_at, extension_data,
+        SELECT id, workspace_id, working_dir, name, description, user_set_name, session_type, created_at, updated_at, extension_data,
                total_tokens, input_tokens, output_tokens,
                cache_read_tokens, cache_write_tokens,
                accumulated_total_tokens, accumulated_input_tokens, accumulated_output_tokens,
@@ -1932,7 +1042,7 @@ impl SessionStorage {
                schedule_id, recipe_json, user_recipe_values_json,
                provider_name, model_config_json, goose_mode,
                archived_at, project_id, parent_session_id,
-               system_prompt_override, system_prompt_extras_json, container_id
+               system_prompt_override, system_prompt_extras_json
         FROM sessions
         WHERE id = ?
     "#,
@@ -2020,7 +1130,6 @@ impl SessionStorage {
         add_update!(builder.parent_session_id, "parent_session_id");
         add_update!(builder.system_prompt_override, "system_prompt_override");
         add_update!(builder.system_prompt_extras, "system_prompt_extras_json");
-        add_update!(builder.container, "container_id");
 
         if updates.is_empty() {
             return Ok(());
@@ -2106,10 +1215,6 @@ impl SessionStorage {
         if let Some(system_prompt_extras) = builder.system_prompt_extras {
             q = q.bind(serde_json::to_string(&system_prompt_extras)?);
         }
-        if let Some(container) = builder.container {
-            q = q.bind(container.map(|container| container.id().to_string()));
-        }
-
         let pool = self.pool().await?;
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
         q = q.bind(&builder.session_id);
@@ -2182,193 +1287,6 @@ impl SessionStorage {
         Ok(query.execute(pool).await?.rows_affected() == 1)
     }
 
-    async fn get_conversation(&self, session_id: &str) -> Result<Conversation> {
-        let pool = self.pool().await?;
-        let rows = sqlx::query_as::<_, (String, String, i64, Option<String>, Option<String>)>(
-            // Order by created_timestamp, then by id to break ties. created_timestamp is in seconds,
-            // so messages created in the same second (e.g., tool request and response) need to
-            // maintain their insertion order via the auto-increment id.
-            "SELECT role, content_json, created_timestamp, metadata_json, message_id FROM messages WHERE session_id = ? ORDER BY created_timestamp, id",
-        )
-            .bind(session_id)
-            .fetch_all(pool)
-            .await?;
-
-        let mut messages = Vec::new();
-        for (role_str, content_json, created_timestamp, metadata_json, message_id) in
-            rows.into_iter()
-        {
-            let role = match role_str.as_str() {
-                "user" => Role::User,
-                "assistant" => Role::Assistant,
-                _ => continue,
-            };
-
-            let content = serde_json::from_str(&content_json)?;
-            let metadata = metadata_json
-                .and_then(|json| serde_json::from_str(&json).ok())
-                .unwrap_or_default();
-
-            let mut message = Message::new(role, created_timestamp, content);
-            message.metadata = metadata;
-            if let Some(id) = message_id {
-                message = message.with_id(id);
-            }
-            messages.push(message);
-        }
-
-        Ok(Conversation::new_unvalidated(messages))
-    }
-
-    async fn add_message(&self, session_id: &str, message: &Message) -> Result<()> {
-        let pool = self.pool().await?;
-        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-
-        let metadata_json = serde_json::to_string(&message.metadata)?;
-        // Messages are read back ordered by (created_timestamp, id), so one built
-        // before the messages it is appended after would sort ahead of them —
-        // operations do that whenever they prepare a reply and fill it in while a
-        // tool runs. Never move a message ahead of what is already stored.
-        let latest: Option<i64> =
-            sqlx::query_scalar("SELECT MAX(created_timestamp) FROM messages WHERE session_id = ?")
-                .bind(session_id)
-                .fetch_one(&mut *tx)
-                .await?;
-        let created = message.created.max(latest.unwrap_or(message.created));
-
-        let message_id = message
-            .id
-            .clone()
-            .unwrap_or_else(|| format!("msg_{}_{}", session_id, uuid::Uuid::new_v4()));
-
-        sqlx::query(
-            r#"
-            INSERT INTO messages (message_id, session_id, role, content_json, created_timestamp, metadata_json)
-            VALUES (?, ?, ?, ?, ?, ?)
-        "#,
-        )
-        .bind(message_id)
-        .bind(session_id)
-        .bind(role_to_string(&message.role))
-        .bind(serde_json::to_string(&message.content)?)
-        .bind(created)
-        .bind(metadata_json)
-        .execute(&mut *tx)
-        .await?;
-
-        sqlx::query("UPDATE sessions SET updated_at = datetime('now') WHERE id = ?")
-            .bind(session_id)
-            .execute(&mut *tx)
-            .await?;
-
-        tx.commit().await?;
-        Ok(())
-    }
-
-    async fn replace_conversation_inner(
-        pool: &Pool<Sqlite>,
-        session_id: &str,
-        conversation: &Conversation,
-    ) -> Result<()> {
-        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-
-        sqlx::query("DELETE FROM messages WHERE session_id = ?")
-            .bind(session_id)
-            .execute(&mut *tx)
-            .await?;
-
-        for message in conversation.messages() {
-            let metadata_json = serde_json::to_string(&message.metadata)?;
-
-            let message_id = message
-                .id
-                .clone()
-                .unwrap_or_else(|| format!("msg_{}_{}", session_id, uuid::Uuid::new_v4()));
-
-            sqlx::query(
-                r#"
-            INSERT INTO messages (message_id, session_id, role, content_json, created_timestamp, metadata_json)
-            VALUES (?, ?, ?, ?, ?, ?)
-        "#,
-            )
-            .bind(message_id)
-            .bind(session_id)
-            .bind(role_to_string(&message.role))
-            .bind(serde_json::to_string(&message.content)?)
-            .bind(message.created)
-            .bind(metadata_json)
-            .execute(&mut *tx)
-            .await?;
-        }
-
-        tx.commit().await?;
-        Ok(())
-    }
-
-    pub async fn replace_conversation(
-        &self,
-        session_id: &str,
-        conversation: &Conversation,
-    ) -> Result<()> {
-        let pool = self.pool().await?;
-        Self::replace_conversation_inner(pool, session_id, conversation).await
-    }
-
-    async fn save_compacted_conversation(
-        &self,
-        session_id: &str,
-        conversation: &Conversation,
-    ) -> Result<()> {
-        let pool = self.pool().await?;
-        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-        let mut matched_rows = HashMap::new();
-        for message in conversation.messages() {
-            let message_id = message
-                .id
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("compacted conversation message has no id"))?;
-            let stored_metadata_json = sqlx::query_as::<_, (i64, Option<String>)>(
-                "SELECT id, metadata_json FROM messages WHERE session_id = ? AND message_id = ? AND id > ? ORDER BY id LIMIT 1",
-            )
-            .bind(session_id)
-            .bind(message_id)
-            .bind(matched_rows.get(message_id).copied().unwrap_or(0))
-            .fetch_optional(&mut *tx)
-            .await?;
-            if let Some((row_id, stored_metadata_json)) = stored_metadata_json {
-                matched_rows.insert(message_id, row_id);
-                let mut metadata = stored_metadata_json
-                    .and_then(|json| serde_json::from_str::<MessageMetadata>(&json).ok())
-                    .unwrap_or_default();
-                metadata.agent_visible = message.metadata.agent_visible;
-                sqlx::query("UPDATE messages SET metadata_json = ? WHERE id = ?")
-                    .bind(serde_json::to_string(&metadata)?)
-                    .bind(row_id)
-                    .execute(&mut *tx)
-                    .await?;
-            } else {
-                sqlx::query(
-                    "INSERT INTO messages (message_id, session_id, role, content_json, created_timestamp, metadata_json) VALUES (?, ?, ?, ?, ?, ?)",
-                )
-                .bind(message_id)
-                .bind(session_id)
-                .bind(role_to_string(&message.role))
-                .bind(serde_json::to_string(&message.content)?)
-                .bind(message.created)
-                .bind(serde_json::to_string(&message.metadata)?)
-                .execute(&mut *tx)
-                .await?;
-            }
-        }
-
-        sqlx::query("UPDATE sessions SET updated_at = datetime('now') WHERE id = ?")
-            .bind(session_id)
-            .execute(&mut *tx)
-            .await?;
-        tx.commit().await?;
-        Ok(())
-    }
-
     async fn list_sessions_matching(&self, query: SessionListQuery<'_>) -> Result<Vec<Session>> {
         let filters = &query.filters;
         if matches!(filters.types, Some(types) if types.is_empty()) {
@@ -2432,7 +1350,7 @@ impl SessionStorage {
         };
         let sql = format!(
             r#"
-            SELECT s.id, s.working_dir, s.name, s.description, s.user_set_name, s.session_type, s.created_at, s.updated_at, s.extension_data,
+            SELECT s.id, s.workspace_id, s.working_dir, s.name, s.description, s.user_set_name, s.session_type, s.created_at, s.updated_at, s.extension_data,
                    s.total_tokens, s.input_tokens, s.output_tokens,
                    s.cache_read_tokens, s.cache_write_tokens,
                    s.accumulated_total_tokens, s.accumulated_input_tokens, s.accumulated_output_tokens,
@@ -2441,7 +1359,7 @@ impl SessionStorage {
                    s.schedule_id, s.recipe_json, s.user_recipe_values_json,
                    s.provider_name, s.model_config_json, s.goose_mode,
                    s.archived_at, s.project_id, s.parent_session_id,
-                   s.system_prompt_override, s.system_prompt_extras_json, s.container_id,
+                   s.system_prompt_override, s.system_prompt_extras_json,
                    page.message_count, page.last_message_timestamp, page.sort_timestamp
             FROM (
                 SELECT s.id,
@@ -2939,8 +1857,7 @@ impl SessionStorage {
         builder = builder
             .goose_mode(original_session.goose_mode)
             .system_prompt_override(original_session.system_prompt_override)
-            .system_prompt_extras(original_session.system_prompt_extras)
-            .container(original_session.container);
+            .system_prompt_extras(original_session.system_prompt_extras);
 
         builder.apply().await?;
 
@@ -3165,7 +2082,7 @@ mod tests {
     use crate::agents::{RetryConfig, SuccessCheck};
     use crate::conversation::message::{InferenceMetadata, Message, MessageContent};
     use crate::providers::base::MessageStream;
-    use oi_kit_providers::conversation::token_usage::{CostSource, ProviderUsage};
+    use oi_kit_providers::conversation::token_usage::ProviderUsage;
     use oi_kit_providers::errors::ProviderError;
     use rmcp::model::Tool;
     use tempfile::TempDir;
@@ -4696,43 +3613,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_session_tags_migration() {
-        let temp_dir = TempDir::new().unwrap();
-        let db_path = temp_dir.path().join(SESSIONS_FOLDER).join(DB_NAME);
-        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
-        let pool = SqlitePoolOptions::new()
-            .connect_with(
-                SqliteConnectOptions::new()
-                    .filename(&db_path)
-                    .create_if_missing(true),
-            )
-            .await
-            .unwrap();
-        SessionStorage::create_schema(&pool).await.unwrap();
-        sqlx::query("DROP TABLE session_tags")
-            .execute(&pool)
-            .await
-            .unwrap();
-        sqlx::query("UPDATE schema_version SET version = 17")
-            .execute(&pool)
-            .await
-            .unwrap();
-        pool.close().await;
-
-        let sm = SessionManager::new(temp_dir.path().to_path_buf());
-        let session_id =
-            create_session_for_list_with_message(&sm, "/tmp/session-list", "migrated").await;
-        sm.set_session_tags(&session_id, &tags(&[("buzz.thread", "t1")]))
-            .await
-            .unwrap();
-
-        assert_eq!(
-            list_ids_with_tags(&sm, &tags(&[("buzz.thread", "t1")])).await,
-            vec![session_id]
-        );
-    }
-
-    #[tokio::test]
     async fn test_session_list_paged_keyword_uses_or_terms() {
         let temp_dir = TempDir::new().unwrap();
         let sm = SessionManager::new(temp_dir.path().to_path_buf());
@@ -5169,7 +4049,6 @@ mod tests {
             .usage(usage)
             .accumulated_usage(accumulated_usage)
             .system_prompt_override(Some("custom prompt".to_string()))
-            .container(Some(Container::new("container-1")))
             .apply()
             .await
             .unwrap();
@@ -5217,8 +4096,6 @@ mod tests {
             Some("custom prompt")
         );
         assert_eq!(imported.system_prompt_extras["extra"], "extra text");
-        assert_eq!(imported.container, None);
-
         let conversation = imported.conversation.unwrap();
         assert_eq!(conversation.messages().len(), 2);
         assert_eq!(conversation.messages()[0].role, Role::User);
@@ -5275,7 +4152,6 @@ mod tests {
                 "secret".to_string(),
                 "/tmp/secret".to_string(),
             )])))
-            .container(Some(Container::new("container-1")))
             .apply()
             .await
             .unwrap();
@@ -5310,7 +4186,6 @@ mod tests {
         assert_eq!(recipe.title, "Shared recipe");
         assert!(recipe.retry.is_none());
         assert_eq!(imported.user_recipe_values, None);
-        assert_eq!(imported.container, None);
         assert_eq!(
             imported.conversation.unwrap().messages()[0]
                 .metadata
@@ -5328,6 +4203,7 @@ mod tests {
     async fn test_import_session_drops_approval_state() {
         const SHARED_JSON: &str = r#"{
             "id": "20260101_1",
+            "workspace_id": "workspace_shared",
             "name": "Shared chat",
             "working_dir": "/tmp/test",
             "created_at": "2026-01-01T00:00:00Z",
@@ -5513,6 +4389,7 @@ mod tests {
     async fn test_import_session_with_legacy_flat_fields() {
         const OLD_FORMAT_JSON: &str = r#"{
             "id": "20240101_1",
+            "workspace_id": "workspace_legacy",
             "description": "Old format session",
             "user_set_name": true,
             "working_dir": "/tmp/test",
@@ -5617,271 +4494,6 @@ mod tests {
 
         let reloaded = sm.get_session(&session.id, false).await.unwrap();
         assert_eq!(reloaded.goose_mode, GooseMode::default());
-    }
-
-    #[tokio::test]
-    async fn test_acp_session_migration() {
-        let temp_dir = TempDir::new().unwrap();
-        let db_path = temp_dir.path().join(SESSIONS_FOLDER).join(DB_NAME);
-
-        if let Some(parent) = db_path.parent() {
-            std::fs::create_dir_all(parent).unwrap();
-        }
-
-        let pool = SqlitePoolOptions::new()
-            .connect_with(
-                SqliteConnectOptions::new()
-                    .filename(&db_path)
-                    .create_if_missing(true),
-            )
-            .await
-            .unwrap();
-
-        SessionStorage::create_schema(&pool).await.unwrap();
-
-        // Demote the schema back to v8 to simulate a database
-        // that has never seen migration 9.
-        sqlx::query("UPDATE schema_version SET version = 8")
-            .execute(&pool)
-            .await
-            .unwrap();
-
-        sqlx::query(
-            "INSERT INTO sessions (id, name, user_set_name, session_type, working_dir, extension_data, goose_mode)
-             VALUES (?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind("user_id")
-        .bind("User Session")
-        .bind(false)
-        .bind("user")
-        .bind("/tmp")
-        .bind("{}")
-        .bind("auto")
-        .execute(&pool)
-        .await
-        .unwrap();
-
-        sqlx::query(
-            "INSERT INTO sessions (id, name, user_set_name, session_type, working_dir, extension_data, goose_mode)
-             VALUES (?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind("acp_id")
-        .bind("ACP Session")
-        .bind(false)
-        .bind("user")
-        .bind("/tmp")
-        .bind("{}")
-        .bind("auto")
-        .execute(&pool)
-        .await
-        .unwrap();
-
-        pool.close().await;
-
-        let sm = SessionManager::new(temp_dir.path().to_path_buf());
-        sm.storage().pool().await.unwrap(); // Triggers migration
-
-        let user_session = sm.storage().get_session("user_id", false).await.unwrap();
-        assert_eq!(user_session.session_type, SessionType::User);
-
-        let acp_session = sm.storage().get_session("acp_id", false).await.unwrap();
-        assert_eq!(acp_session.session_type, SessionType::Acp);
-    }
-
-    #[tokio::test]
-    async fn test_application_pool_opens_connections_after_migration() {
-        use sqlx::Row;
-
-        let temp_dir = TempDir::new().unwrap();
-        let db_path = temp_dir.path().join(SESSIONS_FOLDER).join(DB_NAME);
-        let bootstrap =
-            SessionStorage::create_pool(&db_path, SqlitePoolOptions::new().max_connections(1));
-        SessionStorage::create_schema(&bootstrap).await.unwrap();
-
-        for column in [
-            "system_prompt_override",
-            "system_prompt_extras_json",
-            "container_id",
-        ] {
-            sqlx::query(AssertSqlSafe(format!(
-                "ALTER TABLE sessions DROP COLUMN {column}"
-            )))
-            .execute(&bootstrap)
-            .await
-            .unwrap();
-        }
-        sqlx::query("UPDATE schema_version SET version = 16")
-            .execute(&bootstrap)
-            .await
-            .unwrap();
-        sqlx::query("INSERT INTO sessions (id, working_dir) VALUES ('before_migration', '/tmp')")
-            .execute(&bootstrap)
-            .await
-            .unwrap();
-
-        let storage = SessionStorage::new(temp_dir.path().to_path_buf());
-        let migration_lock = bootstrap.begin_with("BEGIN IMMEDIATE").await.unwrap();
-        let first = storage.pool();
-        tokio::pin!(first);
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(100), &mut first)
-                .await
-                .is_err()
-        );
-        assert!(storage.pool.get().is_none());
-        migration_lock.commit().await.unwrap();
-        bootstrap.close().await;
-
-        let (first, second) = tokio::join!(first, storage.pool());
-        let pool = first.unwrap();
-        assert!(std::ptr::eq(pool, second.unwrap()));
-
-        let mut connections = Vec::new();
-        for _ in 0..pool.options().get_max_connections() {
-            let mut connection = pool.acquire().await.unwrap();
-            // A wildcard deliberately exercises the SQLx stale-metadata failure
-            // independently of the explicit projection used by create_session.
-            let row = sqlx::query("SELECT * FROM sessions WHERE id = 'before_migration'")
-                .fetch_one(&mut *connection)
-                .await
-                .unwrap();
-            for column in [
-                "system_prompt_override",
-                "system_prompt_extras_json",
-                "container_id",
-            ] {
-                assert!(row.try_get::<Option<String>, _>(column).unwrap().is_none());
-            }
-            connections.push(connection);
-        }
-        drop(connections);
-
-        let session = storage
-            .create_session(
-                None,
-                temp_dir.path().to_path_buf(),
-                "After migration".to_string(),
-                SessionType::User,
-                GooseMode::default(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(session.name, "After migration");
-        assert!(session.system_prompt_override.is_none());
-        assert!(session.system_prompt_extras.is_empty());
-        assert!(session.container.is_none());
-        pool.close().await;
-    }
-
-    #[tokio::test]
-    async fn test_failed_migration_does_not_publish_application_pool() {
-        let temp_dir = TempDir::new().unwrap();
-        let db_path = temp_dir.path().join(SESSIONS_FOLDER).join(DB_NAME);
-        let bootstrap =
-            SessionStorage::create_pool(&db_path, SqlitePoolOptions::new().max_connections(1));
-        sqlx::query("CREATE TABLE schema_version (version INTEGER PRIMARY KEY)")
-            .execute(&bootstrap)
-            .await
-            .unwrap();
-        sqlx::query("INSERT INTO schema_version VALUES (16)")
-            .execute(&bootstrap)
-            .await
-            .unwrap();
-
-        let storage = SessionStorage::new(temp_dir.path().to_path_buf());
-        assert!(storage.pool().await.is_err());
-        assert!(storage.pool.get().is_none());
-        let version: i32 = sqlx::query_scalar("SELECT MAX(version) FROM schema_version")
-            .fetch_one(&bootstrap)
-            .await
-            .unwrap();
-        assert_eq!(version, 16);
-
-        SessionStorage::create_schema(&bootstrap).await.unwrap();
-        bootstrap.close().await;
-        let pool = storage.pool().await.unwrap();
-        let version: i32 = sqlx::query_scalar("SELECT MAX(version) FROM schema_version")
-            .fetch_one(pool)
-            .await
-            .unwrap();
-        assert_eq!(version, CURRENT_SCHEMA_VERSION);
-        pool.close().await;
-    }
-
-    #[tokio::test]
-    async fn test_cache_token_columns_migration_and_round_trip() {
-        let temp_dir = TempDir::new().unwrap();
-        let db_path = temp_dir.path().join(SESSIONS_FOLDER).join(DB_NAME);
-
-        if let Some(parent) = db_path.parent() {
-            std::fs::create_dir_all(parent).unwrap();
-        }
-
-        let pool = SqlitePoolOptions::new()
-            .connect_with(
-                SqliteConnectOptions::new()
-                    .filename(&db_path)
-                    .create_if_missing(true),
-            )
-            .await
-            .unwrap();
-
-        SessionStorage::create_schema(&pool).await.unwrap();
-
-        // Recreate a v13-shaped database without cache token columns.
-        for column in [
-            "cache_read_tokens",
-            "cache_write_tokens",
-            "accumulated_cache_read_tokens",
-            "accumulated_cache_write_tokens",
-        ] {
-            sqlx::query(AssertSqlSafe(format!(
-                "ALTER TABLE sessions DROP COLUMN {column}"
-            )))
-            .execute(&pool)
-            .await
-            .unwrap();
-        }
-        sqlx::query("UPDATE schema_version SET version = 13")
-            .execute(&pool)
-            .await
-            .unwrap();
-
-        sqlx::query(
-            "INSERT INTO sessions (id, name, user_set_name, session_type, working_dir, extension_data, goose_mode)
-             VALUES (?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind("cache_id")
-        .bind("Cache Session")
-        .bind(false)
-        .bind("user")
-        .bind("/tmp")
-        .bind("{}")
-        .bind("auto")
-        .execute(&pool)
-        .await
-        .unwrap();
-
-        pool.close().await;
-
-        let sm = SessionManager::new(temp_dir.path().to_path_buf());
-        sm.storage().pool().await.unwrap(); // Triggers migration
-
-        let usage =
-            Usage::new(Some(8000), Some(500), None).with_cache_tokens(Some(5000), Some(1000));
-        let accumulated_usage =
-            Usage::new(Some(24000), Some(1500), None).with_cache_tokens(Some(15000), Some(3000));
-
-        sm.update("cache_id")
-            .usage(usage)
-            .accumulated_usage(accumulated_usage)
-            .apply()
-            .await
-            .unwrap();
-
-        let loaded = sm.get_session("cache_id", false).await.unwrap();
-        assert_eq!(loaded.usage, usage);
-        assert_eq!(loaded.accumulated_usage, accumulated_usage);
     }
 
     fn message_usage(input: i64, output: i64, cost: f64, is_compaction: bool) -> MessageUsage {

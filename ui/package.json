@@ -3,7 +3,6 @@
   "workspaces": [
     "goose-acp-client",
     "goose-acp",
-    "desktop",
     "goose-binary/*"
   ],
   "scripts": {

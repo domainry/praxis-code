@@ -49,22 +49,25 @@ impl HandleDispatchFrom<Client> for AcpConnectionHandler {
                                 Ok(response) => {
                                     let session_id = response.session_id.0.to_string();
                                     responder.respond(response)?;
-                                    let session_setup =
-                                        connection.prepare_session_setup_by_id(&session_id).await;
-                                    if let Err(error) = session_setup.and_then(|(session, totals, context_limit)| {
-                                        send_session_setup_notifications(
-                                            &cx_clone,
-                                            &session,
-                                            &totals,
-                                            context_limit,
-                                            connection.supports_goose_custom_notifications(),
-                                        )
-                                    }) {
-                                        tracing::warn!(
-                                            session_id = %session_id,
-                                            error = ?error,
-                                            "Failed to send ACP session setup notifications"
-                                        );
+                                    if connection.conversation_guard.is_none() {
+                                        let session_setup = connection
+                                            .prepare_session_setup_by_id(&session_id)
+                                            .await;
+                                        if let Err(error) = session_setup.and_then(|(session, totals, context_limit)| {
+                                            send_session_setup_notifications(
+                                                &cx_clone,
+                                                &session,
+                                                &totals,
+                                                context_limit,
+                                                connection.supports_goose_custom_notifications(),
+                                            )
+                                        }) {
+                                            tracing::warn!(
+                                                session_id = %session_id,
+                                                error = ?error,
+                                                "Failed to send ACP session setup notifications"
+                                            );
+                                        }
                                     }
                                 }
                                 Err(error) => {
@@ -86,24 +89,27 @@ impl HandleDispatchFrom<Client> for AcpConnectionHandler {
                             match connection.on_load_session(&cx_clone, req).await {
                                 Ok(response) => {
                                     responder.respond(response)?;
-                                    let session_setup =
-                                        connection.prepare_session_setup_by_id(&session_id).await;
-                                    if let Err(error) = session_setup.and_then(
-                                        |(session, totals, context_limit)| {
-                                            send_session_setup_notifications(
-                                                &cx_clone,
-                                                &session,
-                                                &totals,
-                                                context_limit,
-                                                connection.supports_goose_custom_notifications(),
-                                            )
-                                        },
-                                    ) {
-                                        tracing::warn!(
-                                            session_id = %session_id,
-                                            error = ?error,
-                                            "Failed to send ACP session setup notifications"
-                                        );
+                                    if connection.conversation_guard.is_none() {
+                                        let session_setup = connection
+                                            .prepare_session_setup_by_id(&session_id)
+                                            .await;
+                                        if let Err(error) = session_setup.and_then(
+                                            |(session, totals, context_limit)| {
+                                                send_session_setup_notifications(
+                                                    &cx_clone,
+                                                    &session,
+                                                    &totals,
+                                                    context_limit,
+                                                    connection.supports_goose_custom_notifications(),
+                                                )
+                                            },
+                                        ) {
+                                            tracing::warn!(
+                                                session_id = %session_id,
+                                                error = ?error,
+                                                "Failed to send ACP session setup notifications"
+                                            );
+                                        }
                                     }
                                 }
                                 Err(e) => {

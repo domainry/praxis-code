@@ -1,4 +1,5 @@
 mod common;
+mod domainry_workspace;
 mod handoff;
 #[cfg(feature = "acp-http")]
 mod mcp_app_proxy;
@@ -12,8 +13,10 @@ pub mod transport;
 
 pub use common::{map_permission_response, PermissionDecision};
 pub use goose_acp_types::{custom_notifications, custom_requests};
+pub(crate) use provider::resolve_acp_command;
 pub use provider::{
-    extension_configs_to_mcp_servers, AcpProvider, AcpProviderConfig, ACP_CURRENT_MODEL,
+    extension_configs_to_mcp_servers, AcpAuthentication, AcpProvider, AcpProviderConfig,
+    ACP_CURRENT_MODEL,
 };
 
 /// `data.reason` on a prompt error raised because the agent's account is out of credits.

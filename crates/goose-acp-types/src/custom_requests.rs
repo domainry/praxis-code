@@ -229,6 +229,10 @@ pub struct SteerSessionRequest {
     #[serde(default)]
     pub prompt: Vec<ContentBlock>,
     pub expected_run_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_context: Option<String>,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize, JsonSchema, JsonRpcResponse)]
@@ -840,6 +844,87 @@ pub struct GetSessionInfoRequest {
 #[serde(rename_all = "camelCase")]
 pub struct GetSessionInfoResponse {
     pub session: SessionInfo,
+}
+
+/// Return Runtime-observed delivery evidence for the latest terminal Run in a Session.
+#[derive(Debug, Default, Clone, Serialize, Deserialize, JsonSchema, JsonRpcRequest)]
+#[request(
+    method = "_domainry/code/delivery-evidence",
+    response = GetDeliveryEvidenceResponse
+)]
+#[serde(rename_all = "camelCase")]
+pub struct GetDeliveryEvidenceRequest {
+    pub session_id: String,
+    pub expected_run_id: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryEvidenceRunStatus {
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryEvidenceVerificationStatus {
+    Verified,
+    NotVerified,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DeliveryEvidenceRepository {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
+    pub clean: bool,
+    pub observed_change_count: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DeliveryEvidencePullRequest {
+    pub number: u64,
+    pub title: String,
+    pub state: String,
+    pub url: String,
+    pub is_draft: bool,
+    pub head_ref_name: String,
+    pub base_ref_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DeliveryEvidencePullRequestStatus {
+    pub verification_status: DeliveryEvidenceVerificationStatus,
+    pub provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_request: Option<DeliveryEvidencePullRequest>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DeliveryEvidenceCheck {
+    pub verification_status: DeliveryEvidenceVerificationStatus,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, JsonRpcResponse)]
+#[serde(rename_all = "camelCase")]
+pub struct GetDeliveryEvidenceResponse {
+    pub contract_version: String,
+    pub workspace_id: String,
+    pub session_id: String,
+    pub run_id: String,
+    pub run_status: DeliveryEvidenceRunStatus,
+    pub observed_at: i64,
+    pub repository: DeliveryEvidenceRepository,
+    pub pull_request: DeliveryEvidencePullRequestStatus,
+    pub tests: DeliveryEvidenceCheck,
+    pub deployment: DeliveryEvidenceCheck,
+    pub release: DeliveryEvidenceCheck,
 }
 
 /// Truncate a session conversation from the given message timestamp onward.

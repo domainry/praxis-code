@@ -20,6 +20,7 @@ pub(crate) enum StartRunError {
     AgentRunExists { run_id: String },
     LiveVoiceInteractionExists,
     LiveVoiceInteractionMissing,
+    Persistence { message: String },
 }
 
 #[derive(Default)]

@@ -11,7 +11,7 @@
 ## What to use instead
 
 - **CLI** — use the `goose` command line interface (`crates/goose-cli`).
-- **Desktop app** — use the goose desktop application (`ui/desktop`).
+- **Desktop app** — use the separate Domainry Tauri desktop client.
 - Any ACP based TUI from https://agentclientprotocol.com/get-started/clients#cli-and-tui
 
 All of these options are actively maintained and receive ongoing feature work.

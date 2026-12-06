@@ -404,6 +404,7 @@ impl TestAcpServer {
             additional_source_roots: Vec::new(),
             session_cwd: None,
             live_voice,
+            conversation_guard: None,
         })
         .await
         .unwrap();

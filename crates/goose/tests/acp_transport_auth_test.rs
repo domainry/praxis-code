@@ -7,7 +7,7 @@ use axum::http::{HeaderValue, Method, Request, Response, StatusCode};
 use axum::Router;
 use goose::acp::server::AcpBuiltinSelection;
 use goose::acp::server_factory::{AcpServer, AcpServerFactoryConfig};
-use goose::acp::transport::{create_acp_router, create_router};
+use goose::acp::transport::{create_acp_router, create_domainry_router, create_router};
 use goose::agents::GoosePlatform;
 use tower::ServiceExt;
 
@@ -25,6 +25,7 @@ fn test_acp_router(dir: &tempfile::TempDir) -> Router {
         additional_source_roots: Vec::new(),
         session_cwd: None,
         enable_scheduler: false,
+        conversation_guard: None,
     }));
     create_acp_router(server)
 }
@@ -37,8 +38,22 @@ fn test_authenticated_acp_router(dir: &tempfile::TempDir) -> Router {
         additional_source_roots: Vec::new(),
         session_cwd: None,
         enable_scheduler: false,
+        conversation_guard: None,
     }));
     create_router(server, SECRET.to_string(), true, Vec::new())
+}
+
+fn test_domainry_router(dir: &tempfile::TempDir) -> Router {
+    let server = Arc::new(AcpServer::new(AcpServerFactoryConfig {
+        builtins: AcpBuiltinSelection::default(),
+        config_dir: dir.path().join("config"),
+        goose_platform: GoosePlatform::DomainryRuntime,
+        additional_source_roots: Vec::new(),
+        session_cwd: Some(dir.path().to_path_buf()),
+        enable_scheduler: false,
+        conversation_guard: None,
+    }));
+    create_domainry_router(server, SECRET.to_string(), Vec::new())
 }
 
 fn test_router_with_origins(
@@ -53,6 +68,7 @@ fn test_router_with_origins(
         additional_source_roots: Vec::new(),
         session_cwd: None,
         enable_scheduler: false,
+        conversation_guard: None,
     }));
     create_router(
         server,
@@ -88,6 +104,92 @@ async fn acp_requests_without_token_are_unauthorized() {
     for method in [Method::GET, Method::POST, Method::DELETE] {
         let status = send(&router, method.clone(), "/acp", &[]).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "method: {method}");
+    }
+}
+
+#[tokio::test]
+async fn domainry_router_does_not_mount_acp_management_endpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let router = test_domainry_router(&dir);
+
+    for method in [Method::GET, Method::POST, Method::DELETE] {
+        let status = send(&router, method.clone(), "/acp", &[("X-Secret-Key", SECRET)]).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "method: {method}");
+    }
+}
+
+#[tokio::test]
+async fn domainry_router_does_not_mount_mcp_app_proxy() {
+    let dir = tempfile::tempdir().unwrap();
+    let router = test_domainry_router(&dir);
+    let cases = [
+        (Method::GET, format!("/mcp-app-proxy?secret={SECRET}")),
+        (Method::POST, "/mcp-app-guest".to_string()),
+    ];
+
+    for (method, path) in cases {
+        let status = send(&router, method.clone(), &path, &[]).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}");
+    }
+}
+
+#[tokio::test]
+async fn ordinary_serve_router_does_not_mount_domainry_data_plane() {
+    let dir = tempfile::tempdir().unwrap();
+    let router = test_router(true, &dir);
+
+    let status = send(
+        &router,
+        Method::GET,
+        "/domainry/v1/workspaces/ws/sessions",
+        &[("X-Secret-Key", SECRET)],
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn domainry_router_rejects_access_token_in_query_string() {
+    let dir = tempfile::tempdir().unwrap();
+    let router = test_domainry_router(&dir);
+
+    let status = send(
+        &router,
+        Method::GET,
+        &format!("/domainry/v1/workspaces/ws/sessions?token={SECRET}"),
+        &[],
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn domainry_runtime_surfaces_require_their_scoped_access_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let router = test_domainry_router(&dir);
+    let cases = [
+        (Method::GET, "/domainry/v1/workspaces/ws/sessions"),
+        (Method::POST, "/domainry/v1/workspaces/ws/sessions"),
+        (
+            Method::POST,
+            "/domainry/v1/workspaces/ws/sessions/session/runs",
+        ),
+        (
+            Method::POST,
+            "/domainry/v1/workspaces/ws/sessions/session/runs/run/steer",
+        ),
+        (Method::GET, "/domainry/v1/workspaces/ws/events"),
+        (Method::GET, "/domainry/v1/workspaces/ws/files"),
+        (Method::POST, "/domainry/v1/workspaces/ws/terminal"),
+        (Method::POST, "/domainry/v1/approvals/approval/resolve"),
+        (Method::POST, "/domainry/v1/workspaces/ws/activity/quiesce"),
+    ];
+
+    for (method, path) in cases {
+        let status = send(&router, method.clone(), path, &[]).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {path}");
     }
 }
 

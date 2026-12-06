@@ -1,5 +1,8 @@
 use crate::acp::custom_requests::GooseExtension;
-use crate::acp::server::{meta_string, meta_tags, validate_absolute_cwd, ResultExt};
+use crate::acp::server::{
+    enabled_extensions_data, meta_string, meta_tags, selected_builtin_extensions,
+    validate_absolute_cwd, ResultExt,
+};
 use crate::agents::ExtensionLoadResult;
 use crate::config::{Config, GooseMode};
 use crate::model_config::resolve_provider_and_model_config;
@@ -43,6 +46,9 @@ impl AcpConnection {
         cx: &ConnectionTo<Client>,
         mut args: NewSessionRequest,
     ) -> Result<NewSessionResponse, agent_client_protocol::Error> {
+        if self.conversation_guard.is_some() {
+            validate_guarded_runtime_session_request(&args)?;
+        }
         // When the host imposes a working directory (e.g. roaming, where the
         // connector's absolute path is meaningless on this machine), ignore the
         // cwd the client sent and use the host-controlled one instead.
@@ -154,13 +160,20 @@ impl AcpConnection {
 
         let goose_extensions = meta_goose_extensions(args.meta.as_ref())?;
         let recipe_extensions = rendered.as_ref().and_then(|r| r.extensions.as_deref());
-        let extension_data = self.build_enabled_extensions_data(
-            config,
-            session,
-            args.mcp_servers,
-            goose_extensions,
-            recipe_extensions,
-        )?;
+        let extension_data = if self.conversation_guard.is_some() {
+            enabled_extensions_data(
+                session,
+                selected_builtin_extensions(config, &self.builtin_selection),
+            )?
+        } else {
+            self.build_enabled_extensions_data(
+                config,
+                session,
+                args.mcp_servers,
+                goose_extensions,
+                recipe_extensions,
+            )?
+        };
 
         self.apply_initial_session_config(
             &session.id,
@@ -234,6 +247,10 @@ impl AcpConnection {
         extension_results: &[ExtensionLoadResult],
         effort_support: &ThinkingEffortSupport,
     ) -> Result<NewSessionResponse, agent_client_protocol::Error> {
+        if self.conversation_guard.is_some() {
+            return Ok(NewSessionResponse::new(SessionId::new(session.id.clone()))
+                .meta(super::session_response_meta(session, extension_results)));
+        }
         let (mode_state, config_options) =
             super::build_session_setup_config(&self.provider_inventory, session, effort_support)
                 .await?;
@@ -246,6 +263,26 @@ impl AcpConnection {
         response = response.meta(super::session_response_meta(session, extension_results));
         Ok(response)
     }
+}
+
+fn validate_guarded_runtime_session_request(
+    args: &NewSessionRequest,
+) -> Result<(), agent_client_protocol::Error> {
+    if !args.mcp_servers.is_empty() {
+        return Err(agent_client_protocol::Error::invalid_params()
+            .data("Domainry Runtime MCP servers are fixed by the Environment"));
+    }
+    if let Some(meta) = args.meta.as_ref() {
+        if let Some(key) = meta
+            .keys()
+            .find(|key| !matches!(key.as_str(), "client" | "sessionTitle" | "tags"))
+        {
+            return Err(agent_client_protocol::Error::invalid_params().data(format!(
+                "Domainry Runtime does not accept client-owned session metadata: {key}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn session_type_from_meta(

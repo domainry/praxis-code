@@ -13,11 +13,6 @@ name: Release
 permissions:
   contents: read
 
-env:
-  # Set this repository Actions variable to "true" in GitHub Settings > Secrets and variables
-  # > Actions > Variables after a release containing desktop app-update.yml has shipped.
-  ENABLE_MAC_NATIVE_AUTO_UPDATE: ${{ vars.ENABLE_MAC_NATIVE_AUTO_UPDATE || 'false' }}
-
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -64,12 +59,10 @@ jobs:
           done
 
   # ------------------------------------
-  # 1) Bundle CLI and Desktop (Linux)
+  # 1) Bundle CLI (Linux)
   # ------------------------------------
   build-cli-linux:
     uses: ./.github/workflows/build-cli-linux.yml
-    with:
-      package_desktop: true
 
   # ------------------------------------
   # 2) Upload Install CLI Script
@@ -85,7 +78,7 @@ jobs:
           path: download_cli.sh
 
   # ------------------------------------------------------------
-  # 3) Bundle CLI and Desktop (macOS ARM64)
+  # 3) Bundle CLI (macOS ARM64)
   # ------------------------------------------------------------
   bundle-macos-arm64:
     uses: ./.github/workflows/bundle-macos.yml
@@ -94,13 +87,9 @@ jobs:
     with:
       target: aarch64-apple-darwin
       package_cli: true
-      package_desktop: true
-      signing: ${{ startsWith(github.ref, 'refs/tags/') }}
-      environment: ${{ startsWith(github.ref, 'refs/tags/') && 'signing' || '' }}
-    secrets: inherit
 
   # ------------------------------------------------------------
-  # 4) Bundle CLI and Desktop (macOS x64)
+  # 4) Bundle CLI (macOS x64)
   # ------------------------------------------------------------
   bundle-macos-x64:
     uses: ./.github/workflows/bundle-macos.yml
@@ -109,13 +98,9 @@ jobs:
     with:
       target: x86_64-apple-darwin
       package_cli: true
-      package_desktop: true
-      signing: ${{ startsWith(github.ref, 'refs/tags/') }}
-      environment: ${{ startsWith(github.ref, 'refs/tags/') && 'signing' || '' }}
-    secrets: inherit
 
   # ------------------------------------------------------------
-  # 5) Bundle CLI and Desktop (Windows)
+  # 5) Bundle CLI (Windows)
   # ------------------------------------------------------------
   bundle-windows:
     uses: ./.github/workflows/bundle-windows.yml
@@ -124,10 +109,6 @@ jobs:
       contents: read
     with:
       package_cli: true
-      package_desktop: true
-      signing: ${{ startsWith(github.ref, 'refs/tags/') }}
-      environment: ${{ startsWith(github.ref, 'refs/tags/') && 'signing' || '' }}
-    secrets: inherit
 
   bundle-windows-cuda:
     uses: ./.github/workflows/bundle-windows.yml
@@ -136,11 +117,7 @@ jobs:
       contents: read
     with:
       package_cli: true
-      package_desktop: true
-      signing: ${{ startsWith(github.ref, 'refs/tags/') }}
-      environment: ${{ startsWith(github.ref, 'refs/tags/') && 'signing' || '' }}
       windows_variant: cuda
-    secrets: inherit
 
   # ------------------------------------
   # 6) Create/Update GitHub Release
@@ -174,35 +151,6 @@ jobs:
       - name: Keep lean goose-acp off the versioned release
         run: mkdir lean-goose-acp && mv goose-acp-* lean-goose-acp/
 
-      - name: Generate macOS update manifest
-        run: node ui/desktop/scripts/generate-mac-update-manifest.js --version "${GITHUB_REF_NAME}" --directory .
-
-      # Only copies set up by the Windows installer request installer.yml, so it needs no
-      # rollout flag: ZIP copies request latest.yml, which is never published for Windows.
-      # Non-blocking until the first installer release is verified: the setup EXE and
-      # installer.yml are attested and uploaded by their own steps, each only after the
-      # previous one succeeded.
-      - name: Generate Windows update manifest
-        id: windows-manifest
-        continue-on-error: true
-        run: node ui/desktop/scripts/generate-windows-update-manifest.js --version "${GITHUB_REF_NAME}" --directory .
-
-      - name: Attest Windows installer
-        id: attest-windows-installer
-        if: ${{ steps.windows-manifest.outcome == 'success' }}
-        continue-on-error: true
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
-        with:
-          subject-path: |
-            Goose-win32-x64-setup.exe
-            installer.yml
-
-      - name: Attest macOS update manifest
-        if: ${{ env.ENABLE_MAC_NATIVE_AUTO_UPDATE == 'true' }}
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
-        with:
-          subject-path: latest-mac.yml
-
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
         with:
@@ -210,12 +158,7 @@ jobs:
             goose-*.tar.bz2
             goose-*.tar.gz
             goose-*.zip
-            Goose*.zip
-            *.deb
-            *.rpm
-            *.flatpak
             download_cli.sh
-            mac-update-requirements.json
             lean-goose-acp/goose-acp-*
 
       # Create/update the versioned release
@@ -227,12 +170,7 @@ jobs:
             goose-*.tar.bz2
             goose-*.tar.gz
             goose-*.zip
-            Goose*.zip
-            *.deb
-            *.rpm
-            *.flatpak
             download_cli.sh
-            mac-update-requirements.json
           allowUpdates: true
           omitBody: true
           omitPrereleaseDuringUpdate: true
@@ -249,30 +187,8 @@ jobs:
             goose-*.tar.bz2
             goose-*.tar.gz
             goose-*.zip
-            Goose*.zip
-            *.deb
-            *.rpm
-            *.flatpak
             download_cli.sh
-            mac-update-requirements.json
             lean-goose-acp/goose-acp-*
           allowUpdates: true
           omitBody: true
           omitPrereleaseDuringUpdate: true
-
-      - name: Upload macOS update manifest
-        if: ${{ env.ENABLE_MAC_NATIVE_AUTO_UPDATE == 'true' }}
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh release upload "${GITHUB_REF_NAME}" latest-mac.yml --clobber
-          gh release upload stable latest-mac.yml --clobber
-
-      - name: Upload Windows installer
-        if: ${{ steps.attest-windows-installer.outcome == 'success' }}
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh release upload "${GITHUB_REF_NAME}" Goose-win32-x64-setup.exe installer.yml --clobber
-          gh release upload stable Goose-win32-x64-setup.exe installer.yml --clobber

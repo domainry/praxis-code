@@ -3042,6 +3042,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "domainry-code-protocol"
+version = "2.7.0"
+source = "git+https://github.com/domainry/domainry-code-protocol.git?tag=v2.7.0#40491bbf1ba5f6553659c19ca225ea5a1ee2efb5"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "dotenvy"
 version = "0.15.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4087,8 +4096,10 @@ dependencies = [
  "clap",
  "ctor",
  "dirs 7.0.0",
+ "domainry-code-protocol",
  "dotenvy",
  "dtor",
+ "ed25519-dalek",
  "env-lock",
  "etcetera",
  "fs-err",
@@ -4099,6 +4110,7 @@ dependencies = [
  "goose-acp-types",
  "goose-mcp",
  "goose-test-support",
+ "hmac",
  "http 1.5.0",
  "ignore",
  "image 0.24.9",

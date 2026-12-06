@@ -34,6 +34,14 @@ impl AcpConnection {
         &self,
         req: LiveVoiceAvailabilityRequest,
     ) -> Result<LiveVoiceAvailabilityResponse, agent_client_protocol::Error> {
+        if self.conversation_guard.is_some() {
+            return Ok(LiveVoiceAvailabilityResponse {
+                status: LiveVoiceStatus::Unavailable,
+                message:
+                    "Live voice is unavailable until transcript messages use guarded admission"
+                        .into(),
+            });
+        }
         let mode = match req.session_id.as_deref() {
             Some(session_id) => self.load_live_voice_session(session_id).await?.goose_mode,
             None => crate::config::Config::global()
@@ -62,6 +70,11 @@ impl AcpConnection {
         cx: &ConnectionTo<Client>,
         req: LiveVoiceStartRequest,
     ) -> Result<LiveVoiceStartResponse, agent_client_protocol::Error> {
+        if self.conversation_guard.is_some() {
+            return Err(agent_client_protocol::Error::invalid_params().data(
+                "Live voice is unavailable until transcript messages use guarded admission",
+            ));
+        }
         let offer = WebRtcOffer::new(req.offer_sdp)
             .ok_or_else(agent_client_protocol::Error::invalid_params)?;
         let session_id = req.session_id.clone();
@@ -201,6 +214,9 @@ impl AcpConnection {
         input: String,
         cx: ConnectionTo<Client>,
     ) -> Result<BoxFuture<'static, String>, String> {
+        if self.conversation_guard.is_some() {
+            return Err("Live voice transcript admission is not available.".into());
+        }
         let cancel_token = CancellationToken::new();
         let run_id = format!("run_{}", Uuid::new_v4());
         if self
@@ -265,6 +281,7 @@ impl AcpConnection {
         let mut outcome = String::new();
         let target = SessionTarget {
             session_id: session_id.clone(),
+            run_id: run_id.clone(),
             cancel_token: Some(cancel_token.clone()),
         };
         while let Some(event) = stream.next().await {
@@ -365,6 +382,9 @@ impl AcpConnection {
         session_id: &str,
         input: String,
     ) -> Result<String, String> {
+        if self.conversation_guard.is_some() {
+            return Err(STEER_FAILED_MESSAGE.into());
+        }
         if self.runs().agent_run_id(session_id).is_none() {
             return Err(STEER_FAILED_MESSAGE.into());
         }

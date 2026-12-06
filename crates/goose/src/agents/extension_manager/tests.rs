@@ -1538,7 +1538,7 @@ async fn successful_mutation_is_persisted_when_another_mutation_fails() {
 
     let successful = manager.apply_extension_mutation(
         ExtensionMutation::Enable {
-            name: "analyze".to_string(),
+            name: "todo".to_string(),
         },
         &session.id,
     );
@@ -1563,7 +1563,7 @@ async fn successful_mutation_is_persisted_when_another_mutation_fails() {
     assert!(stored_extensions
         .extensions
         .iter()
-        .any(|config| config.key() == "analyze"));
+        .any(|config| config.key() == "todo"));
 }
 
 #[test]

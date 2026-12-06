@@ -1,6 +1,6 @@
 # AGENTS Instructions
 
-goose is an AI agent framework in Rust with CLI and Electron desktop interfaces.
+goose is the Rust agent runtime and ACP server used by Domainry Code. The desktop product lives in the separate `domainry-client` Tauri repository.
 
 ## Contribution Workflow
 
@@ -66,17 +66,11 @@ cargo fmt
 cargo clippy --all-targets -- -D warnings
 ```
 
-### UI
-```bash
-just run-ui                  # start desktop
-cd ui/desktop && pnpm run typecheck
-cd ui/desktop && pnpm test   # test UI
-```
-
 ## Structure
 ```
 crates/       # Rust workspace members — see root Cargo.toml (`members = ["crates/*"]`)
-ui/desktop/   # Electron app
+ui/goose-acp-client/ # TypeScript ACP client package
+ui/goose-acp/        # Packaged Goose ACP launcher
 ui/text/      # deprecated ACP TUI (see ui/text/README.md)
 ```
 
@@ -102,7 +96,6 @@ Some workspace crates, including those that make up oi-kit, are published to cra
 - Error: Use anyhow::Result
 - Provider: Implement Provider trait see providers/base.rs
 - MCP: Extensions in crates/goose-mcp/
-- UI Desktop: Use ACP SDK types or local `src/types/*` types. Do not import generated OpenAPI types/client code from `ui/desktop/src/api`
 
 ## Code Quality
 
@@ -117,7 +110,6 @@ Some workspace crates, including those that make up oi-kit, are published to cra
 
 ## Never
 
-- Never: Recreate `ui/desktop/src/api` or add `@hey-api/openapi-ts` to `ui/desktop`
 - Cargo.toml: For human-authored dependency changes, use `cargo add` instead of manually editing dependency entries unless there is a specific reason not to.
 - Cargo.toml: Automated dependency bump PRs are exempt; when manual edits are necessary, keep `Cargo.lock` consistent.
 - Never: Skip cargo fmt
@@ -127,6 +119,5 @@ Some workspace crates, including those that make up oi-kit, are published to cra
 
 ## Entry Points
 - CLI: crates/goose-cli/src/main.rs
-- UI: ui/desktop/src/main.ts
 - Agent: crates/goose/src/agents/services.rs (`reply`)
 - Agent loop: crates/goose/src/agents/state_machine_builder.rs (the ordered operations), run by crates/goose/src/agents/state_machine/

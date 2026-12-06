@@ -564,7 +564,7 @@ impl PlatformTools {
                 let result = self.call(
                     item,
                     call.clone(),
-                    CallRequest::new(request.id.clone()).with_container(session.container.clone()),
+                    CallRequest::new(request.id.clone()),
                     cancellation.clone(),
                     snapshot.clone(),
                     Arc::clone(services),

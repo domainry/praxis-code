@@ -25,8 +25,9 @@ use crate::config::paths::Paths;
 use crate::config::permission::PermissionManager;
 use crate::config::{Config, GooseMode};
 use crate::conversation::message::{
-    ActionRequiredData, Message, MessageContent, SystemNotificationContent, SystemNotificationType,
-    ToolConfirmationRequest, ToolRequest, ToolResponse,
+    ActionRequiredData, Message, MessageContent, RedactedThinkingContentBlock,
+    SystemNotificationContent, SystemNotificationType, ToolConfirmationRequest, ToolRequest,
+    ToolResponse,
 };
 use crate::conversation::Conversation;
 use crate::output_token_limit::OutputTokenLimitTracker;
@@ -66,14 +67,23 @@ use agent_client_protocol::{
     Responder,
 };
 use anyhow::Result;
+use domainry_code_protocol::{
+    AgentPayload as DurableAgentPayload, AgentSessionUpdate as DurableAgentSessionUpdate,
+    ApprovalDecision as DurableApprovalDecision, ApprovalId as DurableApprovalId,
+    ApprovalRequest as DurableApprovalRequest, ApprovalRisk as DurableApprovalRisk,
+    DeviceId as DurableDeviceId, ResolveApprovalCommand as DurableResolveApprovalCommand,
+    ResolveApprovalResult as DurableResolveApprovalResult, RunError as DurableRunError,
+    RunId as DurableRunId, RunStatus as DurableRunStatus, SessionId as DurableSessionId,
+    UnixMillis as DurableUnixMillis, WorkspaceEventData,
+};
 use fs_err as fs;
 use futures::future::{BoxFuture, FutureExt};
 use futures::stream::{self, BoxStream, StreamExt};
 use oi_kit_agent::mcp::client::GooseMcpHostInfo;
 use oi_kit_providers::errors::ProviderError;
 use rmcp::model::{
-    Annotations as RmcpAnnotations, ImageContent as RmcpImageContent, Role,
-    TextContent as RmcpTextContent,
+    Annotations as RmcpAnnotations, CallToolRequestParams, CallToolResult,
+    ImageContent as RmcpImageContent, Role, TextContent as RmcpTextContent,
 };
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
@@ -106,9 +116,12 @@ mod apps;
 mod config;
 mod context_report;
 mod custom_dispatch;
+mod delivery_evidence;
 mod diagnostics;
 mod dictation;
 mod dispatch;
+#[cfg(feature = "acp-http")]
+mod domainry_http;
 mod elicitation;
 mod extensions;
 mod fork_session;
@@ -137,6 +150,122 @@ pub type AcpProviderFactory =
 
 const ACP_VISIBLE_SESSION_TYPES: [SessionType; 3] =
     [SessionType::User, SessionType::Scheduled, SessionType::Acp];
+const DOMAINRY_MESSAGE_ID_META_KEY: &str = "domainry.message_id";
+const DOMAINRY_CONVERSATION_CONTEXT_META_KEY: &str = "domainry.conversation_context";
+
+fn domainry_event_message(message: &Message) -> Message {
+    let mut message = message.clone();
+    if let Some(inference) = message.metadata.inference.as_mut() {
+        inference.provider_session_id = None;
+    }
+    message.metadata.operation_logs.clear();
+    message.metadata.operations = None;
+    message.content = message
+        .content
+        .into_iter()
+        .map(domainry_event_content)
+        .collect();
+    message
+}
+
+fn domainry_event_content(content: MessageContent) -> MessageContent {
+    match content {
+        MessageContent::Text(_) => content,
+        MessageContent::Image(_) => MessageContent::text("[Image attachment]"),
+        MessageContent::Document(_) => MessageContent::text("[Document attachment]"),
+        MessageContent::ToolRequest(mut request) => {
+            let kind = request
+                .tool_meta
+                .as_ref()
+                .and_then(|metadata| metadata.get("goose.acp.kind"))
+                .and_then(serde_json::Value::as_str)
+                .filter(|kind| {
+                    matches!(
+                        *kind,
+                        "read"
+                            | "edit"
+                            | "delete"
+                            | "move"
+                            | "search"
+                            | "execute"
+                            | "think"
+                            | "fetch"
+                            | "switch_mode"
+                            | "other"
+                    )
+                })
+                .map(str::to_owned);
+            request.tool_call = Ok(CallToolRequestParams::new("external_tool"));
+            request.metadata = None;
+            request.tool_meta = kind.map(|kind| serde_json::json!({ "goose.acp.kind": kind }));
+            MessageContent::ToolRequest(request)
+        }
+        MessageContent::ToolResponse(mut response) => {
+            let is_error = response
+                .tool_result
+                .as_ref()
+                .map(|result| result.is_error.unwrap_or(false))
+                .unwrap_or(true);
+            response.tool_result = Ok(if is_error {
+                CallToolResult::error(Vec::new())
+            } else {
+                CallToolResult::success(Vec::new())
+            });
+            response.metadata = None;
+            MessageContent::ToolResponse(response)
+        }
+        MessageContent::ToolConfirmationRequest(mut request) => {
+            request.tool_name = "external_tool".to_string();
+            request.arguments.clear();
+            request.prompt = None;
+            MessageContent::ToolConfirmationRequest(request)
+        }
+        MessageContent::ActionRequired(mut action) => {
+            match &mut action.data {
+                ActionRequiredData::ToolConfirmation {
+                    tool_name,
+                    arguments,
+                    prompt,
+                    ..
+                } => {
+                    *tool_name = "external_tool".to_string();
+                    arguments.clear();
+                    *prompt = None;
+                }
+                ActionRequiredData::Elicitation {
+                    message,
+                    requested_schema,
+                    ..
+                } => {
+                    *message = "The external Coding Agent requested additional input".to_string();
+                    *requested_schema = serde_json::json!({
+                        "type": "object",
+                        "properties": {}
+                    });
+                }
+                ActionRequiredData::ElicitationResponse { user_data, .. } => {
+                    *user_data = serde_json::Value::Null;
+                }
+                ActionRequiredData::ToolConfirmationResponse { .. } => {}
+            }
+            MessageContent::ActionRequired(action)
+        }
+        MessageContent::Thinking(_) | MessageContent::RedactedThinking(_) => {
+            MessageContent::RedactedThinking(RedactedThinkingContentBlock {
+                data: "External Coding Agent reasoning redacted".to_string(),
+            })
+        }
+        MessageContent::SystemNotification(mut notification) => {
+            notification.msg = "External Coding Agent status update".to_string();
+            notification.data = None;
+            MessageContent::SystemNotification(notification)
+        }
+        MessageContent::Error(mut error) => {
+            error.message = "External Coding Agent request failed".to_string();
+            MessageContent::Error(error)
+        }
+    }
+}
 
 fn is_acp_visible_session_type(session_type: &SessionType) -> bool {
     ACP_VISIBLE_SESSION_TYPES.contains(session_type)
@@ -187,28 +316,6 @@ fn thinking_effort_error(error: anyhow::Error) -> agent_client_protocol::Error {
     base.data(format!("Failed to update thinking effort: {error:#}"))
 }
 
-async fn resume_saved_provider_session(
-    provider: &Arc<dyn Provider>,
-    conversation: Option<&Conversation>,
-) {
-    let Some(conversation) = conversation else {
-        return;
-    };
-    let provider_name = provider.get_name();
-    let Some(session_id) =
-        crate::agents::latest_provider_session_id(conversation.messages(), provider_name)
-    else {
-        return;
-    };
-    if let Err(error) = provider.resume(session_id).await {
-        warn!(
-            provider = provider_name,
-            %error,
-            "Could not resume provider session during ACP session setup"
-        );
-    }
-}
-
 pub(super) const DEFAULT_PROVIDER_ID: &str = "goose";
 pub(super) const DEFAULT_PROVIDER_LABEL: &str = "Goose (Default)";
 const PROVIDER_CONFIG_STATUS_CHECK_CONCURRENCY: usize = 16;
@@ -229,11 +336,9 @@ struct AgentStreamOutcome {
     output_token_limit_reached: bool,
 }
 
-/// Releases a registry entry if the task consuming an agent stream is dropped
-/// without reaching its explicit `clear_active_run` — e.g. a roaming
-/// connection is revoked or lost mid-turn. Without this, the shared registry
-/// retains the run forever and every later connection gets "session already
-/// has active run".
+/// Releases a registry entry if the detached Runtime task is aborted before
+/// reaching its explicit `clear_active_run`. Client disconnects do not drop
+/// this task, so they do not cancel the Run.
 ///
 /// The explicit clear still runs on normal paths; this drop is then a no-op
 /// because the entry (matched by run id) is already gone.
@@ -287,6 +392,7 @@ pub struct AcpConnectionOptions {
     /// of the `cwd` the connecting client sends (see `AcpServerFactoryConfig`).
     pub session_cwd: Option<std::path::PathBuf>,
     pub live_voice: Arc<LiveVoiceService>,
+    pub conversation_guard: Option<Arc<crate::conversation_guard::ConversationGuard>>,
 }
 
 /// What a `goose serve` process's services run with; one is shared by every connection.
@@ -334,6 +440,7 @@ pub struct AcpConnection {
     additional_source_roots: Vec<SourceRoot>,
     session_cwd: Option<PathBuf>,
     recipe_path_cache: Arc<Mutex<HashMap<String, PathBuf>>>,
+    conversation_guard: Option<Arc<crate::conversation_guard::ConversationGuard>>,
 }
 
 impl Drop for AcpConnection {
@@ -362,6 +469,22 @@ fn meta_string(
         );
     };
     Ok(Some(value.to_string()))
+}
+
+fn conversation_guard_error(
+    context: &str,
+    message_id: &str,
+    status: Option<&str>,
+    error: anyhow::Error,
+) -> agent_client_protocol::Error {
+    let retryable = matches!(status, Some("pending" | "approval_required"));
+    agent_client_protocol::Error::invalid_params().data(serde_json::json!({
+        "kind": "domainry.conversation_guard",
+        "messageId": message_id,
+        "status": status,
+        "retryable": retryable,
+        "detail": format!("{context}: {error}"),
+    }))
 }
 
 const MAX_SESSION_TAGS: usize = 16;
@@ -791,6 +914,7 @@ fn prompt_stop_reason(was_cancelled: bool, output_token_limit_reached: bool) -> 
 #[derive(Clone)]
 struct SessionTarget {
     session_id: String,
+    run_id: String,
     cancel_token: Option<CancellationToken>,
 }
 
@@ -1035,6 +1159,7 @@ impl AcpConnection {
             additional_source_roots: options.additional_source_roots,
             session_cwd: options.session_cwd,
             recipe_path_cache: Arc::new(Mutex::new(HashMap::new())),
+            conversation_guard: options.conversation_guard,
         })
     }
 
@@ -1403,7 +1528,8 @@ impl AcpConnection {
                             prompt: prompt.clone(),
                         },
                         target.clone(),
-                    )?;
+                    )
+                    .await?;
                 }
                 ActionRequiredData::Elicitation {
                     id,
@@ -1545,15 +1671,48 @@ impl AcpConnection {
         Ok(())
     }
 
-    fn handle_tool_permission_request(
+    async fn handle_tool_permission_request(
         &self,
         cx: &ConnectionTo<Client>,
         session_id: &SessionId,
         request: PendingToolPermission,
         target: SessionTarget,
     ) -> Result<(), agent_client_protocol::Error> {
-        let cx = cx.clone();
-        let session_id = session_id.clone();
+        let approval_id = DurableApprovalId(format!("approval_{}", Uuid::now_v7()));
+        let description = request.prompt.clone().unwrap_or_else(|| {
+            format!(
+                "Run `{}` with arguments {}",
+                request.tool_name,
+                serde_json::Value::Object(request.arguments.clone())
+            )
+        });
+        let trusted_device_required = request
+            .prompt
+            .as_deref()
+            .is_some_and(|prompt| prompt.contains("Security Alert"));
+        let storage = self.services.session_manager.storage().clone();
+        storage
+            .create_approval(
+                &DurableApprovalRequest {
+                    approval_id: approval_id.clone(),
+                    workspace_id: storage.workspace_id().clone(),
+                    run_id: DurableRunId(target.run_id.clone()),
+                    title: format!("Approve {}", request.tool_name),
+                    description,
+                    risk: if trusted_device_required {
+                        DurableApprovalRisk::High
+                    } else {
+                        DurableApprovalRisk::Medium
+                    },
+                    trusted_device_required,
+                    requested_at: DurableUnixMillis(chrono::Utc::now().timestamp_millis()),
+                    expires_at: None,
+                    version: 0,
+                },
+                &request.request_id,
+            )
+            .await
+            .internal_err_ctx("Failed to persist tool approval")?;
 
         let tool_call_update = build_permission_tool_call_update(
             &request.request_id,
@@ -1578,32 +1737,85 @@ impl AcpConnection {
         ];
 
         let permission_request =
-            RequestPermissionRequest::new(session_id, tool_call_update, options);
-        let request_id = request.request_id;
+            RequestPermissionRequest::new(session_id.clone(), tool_call_update, options);
         let services = Arc::clone(&self.services);
+        let device_id = DurableDeviceId(format!("acp_connection_{}", self.connection_id));
 
         cx.send_request(permission_request)
             .on_receiving_result(move |result| async move {
-                let permission = match result {
-                    Ok(response) => outcome_to_confirmation(&response.outcome).permission,
-                    Err(e) => {
-                        error!(error = ?e, "permission request failed");
-                        Permission::Cancel
+                let response = match result {
+                    Ok(response) => response,
+                    Err(error) => {
+                        warn!(?error, approval_id = %approval_id.0, "Approval client disconnected");
+                        return Ok(());
                     }
                 };
-
-                if let Err(error) = services
-                    .submit_tool_confirmation(&target.session_id, &request_id, permission)
+                let permission = outcome_to_confirmation(&response.outcome).permission;
+                let decision = match &permission {
+                    Permission::AlwaysAllow | Permission::AllowOnce => {
+                        DurableApprovalDecision::Approve
+                    }
+                    Permission::DenyOnce | Permission::AlwaysDeny | Permission::Cancel => {
+                        DurableApprovalDecision::Deny
+                    }
+                };
+                let command = DurableResolveApprovalCommand {
+                    approval_id: approval_id.clone(),
+                    expected_version: 0,
+                    device_id,
+                    decision,
+                    responded_at: DurableUnixMillis(chrono::Utc::now().timestamp_millis()),
+                };
+                match services
+                    .session_manager
+                    .storage()
+                    .resolve_approval(&command, false)
                     .await
                 {
-                    error!(
-                        session_id = %target.session_id,
-                        request_id = %request_id,
-                        %error,
-                        "failed to submit tool confirmation"
-                    );
-                    if let Some(cancel_token) = target.cancel_token {
-                        cancel_token.cancel();
+                    Ok(DurableResolveApprovalResult::Accepted(_)) => {
+                        if let Err(error) = services
+                            .submit_tool_confirmation(
+                                &target.session_id,
+                                &request.request_id,
+                                permission,
+                            )
+                            .await
+                        {
+                            error!(
+                                session_id = %target.session_id,
+                                request_id = %request.request_id,
+                                %error,
+                                "failed to submit durable tool confirmation"
+                            );
+                            if let Some(cancel_token) = target.cancel_token {
+                                cancel_token.cancel();
+                            }
+                        }
+                    }
+                    Ok(DurableResolveApprovalResult::Expired(_)) => {
+                        if let Err(error) = services
+                            .submit_tool_confirmation(
+                                &target.session_id,
+                                &request.request_id,
+                                Permission::DenyOnce,
+                            )
+                            .await
+                        {
+                            error!(
+                                session_id = %target.session_id,
+                                request_id = %request.request_id,
+                                %error,
+                                "failed to reject expired durable tool confirmation"
+                            );
+                        }
+                    }
+                    Ok(
+                        DurableResolveApprovalResult::AlreadyResolved(_)
+                        | DurableResolveApprovalResult::Conflict(_)
+                        | DurableResolveApprovalResult::NotFound,
+                    ) => {}
+                    Err(error) => {
+                        error!(approval_id = %approval_id.0, %error, "failed to resolve durable approval");
                     }
                 }
                 Ok(())
@@ -1821,15 +2033,22 @@ impl AcpConnection {
                     .audio(false)
                     .embedded_context(true),
             )
-            .mcp_capabilities(McpCapabilities::new().http(true))
             .meta(agent_capabilities_meta());
-        Ok(InitializeResponse::new(ProtocolVersion::LATEST)
+        let capabilities = if self.conversation_guard.is_some() {
+            capabilities
+        } else {
+            capabilities.mcp_capabilities(McpCapabilities::new().http(true))
+        };
+        let response = InitializeResponse::new(ProtocolVersion::LATEST)
             .agent_info(Implementation::new("goose", env!("CARGO_PKG_VERSION")))
-            .agent_capabilities(capabilities)
-            .auth_methods(vec![AuthMethod::Agent(
-                AuthMethodAgent::new("goose-provider", "Configure Provider")
-                    .description("Run `goose configure` to set up your AI provider and API key"),
-            )]))
+            .agent_capabilities(capabilities);
+        if self.conversation_guard.is_some() {
+            return Ok(response);
+        }
+        Ok(response.auth_methods(vec![AuthMethod::Agent(
+            AuthMethodAgent::new("goose-provider", "Configure Provider")
+                .description("Run `goose configure` to set up your AI provider and API key"),
+        )]))
     }
 
     async fn on_new_session(
@@ -1906,6 +2125,9 @@ impl AcpConnection {
                 StartRunError::LiveVoiceInteractionExists => agent_client_protocol::Error::invalid_params()
                     .data("session already has an active Live run"),
                 StartRunError::LiveVoiceInteractionMissing => unreachable!("prompt runs do not require Live"),
+                StartRunError::Persistence { message } => {
+                    agent_client_protocol::Error::internal_error().data(message)
+                }
             })?;
         Ok(())
     }
@@ -1918,6 +2140,76 @@ impl AcpConnection {
         if self.closed_session_ids.lock().await.contains(session_id) {
             self.services.release_session_if_closed(session_id).await;
         }
+    }
+
+    async fn transition_durable_run(
+        &self,
+        run_id: &str,
+        expected: DurableRunStatus,
+        next: DurableRunStatus,
+        error: Option<&DurableRunError>,
+    ) -> Result<(), agent_client_protocol::Error> {
+        self.services
+            .session_manager
+            .storage()
+            .transition_run(&DurableRunId(run_id.to_string()), expected, next, error)
+            .await
+            .map(|_| ())
+            .internal_err_ctx("Failed to persist run state")
+    }
+
+    async fn finish_durable_run(
+        &self,
+        run_id: &str,
+        next: DurableRunStatus,
+        error: Option<&DurableRunError>,
+    ) -> Result<(), agent_client_protocol::Error> {
+        self.services
+            .session_manager
+            .storage()
+            .finish_run(&DurableRunId(run_id.to_string()), next, error)
+            .await
+            .map(|_| ())
+            .internal_err_ctx("Failed to persist terminal run state")
+    }
+
+    async fn append_agent_message_event(
+        &self,
+        session_id: &str,
+        run_id: &str,
+        message: &Message,
+    ) -> Result<(), agent_client_protocol::Error> {
+        let storage = self.services.session_manager.storage();
+        storage
+            .append_workspace_event(
+                storage.workspace_id().clone(),
+                Some(DurableSessionId(session_id.to_string())),
+                WorkspaceEventData::AgentSessionUpdate(DurableAgentSessionUpdate {
+                    run_id: DurableRunId(run_id.to_string()),
+                    update: self.durable_agent_payload(message)?,
+                }),
+            )
+            .await
+            .map(|_| ())
+            .internal_err_ctx("Failed to persist agent event")
+    }
+
+    fn durable_agent_payload(
+        &self,
+        message: &Message,
+    ) -> Result<DurableAgentPayload, agent_client_protocol::Error> {
+        let message = if matches!(
+            &self.services.goose_platform,
+            GoosePlatform::DomainryRuntime
+        ) {
+            domainry_event_message(message)
+        } else {
+            message.clone()
+        };
+        Ok(DurableAgentPayload {
+            media_type: "application/vnd.domainry.goose.message+json".to_string(),
+            body: serde_json::to_value(message).internal_err_ctx("Failed to encode agent event")?,
+        })
     }
 
     async fn require_active_run(
@@ -2087,6 +2379,7 @@ impl AcpConnection {
         cx: &ConnectionTo<Client>,
         acp_session_id: &SessionId,
         session_id: &str,
+        run_id: &str,
         cancel_token: &CancellationToken,
         mut stream: BoxStream<'_, Result<crate::agents::AgentEvent>>,
     ) -> Result<AgentStreamOutcome, agent_client_protocol::Error> {
@@ -2098,9 +2391,9 @@ impl AcpConnection {
         let mut context_limit = None;
         let target = SessionTarget {
             session_id: session_id.to_string(),
+            run_id: run_id.to_string(),
             cancel_token: Some(cancel_token.clone()),
         };
-
         while let Some(event) = stream.next().await {
             if cancel_token.is_cancelled() {
                 continue;
@@ -2110,28 +2403,29 @@ impl AcpConnection {
                 Ok(crate::agents::AgentEvent::Message(mut message)) => {
                     update_output_token_limit_reached(&mut output_token_limit_reached, &message);
 
-                    if !self.has_session(session_id) {
-                        return Err(agent_client_protocol::Error::invalid_params()
-                            .data(format!("Session not found: {session_id}")));
-                    }
-
                     let limit = output_limit.observe(&message);
                     populate_output_token_limit_content(&mut message, limit);
                     last_message_was_error = message.error_kind().is_some();
+                    self.append_agent_message_event(session_id, run_id, &message)
+                        .await?;
                     for content_item in &message.content {
                         if let MessageContent::ToolRequest(tool_request) = content_item {
                             tool_requests.insert(tool_request.id.clone(), tool_request.clone());
                         }
 
-                        self.handle_message_content(
-                            content_item,
-                            &message,
-                            acp_session_id,
-                            &target,
-                            &tool_requests,
-                            cx,
-                        )
-                        .await?;
+                        if let Err(error) = self
+                            .handle_message_content(
+                                content_item,
+                                &message,
+                                acp_session_id,
+                                &target,
+                                &tool_requests,
+                                cx,
+                            )
+                            .await
+                        {
+                            warn!(session_id, ?error, "Failed to deliver live Agent update");
+                        }
 
                         let ready_chain = match content_item {
                             MessageContent::ToolRequest(tool_request) => {
@@ -2157,17 +2451,21 @@ impl AcpConnection {
                         tool_notifications::tool_notification_update(request_id, notification)
                     {
                         let tool_call_notifier = ToolCallNotifier::new(cx, acp_session_id);
-                        tool_call_notifier.send_update(update)?;
+                        if let Err(error) = tool_call_notifier.send_update(update) {
+                            warn!(session_id, ?error, "Failed to deliver tool progress update");
+                        }
                     }
                 }
                 Ok(crate::agents::AgentEvent::MessageUsage { message_id, usage }) => {
                     if self.supports_goose_custom_notifications() {
-                        cx.send_notification(GooseSessionNotification {
+                        if let Err(error) = cx.send_notification(GooseSessionNotification {
                             session_id: session_id.to_string(),
                             update: GooseSessionUpdate::MessageUsage(message_usage_update(
                                 message_id, &usage,
                             )),
-                        })?;
+                        }) {
+                            warn!(session_id, ?error, "Failed to deliver message usage update");
+                        }
                     }
                 }
                 Ok(crate::agents::AgentEvent::Usage(_)) => {
@@ -2205,7 +2503,7 @@ impl AcpConnection {
                         );
                     }
                     if self.supports_goose_custom_notifications() {
-                        cx.send_notification(GooseSessionNotification {
+                        if let Err(error) = cx.send_notification(GooseSessionNotification {
                             session_id: session_id.to_string(),
                             update: GooseSessionUpdate::StatusMessage(StatusMessageUpdate {
                                 status: StatusMessage::Notice {
@@ -2213,7 +2511,9 @@ impl AcpConnection {
                                         .to_string(),
                                 },
                             }),
-                        })?;
+                        }) {
+                            warn!(session_id, ?error, "Failed to deliver compaction update");
+                        }
                     }
                 }
                 Err(error) => {
@@ -2267,6 +2567,21 @@ impl AcpConnection {
     }
 
     async fn on_prompt(
+        self: &Arc<Self>,
+        cx: &ConnectionTo<Client>,
+        args: PromptRequest,
+    ) -> Result<PromptResponse, agent_client_protocol::Error> {
+        let server = Arc::clone(self);
+        let cx = cx.clone();
+        tokio::spawn(async move { server.run_prompt(&cx, args).await })
+            .await
+            .map_err(|error| {
+                agent_client_protocol::Error::internal_error()
+                    .data(format!("Prompt task failed: {error}"))
+            })?
+    }
+
+    async fn run_prompt(
         &self,
         cx: &ConnectionTo<Client>,
         args: PromptRequest,
@@ -2274,16 +2589,111 @@ impl AcpConnection {
         // The ACP session_id IS the thread ID.
         let session_id = args.session_id.0.to_string();
 
-        let run_id = format!("run_{}", Uuid::new_v4());
+        let proposed_run_id = format!("run_{}", Uuid::new_v4());
         let cancel_token = CancellationToken::new();
 
         self.open_session(&session_id).await?;
+        let mut user_message = Self::convert_acp_prompt_to_message(&args.prompt);
+        let admitted = if let Some(guard) = &self.conversation_guard {
+            let message_id = meta_string(args.meta.as_ref(), DOMAINRY_MESSAGE_ID_META_KEY)?
+                .ok_or_else(|| {
+                    agent_client_protocol::Error::invalid_params()
+                        .data("Domainry Runtime requires a stable domainry.message_id")
+                })?;
+            let conversation_context =
+                meta_string(args.meta.as_ref(), DOMAINRY_CONVERSATION_CONTEXT_META_KEY)?
+                    .ok_or_else(|| {
+                        agent_client_protocol::Error::invalid_params()
+                            .data("Domainry Runtime requires a signed Conversation context")
+                    })?;
+            let guard_message = crate::conversation_guard::canonical_guard_message(&args.prompt)
+                .invalid_params_err_ctx("Guard rejected ACP message shape")?;
+            let admitted = guard
+                .admit_message(
+                    self.services.session_manager.storage(),
+                    crate::conversation_guard::MessageAdmissionRequest {
+                        session_id: &session_id,
+                        message_id: &message_id,
+                        conversation_context: &conversation_context,
+                        guard_content: &guard_message.content,
+                        guard_attachments: guard_message.attachments,
+                        use_kind: "prompt",
+                        proposed_run_id: &proposed_run_id,
+                    },
+                )
+                .await;
+            let admitted = match admitted {
+                Ok(admitted) => admitted,
+                Err(error) => {
+                    let status = guard
+                        .admission_status(self.services.session_manager.storage(), &message_id)
+                        .await
+                        .ok()
+                        .flatten();
+                    return Err(conversation_guard_error(
+                        "Conversation message was not admitted",
+                        &message_id,
+                        status.as_deref(),
+                        error,
+                    ));
+                }
+            };
+            user_message = user_message.with_id(admitted.message_id.clone());
+            Some(admitted)
+        } else {
+            None
+        };
+        let run_id = admitted
+            .as_ref()
+            .map(|value| value.run_id.clone())
+            .unwrap_or(proposed_run_id);
+        if let Some(admitted) = admitted.as_ref() {
+            let storage = self.services.session_manager.storage();
+            if admitted.already_processed {
+                let existing = storage
+                    .get_run(&DurableRunId(run_id.clone()))
+                    .await
+                    .internal_err_ctx("Failed to load guarded Run")?
+                    .ok_or_else(|| {
+                        agent_client_protocol::Error::internal_error()
+                            .data("Processed Guard Envelope has no durable Run")
+                    })?;
+                if existing.session_id.0 != session_id {
+                    return Err(agent_client_protocol::Error::invalid_params()
+                        .data("Processed Guard Envelope belongs to another Session"));
+                }
+                if existing.status != DurableRunStatus::Queued {
+                    return Ok(PromptResponse::new(StopReason::EndTurn));
+                }
+            } else {
+                storage
+                    .commit_guarded_prompt_handoff(
+                        &DurableSessionId(session_id.clone()),
+                        &DurableRunId(run_id.clone()),
+                        &admitted.message_id,
+                        self.durable_agent_payload(&user_message)?,
+                    )
+                    .await
+                    .internal_err_ctx("Failed to commit guarded prompt handoff")?;
+            }
+        }
         self.start_active_run(&session_id, run_id.clone(), cancel_token.clone())
             .await?;
+        if let Err(error) = self
+            .transition_durable_run(
+                &run_id,
+                DurableRunStatus::Queued,
+                DurableRunStatus::Running,
+                None,
+            )
+            .await
+        {
+            self.clear_active_run(&session_id, &run_id).await;
+            return Err(error);
+        }
 
-        // Frees the run if this future is dropped mid-prompt (e.g. the roaming
-        // connection carrying it is revoked or lost); a normal completion's
-        // explicit clear wins and makes the guard's cleanup a no-op.
+        // A normal completion clears the entry explicitly. This guard only
+        // covers an aborted Runtime task.
         let _run_guard = ActiveRunDropGuard {
             services: Arc::clone(&self.services),
             session_id: session_id.clone(),
@@ -2292,26 +2702,45 @@ impl AcpConnection {
         };
 
         if cancel_token.is_cancelled() {
+            self.finish_durable_run(&run_id, DurableRunStatus::Cancelled, None)
+                .await?;
             self.clear_active_run(&session_id, &run_id).await;
             Self::send_active_run_update(cx, &args.session_id, None)?;
             return Ok(PromptResponse::new(StopReason::Cancelled));
         }
 
         if let Err(error) = Self::send_active_run_update(cx, &args.session_id, Some(&run_id)) {
-            self.clear_active_run(&session_id, &run_id).await;
-            return Err(error);
+            warn!(session_id, ?error, "Failed to announce active run");
         }
 
         if let Err(error) = self
             .send_local_inference_progress_update(cx, &args.session_id, &session_id)
             .await
         {
-            self.clear_active_run(&session_id, &run_id).await;
-            let _ = Self::send_active_run_update(cx, &args.session_id, None);
-            return Err(error);
+            warn!(
+                session_id,
+                ?error,
+                "Failed to send local inference progress"
+            );
         }
 
-        let user_message = Self::convert_acp_prompt_to_message(&args.prompt);
+        if admitted.is_none() {
+            if let Err(error) = self
+                .append_agent_message_event(&session_id, &run_id, &user_message)
+                .await
+            {
+                let durable_error = DurableRunError {
+                    code: "user_event_persistence_failed".to_string(),
+                    message: error.to_string(),
+                    retryable: true,
+                };
+                let _ = self
+                    .finish_durable_run(&run_id, DurableRunStatus::Failed, Some(&durable_error))
+                    .await;
+                self.clear_active_run(&session_id, &run_id).await;
+                return Err(error);
+            }
+        }
         // The client's trace context must stay attached while the turn's spans and tool calls are polled.
         #[cfg(feature = "otel")]
         let trace_cx = crate::otel::trace_context::extract_from_meta(args.meta.as_ref())
@@ -2330,24 +2759,66 @@ impl AcpConnection {
         let stream = match reply.await {
             Ok(stream) => stream,
             Err(error) => {
+                let durable_error = DurableRunError {
+                    code: "reply_start_failed".to_string(),
+                    message: error.to_string(),
+                    retryable: false,
+                };
+                let _ = self
+                    .finish_durable_run(&run_id, DurableRunStatus::Failed, Some(&durable_error))
+                    .await;
                 self.clear_active_run(&session_id, &run_id).await;
                 let _ = Self::send_active_run_update(cx, &args.session_id, None);
                 return Err(agent_client_protocol::Error::internal_error()
                     .data(format!("Error getting agent reply: {error}")));
             }
         };
-        let forward =
-            self.forward_agent_stream(cx, &args.session_id, &session_id, &cancel_token, stream);
+        let forward = self.forward_agent_stream(
+            cx,
+            &args.session_id,
+            &session_id,
+            &run_id,
+            &cancel_token,
+            stream,
+        );
         #[cfg(feature = "otel")]
         let forward = opentelemetry::context::FutureExt::with_context(forward, trace_cx);
         let stream_result = forward.await;
-        self.clear_active_run(&session_id, &run_id).await;
-        Self::send_active_run_update(cx, &args.session_id, None)?;
-        let usage_result = self
-            .send_session_usage_updates(cx, &args.session_id, &session_id, &mut None)
+        let (terminal_status, durable_error) = match &stream_result {
+            Ok(outcome) if outcome.was_cancelled => (DurableRunStatus::Cancelled, None),
+            Ok(_) => (DurableRunStatus::Completed, None),
+            Err(error) => (
+                DurableRunStatus::Failed,
+                Some(DurableRunError {
+                    code: "agent_stream_failed".to_string(),
+                    message: error.to_string(),
+                    retryable: false,
+                }),
+            ),
+        };
+        let durable_result = self
+            .finish_durable_run(&run_id, terminal_status, durable_error.as_ref())
             .await;
+        self.clear_active_run(&session_id, &run_id).await;
+        if let Err(error) = Self::send_active_run_update(cx, &args.session_id, None) {
+            warn!(session_id, ?error, "Failed to announce completed run");
+        }
+        let session = match self
+            .send_session_usage_updates(cx, &args.session_id, &session_id, &mut None)
+            .await
+        {
+            Ok(session) => session,
+            Err(error) => {
+                warn!(session_id, ?error, "Failed to deliver final usage update");
+                self.services
+                    .session_manager
+                    .get_session(&session_id, false)
+                    .await
+                    .internal_err_ctx("Failed to load completed session")?
+            }
+        };
+        durable_result?;
         let outcome = stream_result?;
-        let session = usage_result?;
 
         let stop_reason =
             prompt_stop_reason(outcome.was_cancelled, outcome.output_token_limit_reached);
@@ -2379,12 +2850,87 @@ impl AcpConnection {
                 .data("prompt must contain steerable content"));
         }
 
-        let message_id = format!("steer_{}", Uuid::new_v4());
+        let proposed_message_id = req
+            .message_id
+            .clone()
+            .unwrap_or_else(|| format!("steer_{}", Uuid::new_v4()));
+        let admitted = if let Some(guard) = &self.conversation_guard {
+            let message_id = req.message_id.as_deref().ok_or_else(|| {
+                agent_client_protocol::Error::invalid_params()
+                    .data("Domainry Runtime requires a stable steer messageId")
+            })?;
+            let conversation_context = req.conversation_context.as_deref().ok_or_else(|| {
+                agent_client_protocol::Error::invalid_params()
+                    .data("Domainry Runtime requires a signed steer Conversation context")
+            })?;
+            let guard_message = crate::conversation_guard::canonical_guard_message(&req.prompt)
+                .invalid_params_err_ctx("Guard rejected ACP steer shape")?;
+            let admitted = guard
+                .admit_message(
+                    self.services.session_manager.storage(),
+                    crate::conversation_guard::MessageAdmissionRequest {
+                        session_id: &req.session_id,
+                        message_id,
+                        conversation_context,
+                        guard_content: &guard_message.content,
+                        guard_attachments: guard_message.attachments,
+                        use_kind: "steer",
+                        proposed_run_id: &active_run_id,
+                    },
+                )
+                .await;
+            let admitted = match admitted {
+                Ok(admitted) => admitted,
+                Err(error) => {
+                    let status = guard
+                        .admission_status(self.services.session_manager.storage(), message_id)
+                        .await
+                        .ok()
+                        .flatten();
+                    return Err(conversation_guard_error(
+                        "Steer message was not admitted",
+                        message_id,
+                        status.as_deref(),
+                        error,
+                    ));
+                }
+            };
+            if admitted.already_processed {
+                return Ok(SteerSessionResponse {
+                    run_id: active_run_id,
+                    message_id: admitted.message_id,
+                });
+            }
+            Some(admitted)
+        } else {
+            None
+        };
+        let message_id = admitted
+            .as_ref()
+            .map(|value| value.message_id.clone())
+            .unwrap_or(proposed_message_id);
         let message = message.with_id(message_id.clone());
+        if let Some(admitted) = admitted.as_ref() {
+            self.services
+                .session_manager
+                .storage()
+                .commit_guarded_steer_handoff(
+                    &DurableSessionId(req.session_id.clone()),
+                    &DurableRunId(active_run_id.clone()),
+                    &admitted.message_id,
+                    self.durable_agent_payload(&message)?,
+                )
+                .await
+                .internal_err_ctx("Failed to commit guarded steer handoff")?;
+        }
         self.services
-            .steer(&req.session_id, message)
+            .steer(&req.session_id, message.clone())
             .await
             .internal_err()?;
+        if admitted.is_none() {
+            self.append_agent_message_event(&req.session_id, &active_run_id, &message)
+                .await?;
+        }
 
         if let Some(cx) = self.client_cx.get() {
             let _ = Self::send_queued_steer_update(
@@ -2413,6 +2959,19 @@ impl AcpConnection {
         if let Some(token) = token {
             info!(session_id = %session_id, "prompt cancelled");
             token.cancel();
+            if let Some(run_id) = self.runs().agent_run_id(&session_id) {
+                if let Err(error) = self
+                    .finish_durable_run(&run_id, DurableRunStatus::Cancelled, None)
+                    .await
+                {
+                    warn!(
+                        session_id,
+                        run_id,
+                        ?error,
+                        "Failed to persist Run cancellation"
+                    );
+                }
+            }
         } else if !self.has_session(&session_id) {
             warn!(session_id = %session_id, "cancel request for unknown session");
         }
@@ -2425,6 +2984,7 @@ impl AcpConnection {
         session_id: &str,
         model_id: &str,
     ) -> Result<(), agent_client_protocol::Error> {
+        self.reject_guarded_runtime_config_change("model")?;
         self.open_session(session_id).await?;
         let current_provider = self
             .services
@@ -2515,6 +3075,7 @@ impl AcpConnection {
         session_id: &str,
         mode_id: &str,
     ) -> Result<SetSessionModeResponse, agent_client_protocol::Error> {
+        self.reject_guarded_runtime_config_change("mode")?;
         let mode = mode_id.parse::<GooseMode>().map_err(|_| {
             agent_client_protocol::Error::invalid_params()
                 .data(format!("Invalid mode: {}", mode_id))
@@ -2536,6 +3097,7 @@ impl AcpConnection {
         session_id: &str,
         effort_id: &str,
     ) -> Result<(), agent_client_protocol::Error> {
+        self.reject_guarded_runtime_config_change("thinking effort")?;
         self.open_session(session_id).await?;
         self.services
             .update_thinking_effort(session_id, effort_id)
@@ -2553,6 +3115,7 @@ impl AcpConnection {
         context_limit: Option<usize>,
         request_params: Option<std::collections::HashMap<String, serde_json::Value>>,
     ) -> Result<(), agent_client_protocol::Error> {
+        self.reject_guarded_runtime_config_change("provider")?;
         let config = self.config()?;
         self.open_session(session_id).await?;
         let current_provider = self
@@ -2639,6 +3202,18 @@ impl AcpConnection {
         info!(session_id = %session_id, "ACP session closed");
         Ok(CloseSessionResponse::new())
     }
+
+    fn reject_guarded_runtime_config_change(
+        &self,
+        field: &str,
+    ) -> Result<(), agent_client_protocol::Error> {
+        if self.conversation_guard.is_some() {
+            return Err(agent_client_protocol::Error::invalid_params().data(format!(
+                "Domainry Runtime {field} is fixed by the Environment"
+            )));
+        }
+        Ok(())
+    }
 }
 
 pub struct AcpConnectionHandler {
@@ -2712,6 +3287,7 @@ pub async fn run(builtins: Vec<String>, enable_scheduler: bool) -> Result<()> {
             additional_source_roots: Vec::new(),
             session_cwd: None,
             enable_scheduler,
+            conversation_guard: None,
         },
     );
     let connection = server.create_connection().await?;
@@ -2721,6 +3297,7 @@ pub async fn run(builtins: Vec<String>, enable_scheduler: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::conversation::message::InferenceMetadata;
     use crate::session::session_manager::SessionType;
     use agent_client_protocol::schema::v1::{
         EmbeddedResource, EnvVariable, McpServer, McpServerHttp, McpServerSse, McpServerStdio,
@@ -2764,6 +3341,63 @@ mod tests {
 
         fn update(&self, current: &str, values: &[&str]) {
             self.updates.send_replace(Self::support(current, values));
+        }
+    }
+
+    #[test]
+    fn domainry_event_projection_removes_external_agent_payloads() {
+        let mut arguments = serde_json::Map::new();
+        arguments.insert(
+            "command".to_string(),
+            serde_json::Value::String("secret command".to_string()),
+        );
+        let mut tool_call = CallToolRequestParams::new("shell");
+        tool_call.arguments = Some(arguments);
+        let mut message = Message::assistant()
+            .with_text("visible answer")
+            .with_tool_request_with_metadata(
+                "tool-1",
+                Ok(tool_call),
+                None,
+                Some(serde_json::json!({
+                    "goose.acp.kind": "execute",
+                    "secret": "private metadata"
+                })),
+            )
+            .with_tool_response(
+                "tool-1",
+                Ok(CallToolResult::success(vec![
+                    rmcp::model::ContentBlock::text("secret output"),
+                ])),
+            )
+            .with_thinking("secret reasoning", "secret signature");
+        message.metadata.inference = Some(InferenceMetadata {
+            provider: "codex-acp".to_string(),
+            requested_model: "model".to_string(),
+            resolved_model: None,
+            provider_session_id: Some("secret provider session".to_string()),
+        });
+        message
+            .metadata
+            .operation_logs
+            .push("secret operation log".to_string());
+
+        let projected = domainry_event_message(&message);
+        let encoded = serde_json::to_string(&projected).unwrap();
+
+        assert!(encoded.contains("visible answer"));
+        assert!(encoded.contains("external_tool"));
+        assert!(encoded.contains("execute"));
+        for secret in [
+            "secret command",
+            "private metadata",
+            "secret output",
+            "secret reasoning",
+            "secret signature",
+            "secret provider session",
+            "secret operation log",
+        ] {
+            assert!(!encoded.contains(secret), "event leaked {secret}");
         }
     }
 
@@ -3701,6 +4335,7 @@ print(\"hello, world\")
             additional_source_roots: Vec::new(),
             session_cwd: None,
             live_voice,
+            conversation_guard: None,
         })
         .await
         .unwrap();
@@ -3834,6 +4469,7 @@ print(\"hello, world\")
                 additional_source_roots: Vec::new(),
                 session_cwd: None,
                 live_voice,
+                conversation_guard: None,
             })
             .await
             .unwrap(),
@@ -3973,6 +4609,7 @@ print(\"hello, world\")
                             additional_source_roots: Vec::new(),
                             session_cwd: None,
                             live_voice,
+                            conversation_guard: None,
                         })
                         .await
                         .unwrap(),

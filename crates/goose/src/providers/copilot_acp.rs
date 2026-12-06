@@ -4,10 +4,9 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use crate::acp::{
-    configured_model_for_provider, extension_configs_to_mcp_servers, AcpProvider,
-    AcpProviderConfig, ACP_CURRENT_MODEL,
+    configured_model_for_provider, extension_configs_to_mcp_servers, resolve_acp_command,
+    AcpProvider, AcpProviderConfig, ACP_CURRENT_MODEL,
 };
-use crate::config::search_path::SearchPaths;
 use crate::config::{Config, GooseMode};
 use crate::providers::base::{
     current_working_dir, ProviderDef, ProviderDescriptor, ProviderMetadata,
@@ -58,9 +57,7 @@ impl CopilotAcpProvider {
         Box::pin(async move {
             let config = Config::global();
             // with_npm() includes npm global bin dir (desktop app PATH may not)
-            let resolved_command = SearchPaths::builder()
-                .with_npm()
-                .resolve(COPILOT_ACP_BINARY)?;
+            let resolved_command = resolve_acp_command(COPILOT_ACP_BINARY)?;
             let goose_mode = config.resolve_goose_mode()?;
             let model = if use_default_model {
                 ACP_CURRENT_MODEL.to_string()
@@ -86,6 +83,9 @@ impl CopilotAcpProvider {
                 args,
                 env: vec![],
                 env_remove: vec![],
+                clear_env: config.has_runtime_overrides(),
+                suppress_diagnostic_content: config.has_runtime_overrides(),
+                authentication: None,
                 work_dir: working_dir,
                 mcp_servers: extension_configs_to_mcp_servers(&extensions),
                 session_mode_id: mode_mapping[&goose_mode].first().cloned(),

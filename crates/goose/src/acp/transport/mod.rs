@@ -1,4 +1,5 @@
 pub mod auth;
+mod domainry;
 #[cfg(any(feature = "rustls-tls", feature = "native-tls"))]
 pub mod tls;
 
@@ -50,10 +51,6 @@ impl AcpOriginPolicy {
             exact_origins: origins.into(),
             allow_loopback: true,
         }
-    }
-
-    fn local_default() -> Self {
-        Self::loopback_and(Self::file_origins(Vec::new()))
     }
 
     fn file_origins(mut origins: Vec<HeaderValue>) -> Vec<HeaderValue> {
@@ -185,6 +182,22 @@ fn aux_cors_layer() -> CorsLayer {
         ])
 }
 
+fn domainry_cors_layer(policy: AcpOriginPolicy) -> CorsLayer {
+    CorsLayer::new()
+        .allow_origin(AllowOrigin::predicate(move |origin, _request_parts| {
+            policy.origin_allowed(origin)
+        }))
+        .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
+        .allow_headers([
+            header::CONTENT_TYPE,
+            header::ACCEPT,
+            HeaderName::from_static("x-secret-key"),
+            HeaderName::from_static("x-domainry-activity-token"),
+            HeaderName::from_static("x-domainry-control-token"),
+            HeaderName::from_static("last-event-id"),
+        ])
+}
+
 fn create_acp_router_inner(server: Arc<AcpServer>, policy: AcpOriginPolicy) -> Router {
     AcpHttpServer::new(move || LazyAcpConnection::new(server.clone()))
         .with_options(acp_http_options())
@@ -228,10 +241,10 @@ pub fn create_router(
     require_token: bool,
     additional_allowed_origins: Vec<HeaderValue>,
 ) -> Router {
-    let policy = if !additional_allowed_origins.is_empty() {
+    let policy = if require_token {
+        AcpOriginPolicy::loopback_and(AcpOriginPolicy::file_origins(additional_allowed_origins))
+    } else if !additional_allowed_origins.is_empty() {
         AcpOriginPolicy::exact(additional_allowed_origins)
-    } else if require_token {
-        AcpOriginPolicy::local_default()
     } else {
         AcpOriginPolicy::loopback()
     };
@@ -245,4 +258,19 @@ pub fn create_router(
         .layer(aux_cors_layer());
 
     acp_routes.merge(aux_routes)
+}
+
+pub fn create_domainry_router(
+    server: Arc<AcpServer>,
+    secret_key: String,
+    additional_allowed_origins: Vec<HeaderValue>,
+) -> Router {
+    let policy =
+        AcpOriginPolicy::loopback_and(AcpOriginPolicy::file_origins(additional_allowed_origins));
+    let runtime_routes = domainry::routes(Arc::clone(&server), Some(secret_key));
+    Router::new()
+        .route("/health", get(health))
+        .route("/status", get(health))
+        .merge(runtime_routes)
+        .layer(domainry_cors_layer(policy))
 }

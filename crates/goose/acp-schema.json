@@ -826,6 +826,12 @@
         },
         "expectedRunId": {
           "type": "string"
+        },
+        "messageId": {
+          "type": "string"
+        },
+        "conversationContext": {
+          "type": "string"
         }
       },
       "required": [
@@ -5066,6 +5072,179 @@
       "x-side": "agent",
       "x-method": "_goose/unstable/session/info"
     },
+    "GetDeliveryEvidenceRequest": {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "type": "string"
+        },
+        "expectedRunId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "sessionId",
+        "expectedRunId"
+      ],
+      "description": "Return Runtime-observed delivery evidence for the latest terminal Run in a Session.",
+      "x-side": "agent",
+      "x-method": "_domainry/code/delivery-evidence"
+    },
+    "DeliveryEvidenceRunStatus": {
+      "type": "string",
+      "enum": [
+        "completed",
+        "failed",
+        "cancelled"
+      ]
+    },
+    "DeliveryEvidenceVerificationStatus": {
+      "type": "string",
+      "enum": [
+        "verified",
+        "not_verified"
+      ]
+    },
+    "DeliveryEvidenceRepository": {
+      "type": "object",
+      "properties": {
+        "branch": {
+          "type": "string"
+        },
+        "head": {
+          "type": "string"
+        },
+        "clean": {
+          "type": "boolean"
+        },
+        "observedChangeCount": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "clean",
+        "observedChangeCount"
+      ]
+    },
+    "DeliveryEvidencePullRequest": {
+      "type": "object",
+      "properties": {
+        "number": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "title": {
+          "type": "string"
+        },
+        "state": {
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
+        },
+        "isDraft": {
+          "type": "boolean"
+        },
+        "headRefName": {
+          "type": "string"
+        },
+        "baseRefName": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "number",
+        "title",
+        "state",
+        "url",
+        "isDraft",
+        "headRefName",
+        "baseRefName"
+      ]
+    },
+    "DeliveryEvidencePullRequestStatus": {
+      "type": "object",
+      "properties": {
+        "verificationStatus": {
+          "$ref": "#/$defs/DeliveryEvidenceVerificationStatus"
+        },
+        "provider": {
+          "type": "string"
+        },
+        "pullRequest": {
+          "$ref": "#/$defs/DeliveryEvidencePullRequest"
+        }
+      },
+      "required": [
+        "verificationStatus",
+        "provider"
+      ]
+    },
+    "DeliveryEvidenceCheck": {
+      "type": "object",
+      "properties": {
+        "verificationStatus": {
+          "$ref": "#/$defs/DeliveryEvidenceVerificationStatus"
+        }
+      },
+      "required": [
+        "verificationStatus"
+      ]
+    },
+    "GetDeliveryEvidenceResponse": {
+      "type": "object",
+      "properties": {
+        "contractVersion": {
+          "type": "string"
+        },
+        "workspaceId": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": "string"
+        },
+        "runId": {
+          "type": "string"
+        },
+        "runStatus": {
+          "$ref": "#/$defs/DeliveryEvidenceRunStatus"
+        },
+        "observedAt": {
+          "type": "integer"
+        },
+        "repository": {
+          "$ref": "#/$defs/DeliveryEvidenceRepository"
+        },
+        "pullRequest": {
+          "$ref": "#/$defs/DeliveryEvidencePullRequestStatus"
+        },
+        "tests": {
+          "$ref": "#/$defs/DeliveryEvidenceCheck"
+        },
+        "deployment": {
+          "$ref": "#/$defs/DeliveryEvidenceCheck"
+        },
+        "release": {
+          "$ref": "#/$defs/DeliveryEvidenceCheck"
+        }
+      },
+      "required": [
+        "contractVersion",
+        "workspaceId",
+        "sessionId",
+        "runId",
+        "runStatus",
+        "observedAt",
+        "repository",
+        "pullRequest",
+        "tests",
+        "deployment",
+        "release"
+      ],
+      "x-side": "agent",
+      "x-method": "_domainry/code/delivery-evidence"
+    },
     "TruncateSessionConversationRequest_unstable": {
       "type": "object",
       "properties": {
@@ -7942,6 +8121,15 @@
                 {
                   "allOf": [
                     {
+                      "$ref": "#/$defs/GetDeliveryEvidenceRequest"
+                    }
+                  ],
+                  "description": "Params for _domainry/code/delivery-evidence",
+                  "title": "GetDeliveryEvidenceRequest"
+                },
+                {
+                  "allOf": [
+                    {
                       "$ref": "#/$defs/TruncateSessionConversationRequest_unstable"
                     }
                   ],
@@ -8711,6 +8899,14 @@
                         }
                       ],
                       "title": "GetSessionInfoResponse_unstable"
+                    },
+                    {
+                      "allOf": [
+                        {
+                          "$ref": "#/$defs/GetDeliveryEvidenceResponse"
+                        }
+                      ],
+                      "title": "GetDeliveryEvidenceResponse"
                     },
                     {
                       "allOf": [

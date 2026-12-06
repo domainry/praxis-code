@@ -1669,7 +1669,14 @@ fn test_app_tool_call_applies_extension_mutation() {
     write_acp_global_config(DEFAULT_ACP_TEST_CONFIG);
     run_test(async move {
         let openai = OpenAiFixture::new(vec![], Arc::new(IgnoreSessionId)).await;
-        let mut conn = AcpServerConnection::new(TestConnectionConfig::default(), openai).await;
+        let mut conn = AcpServerConnection::new(
+            TestConnectionConfig {
+                builtins: vec!["todo".to_string()],
+                ..Default::default()
+            },
+            openai,
+        )
+        .await;
         let SessionData { session, .. } = conn.new_session().await.unwrap();
         let session_id = session.session_id().0.to_string();
         conn.set_mode(&session_id, "auto").await.unwrap();
@@ -1679,7 +1686,7 @@ fn test_app_tool_call_applies_extension_mutation() {
             "_goose/unstable/tools/list",
             serde_json::json!({
                 "sessionId": session_id,
-                "extensionName": "analyze"
+                "extensionName": "todo"
             }),
         )
         .await
@@ -1695,7 +1702,7 @@ fn test_app_tool_call_applies_extension_mutation() {
                 "name": "extensionmanager__manage_extensions",
                 "arguments": {
                     "action": "disable",
-                    "extension_name": "analyze"
+                    "extension_name": "todo"
                 }
             }),
         )
@@ -1708,7 +1715,7 @@ fn test_app_tool_call_applies_extension_mutation() {
             "_goose/unstable/tools/list",
             serde_json::json!({
                 "sessionId": session_id,
-                "extensionName": "analyze"
+                "extensionName": "todo"
             }),
         )
         .await

@@ -1,7 +1,6 @@
 packages:
   - 'goose-acp-client'
   - 'goose-acp'
-  - 'desktop'
   - 'goose-binary/*'
 
 registry: https://registry.npmjs.org/
@@ -17,7 +16,6 @@ overrides:
   # once `pnpm why <pkg>` shows no version below its range.
   # Held back by cosmiconfig@7 (via react-select → babel-plugin-macros).
   'yaml@>=1.0.0 <1.10.3': 1.10.3
-  # Held back by minimatch@3 (electron-builder, electron-forge, eslint-plugin-react).
   'brace-expansion@<1.1.22': 1.1.22
   # Held back by minimatch@5 and minimatch@9.
   'brace-expansion@>=2.0.0 <2.1.8': 2.1.8
@@ -27,8 +25,4 @@ overrides:
   'picomatch@>=4.0.0 <4.0.4': 4.0.7
 allowBuilds:
   '@modelcontextprotocol/ext-apps': true
-  electron: true
-  electron-winstaller: true
   esbuild: true
-# Electron Forge resolves @electron/node-gyp from git.
-blockExoticSubdeps: false

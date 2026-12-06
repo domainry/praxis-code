@@ -4,10 +4,9 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use crate::acp::{
-    configured_model_for_provider, extension_configs_to_mcp_servers, AcpProvider,
-    AcpProviderConfig, ACP_CURRENT_MODEL,
+    configured_model_for_provider, extension_configs_to_mcp_servers, resolve_acp_command,
+    AcpProvider, AcpProviderConfig, ACP_CURRENT_MODEL,
 };
-use crate::config::search_path::SearchPaths;
 use crate::config::Config;
 use crate::providers::base::{
     current_working_dir, ProviderDef, ProviderDescriptor, ProviderMetadata,
@@ -52,7 +51,7 @@ impl PiAcpProvider {
     ) -> BoxFuture<'static, Result<AcpProvider>> {
         Box::pin(async move {
             let config = Config::global();
-            let resolved_command = SearchPaths::builder().with_npm().resolve(PI_ACP_BINARY)?;
+            let resolved_command = resolve_acp_command(PI_ACP_BINARY)?;
             let goose_mode = config.resolve_goose_mode()?;
             let model = if use_default_model {
                 ACP_CURRENT_MODEL.to_string()
@@ -71,6 +70,9 @@ impl PiAcpProvider {
                 args: vec![],
                 env: vec![],
                 env_remove: vec![],
+                clear_env: config.has_runtime_overrides(),
+                suppress_diagnostic_content: config.has_runtime_overrides(),
+                authentication: None,
                 work_dir: working_dir,
                 mcp_servers: extension_configs_to_mcp_servers(&extensions),
                 session_mode_id: None,

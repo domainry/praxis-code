@@ -262,6 +262,7 @@ fn normalize_legacy_provider_thinking_effort(
 pub enum GoosePlatform {
     GooseDesktop,
     GooseCli,
+    DomainryRuntime,
 }
 
 impl fmt::Display for GoosePlatform {
@@ -269,6 +270,7 @@ impl fmt::Display for GoosePlatform {
         match self {
             GoosePlatform::GooseCli => write!(f, "goose-cli"),
             GoosePlatform::GooseDesktop => write!(f, "goose-desktop"),
+            GoosePlatform::DomainryRuntime => write!(f, "domainry-runtime"),
         }
     }
 }
@@ -488,8 +490,7 @@ impl StateMachineServices {
                     ))
             })
             .collect();
-        let set = ExtensionSet::new(&session.id, Some(session.working_dir.clone()), extensions)?
-            .with_container(session.container.clone());
+        let set = ExtensionSet::new(&session.id, Some(session.working_dir.clone()), extensions)?;
         Ok(self.resolve_tools(&set).await)
     }
 
@@ -689,7 +690,31 @@ impl StateMachineServices {
             let _lifetime = self.runtime.lock_lifetime(session_id).await;
             self.runtime
                 .runs
-                .start_prompt_run(session_id, run_id, cancel_token)?;
+                .start_prompt_run(session_id, run_id.clone(), cancel_token)?;
+            let session = match self.session_manager.get_session(session_id, false).await {
+                Ok(session) => session,
+                Err(error) => {
+                    self.runtime.runs.remove_agent_run(session_id, &run_id);
+                    return Err(super::active_run::StartRunError::Persistence {
+                        message: error.to_string(),
+                    });
+                }
+            };
+            if let Err(error) = self
+                .session_manager
+                .storage()
+                .create_run(
+                    &session.workspace_id,
+                    &domainry_code_protocol::SessionId(session_id.to_string()),
+                    &domainry_code_protocol::RunId(run_id.clone()),
+                )
+                .await
+            {
+                self.runtime.runs.remove_agent_run(session_id, &run_id);
+                return Err(super::active_run::StartRunError::Persistence {
+                    message: error.to_string(),
+                });
+            }
             self.extension_manager
                 .attach_client(session_id, attachment.client.clone());
             self.runtime.attach(session_id, connection, attachment);
@@ -787,7 +812,84 @@ impl StateMachineServices {
 
     pub async fn provider(&self, session_id: &str) -> Result<Arc<dyn Provider>> {
         let session = self.session_manager.get_session(session_id, false).await?;
-        self.providers.provider_for(&session).await
+        let provider = self.providers.provider_for(&session).await?;
+        let Some(created_provider_session_id) = provider.provider_session_id() else {
+            return Ok(provider);
+        };
+        let storage = self.session_manager.storage();
+        let binding = storage.external_agent_session_binding(session_id).await?;
+        match binding {
+            None => {
+                storage
+                    .bind_external_agent_session(
+                        session_id,
+                        provider.get_name(),
+                        &created_provider_session_id,
+                        false,
+                    )
+                    .await?;
+            }
+            Some((bound_provider, bound_session))
+                if bound_provider == provider.get_name()
+                    && bound_session == created_provider_session_id => {}
+            Some((bound_provider, bound_session)) if bound_provider == provider.get_name() => {
+                if let Err(error) = provider.resume(&bound_session).await {
+                    if matches!(&self.goose_platform, GoosePlatform::DomainryRuntime) {
+                        return Err(anyhow!(
+                            "Could not restore external Agent Session {} for Workspace Session {}: {}",
+                            bound_session,
+                            session_id,
+                            error
+                        ));
+                    }
+                    warn!(
+                        provider = provider.get_name(),
+                        workspace_session = session_id,
+                        saved_provider_session = %bound_session,
+                        %error,
+                        "Could not resume provider session; replacing the local Goose binding"
+                    );
+                    storage
+                        .bind_external_agent_session(
+                            session_id,
+                            provider.get_name(),
+                            &created_provider_session_id,
+                            true,
+                        )
+                        .await?;
+                } else {
+                    let resumed_id = provider.provider_session_id().ok_or_else(|| {
+                        anyhow!("external Agent stopped reporting its Session after resume")
+                    })?;
+                    if resumed_id != bound_session {
+                        return Err(anyhow!(
+                            "external Agent resumed Session {} as {}",
+                            bound_session,
+                            resumed_id
+                        ));
+                    }
+                }
+            }
+            Some((bound_provider, _)) => {
+                if matches!(&self.goose_platform, GoosePlatform::DomainryRuntime) {
+                    return Err(anyhow!(
+                        "Workspace Session {} is bound to external Agent Provider {}, not {}",
+                        session_id,
+                        bound_provider,
+                        provider.get_name()
+                    ));
+                }
+                storage
+                    .bind_external_agent_session(
+                        session_id,
+                        provider.get_name(),
+                        &created_provider_session_id,
+                        true,
+                    )
+                    .await?;
+            }
+        }
+        Ok(provider)
     }
 
     pub async fn model_config_for_session(
@@ -1274,23 +1376,6 @@ impl StateMachineServices {
         let provider = self.provider(&session_id).await?;
         let model_config = self.effective_model_config_for_session(&session_id).await?;
 
-        let session = session_manager.get_session(&session_id, true).await?;
-        let saved_provider_session_id = session
-            .conversation
-            .as_ref()
-            .and_then(|conversation| {
-                super::latest_provider_session_id(conversation.messages(), provider.get_name())
-            })
-            .map(str::to_string);
-        if let Some(saved_provider_session_id) = saved_provider_session_id {
-            if let Err(error) = provider.resume(&saved_provider_session_id).await {
-                warn!(
-                    provider = provider.get_name(),
-                    %error,
-                    "Could not resume provider session; continuing with a handoff"
-                );
-            }
-        }
         if let Err(error) = provider.apply_model_selection(&model_config).await {
             warn!(
                 provider = provider.get_name(),
@@ -1320,8 +1405,9 @@ impl StateMachineServices {
             .session(&session_id)
             .tool_snapshot();
         let reply_span = tracing::Span::current();
+        let run_id = self.runtime.runs.agent_run_id(&session_id);
 
-        Ok(Box::pin(
+        let stream = Box::pin(
             async_stream::try_stream! {
                 let (tx, mut rx) = mpsc::unbounded_channel::<AgentEvent>();
                 let emit = Emitter::new(tx, cancel.clone());
@@ -1354,7 +1440,8 @@ impl StateMachineServices {
                 }
             }
             .instrument(reply_span),
-        ))
+        );
+        Ok(crate::session_context::with_run_id_stream(run_id, stream))
     }
 
     /// Pins `provider` to the session instead of letting the provider manager

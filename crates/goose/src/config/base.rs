@@ -48,6 +48,8 @@ pub enum ConfigError {
     KeyringError(String),
     #[error("Failed to lock config file: {0}")]
     LockError(String),
+    #[error("Runtime configuration is already sealed")]
+    RuntimeConfigSealed,
     #[error("Secret stored using file-based fallback")]
     FallbackToFileStorage,
 }
@@ -126,6 +128,12 @@ pub struct Config {
     guard: Mutex<()>,
     secrets_cache: Arc<Mutex<Option<HashMap<String, Value>>>>,
     generation: AtomicU64,
+    runtime_overrides: OnceCell<RuntimeConfigOverrides>,
+}
+
+struct RuntimeConfigOverrides {
+    params: HashMap<String, Value>,
+    secrets: HashMap<String, Value>,
 }
 
 enum SecretStorage {
@@ -214,6 +222,7 @@ impl Default for Config {
             guard: Mutex::new(()),
             secrets_cache: Arc::new(Mutex::new(None)),
             generation: AtomicU64::new(0),
+            runtime_overrides: OnceCell::new(),
         };
 
         let keyring_disabled = env::var("GOOSE_DISABLE_KEYRING").is_ok()
@@ -227,6 +236,7 @@ impl Default for Config {
             guard: Mutex::new(()),
             secrets_cache: Arc::new(Mutex::new(None)),
             generation: AtomicU64::new(0),
+            runtime_overrides: OnceCell::new(),
         }
     }
 }
@@ -427,6 +437,20 @@ impl Config {
         GLOBAL_CONFIG.get_or_init(Config::default)
     }
 
+    pub fn install_runtime_overrides(
+        &self,
+        params: HashMap<String, Value>,
+        secrets: HashMap<String, Value>,
+    ) -> Result<(), ConfigError> {
+        self.runtime_overrides
+            .set(RuntimeConfigOverrides { params, secrets })
+            .map_err(|_| ConfigError::RuntimeConfigSealed)
+    }
+
+    pub(crate) fn has_runtime_overrides(&self) -> bool {
+        self.runtime_overrides.get().is_some()
+    }
+
     /// Create a new configuration instance with custom paths
     ///
     /// This is primarily useful for testing or for applications that need
@@ -446,6 +470,7 @@ impl Config {
             guard: Mutex::new(()),
             secrets_cache: Arc::new(Mutex::new(None)),
             generation: AtomicU64::new(0),
+            runtime_overrides: OnceCell::new(),
         })
     }
 
@@ -465,6 +490,7 @@ impl Config {
             guard: Mutex::new(()),
             secrets_cache: Arc::new(Mutex::new(None)),
             generation: AtomicU64::new(0),
+            runtime_overrides: OnceCell::new(),
         })
     }
 
@@ -480,6 +506,7 @@ impl Config {
             guard: Mutex::new(()),
             secrets_cache: Arc::new(Mutex::new(None)),
             generation: AtomicU64::new(0),
+            runtime_overrides: OnceCell::new(),
         })
     }
 
@@ -494,6 +521,9 @@ impl Config {
     }
 
     pub fn clear(&self) -> Result<(), ConfigError> {
+        if self.runtime_overrides.get().is_some() {
+            return Err(ConfigError::RuntimeConfigSealed);
+        }
         Ok(std::fs::remove_file(self.write_path())?)
     }
 
@@ -504,6 +534,9 @@ impl Config {
     /// Load only the writable config file for read-modify-write operations.
     /// Returns an empty mapping if the file doesn't exist or can't be parsed.
     fn load_write_config(&self) -> Result<Mapping, ConfigError> {
+        if self.runtime_overrides.get().is_some() {
+            return Err(ConfigError::RuntimeConfigSealed);
+        }
         if !self.write_path().exists() {
             return Ok(Mapping::new());
         }
@@ -637,6 +670,9 @@ impl Config {
     }
 
     fn save_values(&self, values: &Mapping) -> Result<(), ConfigError> {
+        if self.runtime_overrides.get().is_some() {
+            return Err(ConfigError::RuntimeConfigSealed);
+        }
         let target_path = self.config_write_target_path()?;
 
         // Convert to YAML for storage
@@ -771,6 +807,13 @@ impl Config {
     /// - The value cannot be deserialized into the requested type
     /// - There is an error reading the config file
     pub fn get_param<T: for<'de> Deserialize<'de>>(&self, key: &str) -> Result<T, ConfigError> {
+        if let Some(overrides) = self.runtime_overrides.get() {
+            let value = overrides
+                .params
+                .get(key)
+                .ok_or_else(|| ConfigError::NotFound(key.to_string()))?;
+            return Ok(serde_json::from_value(value.clone())?);
+        }
         let env_key = key.to_uppercase();
         if let Ok(val) = env::var(&env_key) {
             let value = Self::parse_env_value(&val)?;
@@ -800,6 +843,13 @@ impl Config {
         &self,
         key: &str,
     ) -> Result<T, ConfigError> {
+        if let Some(overrides) = self.runtime_overrides.get() {
+            let value = overrides
+                .params
+                .get(key)
+                .ok_or_else(|| ConfigError::NotFound(key.to_string()))?;
+            return Ok(serde_json::from_value(value.clone())?);
+        }
         let env_key = key.to_uppercase();
         match env::var(&env_key) {
             Ok(value) => Ok(serde_json::from_value(Self::parse_env_value(&value)?)?),
@@ -820,6 +870,12 @@ impl Config {
         &self,
         key: &str,
     ) -> Result<Vec<T>, ConfigError> {
+        if let Some(overrides) = self.runtime_overrides.get() {
+            return match overrides.params.get(key) {
+                Some(value) => Ok(vec![serde_json::from_value(value.clone())?]),
+                None => Ok(Vec::new()),
+            };
+        }
         let mut source_values = Vec::new();
         let env_key = key.to_uppercase();
         if let Some(value) = env::var_os(&env_key) {
@@ -955,6 +1011,13 @@ impl Config {
     /// - The value cannot be deserialized into the requested type
     /// - There is an error accessing the keyring
     pub fn get_secret<T: for<'de> Deserialize<'de>>(&self, key: &str) -> Result<T, ConfigError> {
+        if let Some(overrides) = self.runtime_overrides.get() {
+            let value = overrides
+                .secrets
+                .get(key)
+                .ok_or_else(|| ConfigError::NotFound(key.to_string()))?;
+            return Ok(serde_json::from_value(value.clone())?);
+        }
         // First check environment variables (convert to uppercase)
         let env_key = key.to_uppercase();
         if let Ok(val) = env::var(&env_key) {
@@ -976,6 +1039,13 @@ impl Config {
         &self,
         key: &str,
     ) -> Result<T, ConfigError> {
+        if let Some(overrides) = self.runtime_overrides.get() {
+            let value = overrides
+                .secrets
+                .get(key)
+                .ok_or_else(|| ConfigError::NotFound(key.to_string()))?;
+            return Ok(serde_json::from_value(value.clone())?);
+        }
         if let Ok(val) = env::var(key.to_uppercase()) {
             return Ok(serde_json::from_value(Self::parse_env_value(&val)?)?);
         }
@@ -992,7 +1062,8 @@ impl Config {
         primary: &str,
         maybe_secret: &[&str],
     ) -> Result<HashMap<String, String>, ConfigError> {
-        let use_env = env::var(primary.to_uppercase()).is_ok();
+        let use_env =
+            self.runtime_overrides.get().is_none() && env::var(primary.to_uppercase()).is_ok();
         let get_value = |key: &str| -> Result<String, ConfigError> {
             if use_env {
                 env::var(key.to_uppercase()).map_err(|_| ConfigError::NotFound(key.to_string()))
@@ -1094,6 +1165,9 @@ impl Config {
         &self,
         mutate: impl FnOnce(&mut HashMap<String, Value>) -> Result<SecretMutation<T>, ConfigError>,
     ) -> Result<T, ConfigError> {
+        if self.runtime_overrides.get().is_some() {
+            return Err(ConfigError::RuntimeConfigSealed);
+        }
         let _guard = self.guard.lock().unwrap();
         let _storage_lock = self.lock_secrets_for_mutation()?;
         let mut values = self.load_secrets_from_storage()?;
@@ -2327,6 +2401,54 @@ mod tests {
 
         assert_eq!(secrets["TEST_PRIMARY"], "primary_env");
         assert_eq!(secrets["TEST_SECONDARY"], "secondary_env");
+    }
+
+    #[test]
+    fn runtime_overrides_take_precedence_and_seal_secret_storage() {
+        let _guard = env_lock::lock_env([
+            ("RUNTIME_PARAM", Some("environment")),
+            ("RUNTIME_SECRET", Some("environment-secret")),
+            ("UNDECLARED_RUNTIME_PARAM", Some("environment")),
+            ("UNDECLARED_RUNTIME_SECRET", Some("environment-secret")),
+        ]);
+        let config = new_test_config();
+        config
+            .install_runtime_overrides(
+                HashMap::from([(
+                    "runtime_param".to_string(),
+                    Value::String("memory".to_string()),
+                )]),
+                HashMap::from([(
+                    "RUNTIME_SECRET".to_string(),
+                    Value::String("memory-secret".to_string()),
+                )]),
+            )
+            .unwrap();
+
+        assert_eq!(
+            config.get_param::<String>("runtime_param").unwrap(),
+            "memory"
+        );
+        assert_eq!(
+            config.get_secret::<String>("RUNTIME_SECRET").unwrap(),
+            "memory-secret"
+        );
+        assert!(matches!(
+            config.get_param::<String>("UNDECLARED_RUNTIME_PARAM"),
+            Err(ConfigError::NotFound(_))
+        ));
+        assert!(matches!(
+            config.get_secret::<String>("UNDECLARED_RUNTIME_SECRET"),
+            Err(ConfigError::NotFound(_))
+        ));
+        assert!(matches!(
+            config.set_param("another_param", "value"),
+            Err(ConfigError::RuntimeConfigSealed)
+        ));
+        assert!(matches!(
+            config.set_secret("another_secret", &"value"),
+            Err(ConfigError::RuntimeConfigSealed)
+        ));
     }
 
     #[test]

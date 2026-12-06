@@ -10,6 +10,10 @@ tokio::task_local! {
     pub static SESSION_ID: Option<String>;
 }
 
+tokio::task_local! {
+    pub static RUN_ID: Option<String>;
+}
+
 pub async fn with_session_id<F>(session_id: Option<String>, f: F) -> F::Output
 where
     F: std::future::Future,
@@ -33,6 +37,25 @@ pub fn with_session_id_stream<'a, T: Send + 'a>(
 
 pub fn current_session_id() -> Option<String> {
     SESSION_ID.try_with(|id| id.clone()).ok().flatten()
+}
+
+pub fn with_run_id_stream<'a, T: Send + 'a>(
+    run_id: Option<String>,
+    stream: BoxStream<'a, T>,
+) -> BoxStream<'a, T> {
+    Box::pin(futures::stream::unfold(
+        (stream, run_id),
+        |(mut stream, run_id)| async move {
+            RUN_ID
+                .scope(run_id.clone(), stream.next())
+                .await
+                .map(|item| (item, (stream, run_id)))
+        },
+    ))
+}
+
+pub fn current_run_id() -> Option<String> {
+    RUN_ID.try_with(|id| id.clone()).ok().flatten()
 }
 
 pub fn session_id_request_builder() -> oi_kit_providers::api_client::RequestBuilderDecorator {

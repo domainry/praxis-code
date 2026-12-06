@@ -175,7 +175,9 @@ pub async fn run_close_session<C: Connection>() {
     conn.close_session(sid).await.unwrap();
 
     // Provider close drops the connection, so verify via DB not list_sessions.
-    let db_path = data_root.join("sessions").join("sessions.db");
+    let db_path = data_root
+        .join(goose::session::session_manager::SESSIONS_FOLDER)
+        .join(goose::session::session_manager::DB_NAME);
     let pool = SqlitePoolOptions::new()
         .connect(&format!("sqlite:{}?mode=ro", db_path.display()))
         .await

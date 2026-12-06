@@ -5,7 +5,7 @@ use super::{
     derive_extension_name_from_command, session_provider, split_extension_name_prefix, CliSession,
 };
 use console::style;
-use goose::agents::{Container, ExtensionError, StateMachineServices, StateMachineServicesConfig};
+use goose::agents::{ExtensionError, StateMachineServices, StateMachineServicesConfig};
 use goose::config::extensions::name_to_key;
 use goose::config::resolve_extensions_for_new_session;
 use goose::config::{Config, ExtensionConfig, GooseMode};
@@ -195,8 +195,6 @@ pub struct SessionBuilderConfig {
     pub quiet: bool,
     /// Output format (text, json)
     pub output_format: String,
-    /// Docker container to run stdio extensions inside
-    pub container: Option<Container>,
     /// Print generation statistics after headless runs.
     pub stats: bool,
 }
@@ -225,7 +223,6 @@ impl Default for SessionBuilderConfig {
             interactive: false,
             quiet: false,
             output_format: "text".to_string(),
-            container: None,
             stats: false,
         }
     }
@@ -712,18 +709,6 @@ pub async fn try_build_session(session_config: SessionBuilderConfig) -> anyhow::
     )
     .await;
 
-    if session_config.container.is_some() {
-        session_manager
-            .update(&session_id)
-            .container(session_config.container.clone())
-            .apply()
-            .await
-            .unwrap_or_else(|e| {
-                output::render_error(&format!("Failed to set session container: {}", e));
-                process::exit(1);
-            });
-    }
-
     if session_config.resume {
         handle_resumed_session_workdir(&services, &session_id, session_config.interactive).await;
     }
@@ -1148,7 +1133,6 @@ mod tests {
             interactive: true,
             quiet: false,
             output_format: "text".to_string(),
-            container: None,
             stats: false,
         };
 

@@ -1,13 +1,14 @@
 use agent_client_protocol::schema::v1::{
-    Annotations as AcpAnnotations, ClientCapabilities, CloseSessionRequest, ContentBlock,
-    ContentChunk, EnvVariable, HttpHeader, ImageContent, InitializeRequest, InitializeResponse,
-    LoadSessionRequest, McpCapabilities, McpServer, McpServerHttp, McpServerStdio,
-    NewSessionRequest, NewSessionResponse, PromptRequest, PromptResponse, RequestPermissionOutcome,
-    RequestPermissionRequest, RequestPermissionResponse, Role as AcpRole, SessionConfigKind,
-    SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOption,
-    SessionConfigSelectOptions, SessionId, SessionModeState, SessionNotification, SessionUpdate,
-    SetSessionConfigOptionRequest, SetSessionModeRequest, SetSessionModeResponse, StopReason,
-    TextContent, ToolCallContent, ToolCallStatus, ToolKind,
+    Annotations as AcpAnnotations, AuthMethod, AuthMethodId, AuthenticateRequest,
+    ClientCapabilities, CloseSessionRequest, ContentBlock, ContentChunk, EnvVariable, HttpHeader,
+    ImageContent, InitializeRequest, InitializeResponse, LoadSessionRequest, McpCapabilities,
+    McpServer, McpServerHttp, McpServerStdio, Meta, NewSessionRequest, NewSessionResponse,
+    PromptRequest, PromptResponse, RequestPermissionOutcome, RequestPermissionRequest,
+    RequestPermissionResponse, Role as AcpRole, SessionConfigKind, SessionConfigOption,
+    SessionConfigOptionCategory, SessionConfigSelectOption, SessionConfigSelectOptions, SessionId,
+    SessionModeState, SessionNotification, SessionUpdate, SetSessionConfigOptionRequest,
+    SetSessionModeRequest, SetSessionModeResponse, StopReason, TextContent, ToolCallContent,
+    ToolCallStatus, ToolKind,
 };
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::{Agent, Client, ConnectionTo};
@@ -34,6 +35,7 @@ use tokio_util::compat::{TokioAsyncReadCompatExt as _, TokioAsyncWriteCompatExt 
 
 use crate::acp::handoff::{build_handoff_context_memo, memo_token_budget, prompt_token_cost};
 use crate::acp::{map_permission_response, PermissionDecision};
+use crate::config::search_path::SearchPaths;
 use crate::config::{Config, ExtensionConfig, GooseMode};
 use crate::conversation::message::{Message, MessageContent, TOOL_META_EXTERNAL_DISPATCH_KEY};
 use crate::permission::permission_confirmation::PrincipalType;
@@ -51,6 +53,31 @@ use oi_kit_providers::thinking::{
 /// Sentinel: resolved to the actual model name during connect().
 pub const ACP_CURRENT_MODEL: &str = "current";
 
+const DOMAINRY_CODING_AGENT_ROOT: &str = "/opt/domainry-coding-agents/node_modules";
+
+pub(crate) fn resolve_acp_command(binary: &str) -> Result<PathBuf> {
+    if !Config::global().has_runtime_overrides() {
+        return SearchPaths::builder().with_npm().resolve(binary);
+    }
+
+    let package_root = PathBuf::from(DOMAINRY_CODING_AGENT_ROOT).canonicalize()?;
+    let binary_path = package_root.join(".bin").join(binary);
+    let resolved = binary_path.canonicalize()?;
+    anyhow::ensure!(
+        resolved.starts_with(&package_root),
+        "Workspace Runtime Coding Agent binary escapes the version-locked package root"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        anyhow::ensure!(
+            resolved.metadata()?.permissions().mode() & 0o111 != 0,
+            "Workspace Runtime Coding Agent binary is not executable"
+        );
+    }
+    Ok(resolved)
+}
+
 /// Config option id used by agents that advertise a thinking-effort selector
 /// without categorizing it as `thought_level`.
 const EFFORT_CONFIG_OPTION_ID: &str = "effort";
@@ -58,11 +85,37 @@ const EFFORT_CONFIG_OPTION_ID: &str = "effort";
 /// Session request param holding the selected thinking effort.
 pub(super) const THINKING_EFFORT_PARAM: &str = "thinking_effort";
 
+pub struct AcpAuthentication {
+    method_id: AuthMethodId,
+    meta: Option<Meta>,
+}
+
+impl AcpAuthentication {
+    pub fn new(method_id: impl Into<AuthMethodId>) -> Self {
+        Self {
+            method_id: method_id.into(),
+            meta: None,
+        }
+    }
+
+    pub fn meta(mut self, meta: Meta) -> Self {
+        self.meta = Some(meta);
+        self
+    }
+
+    fn into_request(self) -> AuthenticateRequest {
+        AuthenticateRequest::new(self.method_id).meta(self.meta)
+    }
+}
+
 pub struct AcpProviderConfig {
     pub command: PathBuf,
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
     pub env_remove: Vec<String>,
+    pub clear_env: bool,
+    pub suppress_diagnostic_content: bool,
+    pub authentication: Option<AcpAuthentication>,
     pub work_dir: PathBuf,
     pub mcp_servers: Vec<McpServer>,
     pub session_mode_id: Option<String>,
@@ -179,11 +232,41 @@ fn retry_without_memo_could_help(error: &agent_client_protocol::Error) -> bool {
         != Some(crate::acp::CREDITS_EXHAUSTED_REASON)
 }
 
-fn provider_error_from_acp(error: agent_client_protocol::Error) -> ProviderError {
+fn provider_error_from_acp(
+    error: agent_client_protocol::Error,
+    suppress_diagnostic_content: bool,
+) -> ProviderError {
     if error.code == agent_client_protocol::schema::v1::ErrorCode::AuthRequired {
-        ProviderError::Authentication(error.to_string())
+        ProviderError::Authentication(if suppress_diagnostic_content {
+            "External Coding Agent authentication failed".to_string()
+        } else {
+            error.to_string()
+        })
     } else {
-        ProviderError::RequestFailed(error.to_string())
+        ProviderError::RequestFailed(if suppress_diagnostic_content {
+            "External Coding Agent request failed".to_string()
+        } else {
+            error.to_string()
+        })
+    }
+}
+
+fn provider_error_from_anyhow(
+    error: anyhow::Error,
+    suppress_diagnostic_content: bool,
+) -> ProviderError {
+    if crate::acp::is_auth_required(&error) {
+        ProviderError::Authentication(if suppress_diagnostic_content {
+            "External Coding Agent authentication failed".to_string()
+        } else {
+            error.to_string()
+        })
+    } else {
+        ProviderError::RequestFailed(if suppress_diagnostic_content {
+            "External Coding Agent request failed".to_string()
+        } else {
+            error.to_string()
+        })
     }
 }
 
@@ -301,6 +384,7 @@ pub struct AcpProvider {
     /// value, it tracks the agent resetting its own effort (e.g. on a model
     /// switch), so the persisted value is re-applied when that happens.
     effort: AcpEffortState,
+    suppress_diagnostic_content: bool,
 
     tx: Option<mpsc::Sender<ClientRequest>>,
     cancel_tx: Option<oneshot::Sender<()>>,
@@ -355,6 +439,7 @@ impl AcpProvider {
         config: AcpProviderConfig,
         transport: impl agent_client_protocol::ConnectTo<Client> + 'static,
     ) -> Result<Self> {
+        let suppress_diagnostic_content = config.suppress_diagnostic_content;
         Self::start(
             name,
             goose_mode,
@@ -365,7 +450,9 @@ impl AcpProvider {
                         biased;
                         _ = &mut cancel_rx => {}
                         result = cl.run(transport, &mut rx, init_tx) => {
-                            if let Err(e) = result {
+                            if result.is_err() && suppress_diagnostic_content {
+                                tracing::error!("ACP protocol error");
+                            } else if let Err(e) = result {
                                 tracing::error!("ACP protocol error: {e}");
                             }
                         }
@@ -382,10 +469,15 @@ impl AcpProvider {
         config: AcpProviderConfig,
         run: ClientLoopFn,
     ) -> Result<Self> {
+        anyhow::ensure!(
+            !config.clear_env || config.authentication.is_some(),
+            "Domainry Runtime requires short-lived in-band authentication for external Coding Agent Provider {name}"
+        );
         let (tx, rx) = mpsc::channel(32);
         let (init_tx, init_rx) = oneshot::channel();
         let mode_mapping = config.mode_mapping.clone();
         let model_config_option_id = config.model_config_option_id.clone();
+        let suppress_diagnostic_content = config.suppress_diagnostic_content;
         let applied_model = config.model_config_option_id.as_ref().and_then(|id| {
             config
                 .session_config_options
@@ -449,6 +541,7 @@ impl AcpProvider {
             model_config_option_id,
             applied_model: Arc::new(Mutex::new(applied_model)),
             effort,
+            suppress_diagnostic_content,
             tx: client_loop_guard.tx.take(),
             cancel_tx: client_loop_guard.cancel_tx.take(),
             loop_thread: client_loop_guard.thread.take(),
@@ -811,8 +904,12 @@ impl Provider for AcpProvider {
     async fn apply_model_selection(&self, model_config: &ModelConfig) -> Result<(), ProviderError> {
         self.apply_model_if_changed(&model_config.model_name)
             .await
-            .map_err(|e| {
-                ProviderError::RequestFailed(format!("Failed to set ACP model option: {e}"))
+            .map_err(|error| {
+                ProviderError::RequestFailed(if self.suppress_diagnostic_content {
+                    "External Coding Agent model selection failed".to_string()
+                } else {
+                    format!("Failed to set ACP model option: {error}")
+                })
             })
     }
 
@@ -849,13 +946,21 @@ impl Provider for AcpProvider {
         self.apply_model_if_changed(&model_config.model_name)
             .await
             .map_err(|e| {
-                ProviderError::RequestFailed(format!("Failed to set ACP model option: {e}"))
+                ProviderError::RequestFailed(if self.suppress_diagnostic_content {
+                    "External Coding Agent model selection failed".to_string()
+                } else {
+                    format!("Failed to set ACP model option: {e}")
+                })
             })?;
 
         self.apply_effort_if_changed(model_config)
             .await
             .map_err(|e| {
-                ProviderError::RequestFailed(format!("Failed to set ACP effort option: {e}"))
+                ProviderError::RequestFailed(if self.suppress_diagnostic_content {
+                    "External Coding Agent effort selection failed".to_string()
+                } else {
+                    format!("Failed to set ACP effort option: {e}")
+                })
             })?;
 
         let current_prompt_blocks = messages_to_prompt(messages, None);
@@ -903,17 +1008,19 @@ impl Provider for AcpProvider {
                     self.prompt(session_id.clone(), blocks)
                         .await
                         .map_err(|retry_error| {
-                            ProviderError::RequestFailed(format!(
-                                "Failed to send ACP prompt: {retry_error}"
-                            ))
+                            provider_error_from_anyhow(
+                                retry_error,
+                                self.suppress_diagnostic_content,
+                            )
                         })?
                 }
                 // Nothing was added to this prompt, so the guard rolls the claim back as
                 // it drops and the next attempt can still carry the context.
                 None => {
-                    return Err(ProviderError::RequestFailed(format!(
-                        "Failed to send ACP prompt: {e}"
-                    )));
+                    return Err(provider_error_from_anyhow(
+                        e,
+                        self.suppress_diagnostic_content,
+                    ));
                 }
             },
         };
@@ -927,6 +1034,7 @@ impl Provider for AcpProvider {
             .map_err(|_| ProviderError::RequestFailed("goose_mode lock poisoned".into()))?;
 
         let model_name = model_config.model_name.clone();
+        let suppress_diagnostic_content = self.suppress_diagnostic_content;
 
         Ok(Box::pin(try_stream! {
             let mut bare_retry = bare_retry;
@@ -1064,7 +1172,7 @@ impl Provider for AcpProvider {
                     }
                     AcpUpdate::Error(e) => {
                         let retry_could_help = retry_without_memo_could_help(&e);
-                        let error = provider_error_from_acp(e);
+                        let error = provider_error_from_acp(e, suppress_diagnostic_content);
                         if updates_seen == 1 && retry_could_help {
                             if let Some((tx, session_id, blocks)) = bare_retry.take() {
                                 // Consume the handoff before retrying. The agent has already
@@ -1078,10 +1186,14 @@ impl Provider for AcpProvider {
                                     response_tx,
                                 };
                                 if tx.send(request).await.is_ok() {
-                                    tracing::error!(
-                                        %error,
-                                        "ACP prompt with handoff context rejected, retrying without it"
-                                    );
+                                    if suppress_diagnostic_content {
+                                        tracing::error!("ACP prompt with handoff context rejected, retrying without it");
+                                    } else {
+                                        tracing::error!(
+                                            %error,
+                                            "ACP prompt with handoff context rejected, retrying without it"
+                                        );
+                                    }
                                     rx = response_rx;
                                     updates_seen = 0;
                                     continue;
@@ -1149,17 +1261,23 @@ impl AcpClientLoop {
         mut rx: mpsc::Receiver<ClientRequest>,
         init_tx: oneshot::Sender<Result<InitializeResponse>>,
     ) {
+        let suppress_diagnostic_content = self.config.suppress_diagnostic_content;
         let child = match spawn_acp_process(&self.config).await {
             Ok(c) => c,
             Err(e) => {
                 let _ = init_tx.send(Err(anyhow::anyhow!("{e}")));
-                tracing::error!("failed to spawn ACP process: {e}");
+                if suppress_diagnostic_content {
+                    tracing::error!("failed to spawn ACP process");
+                } else {
+                    tracing::error!("failed to spawn ACP process: {e}");
+                }
                 return;
             }
         };
 
         match self.run_with_child(child, &mut rx, init_tx).await {
             Ok(()) => tracing::debug!("ACP protocol loop exited cleanly"),
+            Err(_) if suppress_diagnostic_content => tracing::error!("ACP protocol loop error"),
             Err(e) => tracing::error!(error = %e, "ACP protocol loop error"),
         }
     }
@@ -1173,7 +1291,10 @@ impl AcpClientLoop {
         let stdin = child.stdin.take().context("no stdin")?;
         let stdout = child.stdout.take().context("no stdout")?;
         if let Some(stderr) = child.stderr.take() {
-            tokio::spawn(forward_child_stderr(stderr));
+            tokio::spawn(forward_child_stderr(
+                stderr,
+                self.config.suppress_diagnostic_content,
+            ));
         }
         let transport =
             agent_client_protocol::ByteStreams::new(stdin.compat_write(), stdout.compat());
@@ -1437,7 +1558,7 @@ impl AcpClientLoop {
 /// Lines longer than `MAX_LINE_LEN` are flushed in chunks so a child that
 /// emits unbounded output without newlines (e.g. carriage-return progress
 /// bars or binary data) cannot cause unbounded memory growth.
-async fn forward_child_stderr(mut stderr: tokio::process::ChildStderr) {
+async fn forward_child_stderr(mut stderr: tokio::process::ChildStderr, suppress_content: bool) {
     const MAX_LINE_LEN: usize = 8192;
     const READ_CHUNK: usize = 1024;
 
@@ -1447,6 +1568,9 @@ async fn forward_child_stderr(mut stderr: tokio::process::ChildStderr) {
         match stderr.read(&mut chunk).await {
             Ok(0) => break,
             Ok(n) => {
+                if suppress_content {
+                    continue;
+                }
                 for &b in &chunk[..n] {
                     if b == b'\n' {
                         emit_stderr_line(&mut line);
@@ -1464,7 +1588,9 @@ async fn forward_child_stderr(mut stderr: tokio::process::ChildStderr) {
             }
         }
     }
-    emit_stderr_line(&mut line);
+    if !suppress_content {
+        emit_stderr_line(&mut line);
+    }
 }
 
 fn emit_stderr_line(line: &mut Vec<u8>) {
@@ -1484,17 +1610,30 @@ async fn spawn_acp_process(config: &AcpProviderConfig) -> Result<Child> {
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
+    if config.clear_env {
+        cmd.env_clear();
+    }
+
     if let Some(command_dir) = config.command.parent() {
-        // npm adapters commonly use `/usr/bin/env node`, while desktop PATH may omit their bin dir.
-        let path = std::env::join_paths(
-            std::iter::once(command_dir.to_path_buf()).chain(
-                std::env::var_os("PATH")
-                    .as_ref()
-                    .map(std::env::split_paths)
-                    .into_iter()
-                    .flatten(),
-            ),
-        )?;
+        let path = if config.clear_env {
+            std::env::join_paths(
+                std::iter::once(command_dir.to_path_buf()).chain(
+                    ["/usr/local/bin", "/usr/bin", "/bin"]
+                        .into_iter()
+                        .map(PathBuf::from),
+                ),
+            )?
+        } else {
+            std::env::join_paths(
+                std::iter::once(command_dir.to_path_buf()).chain(
+                    std::env::var_os("PATH")
+                        .as_ref()
+                        .map(std::env::split_paths)
+                        .into_iter()
+                        .flatten(),
+                ),
+            )?
+        };
         cmd.env("PATH", path);
     }
 
@@ -1516,13 +1655,21 @@ fn log_undelivered<E: std::fmt::Debug>(result: Result<(), E>, method: &str) {
     }
 }
 
-fn acp_method_error(method: &str, error: agent_client_protocol::Error) -> anyhow::Error {
-    let message = format!("ACP {method} failed: {error}");
+fn acp_method_error(
+    method: &str,
+    error: agent_client_protocol::Error,
+    suppress_diagnostic_content: bool,
+) -> anyhow::Error {
+    let message = if suppress_diagnostic_content {
+        format!("ACP {method} failed")
+    } else {
+        format!("ACP {method} failed: {error}")
+    };
     anyhow::Error::new(error).context(message)
 }
 
 async fn handle_requests(
-    config: AcpProviderConfig,
+    mut config: AcpProviderConfig,
     goose_mode: Arc<Mutex<GooseMode>>,
     cx: ConnectionTo<Agent>,
     rx: &mut mpsc::Receiver<ClientRequest>,
@@ -1540,12 +1687,43 @@ async fn handle_requests(
         .block_task()
         .await
         .map_err(|err| {
-            let message = format!("ACP {} failed: {err}", AGENT_METHOD_NAMES.initialize);
+            let message = if config.suppress_diagnostic_content {
+                format!("ACP {} failed", AGENT_METHOD_NAMES.initialize)
+            } else {
+                format!("ACP {} failed: {err}", AGENT_METHOD_NAMES.initialize)
+            };
             if let Some(tx) = init_tx.take() {
                 let _ = tx.send(Err(anyhow::anyhow!(message.clone())));
             }
             agent_client_protocol::Error::internal_error().data(message)
         })?;
+
+    if let Some(authentication) = config.authentication.take() {
+        let method_id = authentication.method_id.clone();
+        let supported = init_response
+            .auth_methods
+            .iter()
+            .find(|method| method.id() == &method_id)
+            .is_some_and(|method| matches!(method, AuthMethod::Agent(_)));
+        if !supported {
+            let message =
+                format!("ACP agent does not advertise in-band authentication method {method_id}");
+            if let Some(tx) = init_tx.take() {
+                let _ = tx.send(Err(anyhow::anyhow!(message.clone())));
+            }
+            return Err(agent_client_protocol::Error::invalid_params().data(message));
+        }
+        cx.send_request(authentication.into_request())
+            .block_task()
+            .await
+            .map_err(|_| {
+                let message = format!("ACP {} failed", AGENT_METHOD_NAMES.authenticate);
+                if let Some(tx) = init_tx.take() {
+                    let _ = tx.send(Err(anyhow::anyhow!(message.clone())));
+                }
+                agent_client_protocol::Error::internal_error().data(message)
+            })?;
+    }
 
     let supports_close = init_response
         .agent_capabilities
@@ -1586,7 +1764,11 @@ async fn handle_requests(
                         .await?;
                         apply_session_mode(&config, &goose_mode, &cx, session).await
                     }
-                    Err(error) => Err(acp_method_error(AGENT_METHOD_NAMES.session_new, error)),
+                    Err(error) => Err(acp_method_error(
+                        AGENT_METHOD_NAMES.session_new,
+                        error,
+                        config.suppress_diagnostic_content,
+                    )),
                 };
                 log_undelivered(response_tx.send(result), AGENT_METHOD_NAMES.session_new);
             }
@@ -1615,7 +1797,13 @@ async fn handle_requests(
                             .config_options(response.config_options)
                             .meta(response.meta)
                     })
-                    .map_err(anyhow::Error::from)
+                    .map_err(|error| {
+                        acp_method_error(
+                            AGENT_METHOD_NAMES.session_load,
+                            error,
+                            config.suppress_diagnostic_content,
+                        )
+                    })
                 } else {
                     Err(anyhow::anyhow!("ACP agent does not support session/load"))
                 };
@@ -1649,7 +1837,11 @@ async fn handle_requests(
                         .block_task()
                         .await
                     {
-                        tracing::debug!(method = AGENT_METHOD_NAMES.session_close, session_id = %session_id, %error, "failed to close replaced ACP session");
+                        if config.suppress_diagnostic_content {
+                            tracing::debug!(method = AGENT_METHOD_NAMES.session_close, session_id = %session_id, "failed to close replaced ACP session");
+                        } else {
+                            tracing::debug!(method = AGENT_METHOD_NAMES.session_close, session_id = %session_id, %error, "failed to close replaced ACP session");
+                        }
                     }
                 }
                 session_ids.retain(|id| id != &session_id);
@@ -1664,7 +1856,13 @@ async fn handle_requests(
                     .block_task()
                     .await
                     .map(|_| ())
-                    .map_err(anyhow::Error::from);
+                    .map_err(|error| {
+                        acp_method_error(
+                            AGENT_METHOD_NAMES.session_set_mode,
+                            error,
+                            config.suppress_diagnostic_content,
+                        )
+                    });
                 log_undelivered(
                     response_tx.send(result),
                     AGENT_METHOD_NAMES.session_set_mode,
@@ -1687,7 +1885,13 @@ async fn handle_requests(
                     .map(|response| {
                         publish_effort_state(&session_state.effort, &response.config_options)
                     })
-                    .map_err(anyhow::Error::from);
+                    .map_err(|error| {
+                        acp_method_error(
+                            AGENT_METHOD_NAMES.session_set_config_option,
+                            error,
+                            config.suppress_diagnostic_content,
+                        )
+                    });
                 log_undelivered(
                     response_tx.send(result),
                     AGENT_METHOD_NAMES.session_set_config_option,
@@ -1732,7 +1936,11 @@ async fn handle_requests(
                 .block_task()
                 .await
             {
-                tracing::debug!(method = AGENT_METHOD_NAMES.session_close, session_id = %session_id, error = %e, "failed on shutdown");
+                if config.suppress_diagnostic_content {
+                    tracing::debug!(method = AGENT_METHOD_NAMES.session_close, session_id = %session_id, "failed on shutdown");
+                } else {
+                    tracing::debug!(method = AGENT_METHOD_NAMES.session_close, session_id = %session_id, error = %e, "failed on shutdown");
+                }
             }
         }
     }
@@ -2462,6 +2670,7 @@ mod tests {
         let error = acp_method_error(
             AGENT_METHOD_NAMES.session_new,
             agent_client_protocol::Error::auth_required(),
+            false,
         );
 
         assert_eq!(
@@ -2476,8 +2685,21 @@ mod tests {
         let error = acp_method_error(
             AGENT_METHOD_NAMES.session_new,
             agent_client_protocol::Error::internal_error(),
+            false,
         );
 
+        assert_eq!(acp_error_code(&error), Some(ErrorCode::InternalError));
+    }
+
+    #[test]
+    fn domainry_session_error_hides_agent_diagnostic_content() {
+        let error = acp_method_error(
+            AGENT_METHOD_NAMES.session_new,
+            agent_client_protocol::Error::internal_error().data("secret adapter output"),
+            true,
+        );
+
+        assert_eq!(error.to_string(), "ACP session/new failed");
         assert_eq!(acp_error_code(&error), Some(ErrorCode::InternalError));
     }
 
@@ -2499,16 +2721,29 @@ mod tests {
 
     #[test]
     fn prompt_auth_error_maps_to_provider_authentication() {
-        let error = provider_error_from_acp(agent_client_protocol::Error::auth_required());
+        let error = provider_error_from_acp(agent_client_protocol::Error::auth_required(), false);
 
         assert!(matches!(error, ProviderError::Authentication(_)));
     }
 
     #[test]
     fn prompt_internal_error_remains_request_failed() {
-        let error = provider_error_from_acp(agent_client_protocol::Error::internal_error());
+        let error = provider_error_from_acp(agent_client_protocol::Error::internal_error(), false);
 
         assert!(matches!(error, ProviderError::RequestFailed(_)));
+    }
+
+    #[test]
+    fn managed_prompt_error_does_not_expose_agent_diagnostics() {
+        let error = agent_client_protocol::Error::internal_error()
+            .data("secret or conversation content from the external agent");
+        let error = provider_error_from_acp(error, true);
+
+        assert!(matches!(
+            error,
+            ProviderError::RequestFailed(message)
+                if message == "External Coding Agent request failed"
+        ));
     }
 
     fn test_provider() -> (AcpProvider, ModelConfig) {
@@ -2534,6 +2769,7 @@ mod tests {
                 model_config_option_id: None,
                 applied_model: Arc::new(Mutex::new(None)),
                 effort: AcpEffortState::new(),
+                suppress_diagnostic_content: false,
                 tx,
                 cancel_tx: None,
                 loop_thread: None,
@@ -3936,6 +4172,29 @@ mod tests {
         assert!(rx.try_recv().is_err());
     }
 
+    #[tokio::test]
+    async fn runtime_provider_without_in_band_authentication_fails_before_start() {
+        let mut config = test_acp_config(HashMap::new(), None);
+        config.clear_env = true;
+
+        let result = AcpProvider::start(
+            "test-acp".to_string(),
+            GooseMode::Auto,
+            config,
+            Box::new(|_, _, _, _| {
+                Box::pin(async move {
+                    panic!("ACP process loop must not start without Runtime authentication")
+                })
+            }),
+        )
+        .await;
+
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("requires short-lived in-band authentication"));
+    }
+
     fn test_acp_config(
         mode_mapping: HashMap<GooseMode, Vec<String>>,
         session_mode_id: Option<String>,
@@ -3945,6 +4204,9 @@ mod tests {
             args: vec![],
             env: vec![],
             env_remove: vec![],
+            clear_env: false,
+            suppress_diagnostic_content: false,
+            authentication: None,
             work_dir: PathBuf::new(),
             mcp_servers: vec![],
             session_mode_id,

@@ -392,6 +392,7 @@ mod tests {
             additional_source_roots: Vec::new(),
             session_cwd: None,
             enable_scheduler: true,
+            conversation_guard: None,
         });
         let connection = server.create_connection().await.unwrap();
 
@@ -429,6 +430,7 @@ mod tests {
             additional_source_roots: Vec::new(),
             session_cwd: None,
             enable_scheduler: false,
+            conversation_guard: None,
         });
         let connection = server.create_connection().await.unwrap();
 

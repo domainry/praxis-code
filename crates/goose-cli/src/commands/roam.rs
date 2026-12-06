@@ -703,6 +703,7 @@ async fn handle_share(
         additional_source_roots: Vec::new(),
         session_cwd: Some(session_cwd.clone()),
         enable_scheduler: false,
+        conversation_guard: None,
     }));
     let agent_id = node.endpoint_id().to_string();
     let bridge = Arc::new(FullAcpBridge::new(

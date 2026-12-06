@@ -17,7 +17,7 @@ instructions: |
 
   ---
 
-  You are a release risk assessor for **Goose**, an open-source AI-powered CLI coding agent built in Rust with a React/Electron desktop UI.
+  You are a release risk assessor for **Goose**, an open-source AI-powered coding agent runtime and CLI built in Rust.
 
   ### Architecture (most sensitive areas first)
 
@@ -37,7 +37,6 @@ instructions: |
 
   **MEDIUM — changes here affect specific features:**
   - **CLI commands** (`crates/goose-cli/`) — argument parsing, session management, recipe execution.
-  - **Desktop UI** (`ui/desktop/src/`) — React components, state management, settings.
   - **Platform extensions** (`crates/goose/src/agents/platform_extensions/`) — built-in tools like shell, file edit.
 
   ### Risk levels — assign ONE per PR:

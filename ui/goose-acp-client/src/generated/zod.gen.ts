@@ -415,7 +415,9 @@ export const zContentBlock = z.discriminatedUnion('type', [
 export const zSteerSessionRequest_unstable = z.object({
     sessionId: z.string(),
     prompt: z.array(zContentBlock).optional().default([]),
-    expectedRunId: z.string()
+    expectedRunId: z.string(),
+    messageId: z.string().optional(),
+    conversationContext: z.string().optional()
 });
 
 export const zSteerSessionResponse_unstable = z.object({
@@ -1641,6 +1643,63 @@ export const zGetSessionInfoResponse_unstable = z.object({
 });
 
 /**
+ * Return Runtime-observed delivery evidence for the latest terminal Run in a Session.
+ */
+export const zGetDeliveryEvidenceRequest = z.object({
+    sessionId: z.string(),
+    expectedRunId: z.string()
+});
+
+export const zDeliveryEvidenceRunStatus = z.enum([
+    'completed',
+    'failed',
+    'cancelled'
+]);
+
+export const zDeliveryEvidenceVerificationStatus = z.enum(['verified', 'not_verified']);
+
+export const zDeliveryEvidenceRepository = z.object({
+    branch: z.string().optional(),
+    head: z.string().optional(),
+    clean: z.boolean(),
+    observedChangeCount: z.int().gte(0)
+});
+
+export const zDeliveryEvidencePullRequest = z.object({
+    number: z.int().gte(0),
+    title: z.string(),
+    state: z.string(),
+    url: z.string(),
+    isDraft: z.boolean(),
+    headRefName: z.string(),
+    baseRefName: z.string()
+});
+
+export const zDeliveryEvidencePullRequestStatus = z.object({
+    verificationStatus: zDeliveryEvidenceVerificationStatus,
+    provider: z.string(),
+    pullRequest: zDeliveryEvidencePullRequest.optional()
+});
+
+export const zDeliveryEvidenceCheck = z.object({
+    verificationStatus: zDeliveryEvidenceVerificationStatus
+});
+
+export const zGetDeliveryEvidenceResponse = z.object({
+    contractVersion: z.string(),
+    workspaceId: z.string(),
+    sessionId: z.string(),
+    runId: z.string(),
+    runStatus: zDeliveryEvidenceRunStatus,
+    observedAt: z.int(),
+    repository: zDeliveryEvidenceRepository,
+    pullRequest: zDeliveryEvidencePullRequestStatus,
+    tests: zDeliveryEvidenceCheck,
+    deployment: zDeliveryEvidenceCheck,
+    release: zDeliveryEvidenceCheck
+});
+
+/**
  * Truncate a session conversation from the given message timestamp onward.
  */
 export const zTruncateSessionConversationRequest_unstable = z.object({
@@ -2439,6 +2498,7 @@ export const zExtRequest = z.object({
             zKillRunningJobRequest_unstable,
             zInspectRunningJobRequest_unstable,
             zGetSessionInfoRequest_unstable,
+            zGetDeliveryEvidenceRequest,
             zTruncateSessionConversationRequest_unstable,
             zUpdateSessionProjectRequest_unstable,
             zRenameSessionRequest_unstable,
@@ -2538,6 +2598,7 @@ export const zExtResponse = z.union([
                 zKillRunningJobResponse_unstable,
                 zInspectRunningJobResponse_unstable,
                 zGetSessionInfoResponse_unstable,
+                zGetDeliveryEvidenceResponse,
                 zCreateSourceResponse_unstable,
                 zListSourcesResponse_unstable,
                 zListAgentMentionsResponse_unstable,

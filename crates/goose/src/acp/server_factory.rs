@@ -7,10 +7,10 @@ use crate::agents::StateMachineServices;
 use crate::config::paths::Paths;
 use crate::session::SessionManager;
 use crate::source_roots::SourceRoot;
-use anyhow::Result;
+use anyhow::{ensure, Result};
 use std::sync::Arc;
 use tokio::sync::OnceCell;
-use tracing::info;
+use tracing::{info, warn};
 
 pub struct AcpServerFactoryConfig {
     pub builtins: AcpBuiltinSelection,
@@ -22,12 +22,15 @@ pub struct AcpServerFactoryConfig {
     /// the connector's absolute path is meaningless on the host machine.
     pub session_cwd: Option<std::path::PathBuf>,
     pub enable_scheduler: bool,
+    pub conversation_guard: Option<Arc<crate::conversation_guard::ConversationGuard>>,
 }
 
 pub struct AcpServer {
     config: AcpServerFactoryConfig,
     data_dir: std::path::PathBuf,
     services: OnceCell<Arc<StateMachineServices>>,
+    #[cfg(feature = "acp-http")]
+    domainry_engine: OnceCell<Arc<AcpConnection>>,
     live_voice: std::sync::OnceLock<Arc<LiveVoiceService>>,
 }
 
@@ -38,6 +41,8 @@ impl AcpServer {
             config,
             data_dir,
             services: OnceCell::new(),
+            #[cfg(feature = "acp-http")]
+            domainry_engine: OnceCell::new(),
             live_voice: std::sync::OnceLock::new(),
         }
     }
@@ -48,10 +53,31 @@ impl AcpServer {
         self.services().await.map(|_| ())
     }
 
-    async fn services(&self) -> Result<Arc<StateMachineServices>> {
+    pub(crate) async fn services(&self) -> Result<Arc<StateMachineServices>> {
+        if matches!(&self.config.goose_platform, GoosePlatform::DomainryRuntime) {
+            ensure!(
+                self.config.conversation_guard.is_some(),
+                "Domainry Runtime requires guarded Conversation admission"
+            );
+            ensure!(
+                !self.config.enable_scheduler,
+                "Domainry Runtime cannot enable the unguarded local scheduler"
+            );
+        }
         self.services
             .get_or_try_init(|| async {
                 let session_manager = Arc::new(SessionManager::new(self.data_dir.clone()));
+                let recovered_runs = session_manager
+                    .storage()
+                    .fail_incomplete_runs_after_restart()
+                    .await?;
+                if !recovered_runs.is_empty() {
+                    warn!(
+                        run_count = recovered_runs.len(),
+                        "Marked interrupted Runs as failed after Runtime restart"
+                    );
+                }
+                crate::code_events::start_outbox_worker(session_manager.storage().clone());
                 #[cfg(feature = "scheduler")]
                 let scheduler: Option<
                     Arc<dyn crate::scheduler_trait::SchedulerTrait>,
@@ -92,6 +118,18 @@ impl AcpServer {
             .await
     }
 
+    #[cfg(feature = "acp-http")]
+    pub(crate) async fn domainry_engine(&self) -> Result<Arc<AcpConnection>> {
+        ensure!(
+            matches!(&self.config.goose_platform, GoosePlatform::DomainryRuntime),
+            "Domainry HTTP API is only available in a Workspace Runtime"
+        );
+        self.domainry_engine
+            .get_or_try_init(|| self.create_connection())
+            .await
+            .cloned()
+    }
+
     /// Create an agent whose sessions use `session_cwd` instead of this
     /// server's configured default. Used by the roaming bridge on `goose
     /// serve --roam`: the serve-wide server keeps `session_cwd: None` for
@@ -120,6 +158,7 @@ impl AcpServer {
                 Arc::new(LiveVoiceService::from_config(services.runtime.runs.clone()))
             })),
             services,
+            conversation_guard: self.config.conversation_guard.clone(),
         })
         .await?;
         info!("Created new ACP agent");
@@ -136,6 +175,8 @@ impl AcpServer {
             config,
             data_dir,
             services: OnceCell::new(),
+            #[cfg(feature = "acp-http")]
+            domainry_engine: OnceCell::new(),
             live_voice: std::sync::OnceLock::new(),
         }
     }
@@ -154,6 +195,7 @@ mod tests {
                 additional_source_roots: Vec::new(),
                 session_cwd: None,
                 enable_scheduler,
+                conversation_guard: None,
             },
             data_dir,
         )

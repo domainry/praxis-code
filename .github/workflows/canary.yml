@@ -46,14 +46,13 @@ jobs:
       version: ${{ needs.prepare-version.outputs.version }}
 
   # ------------------------------------
-  # 2) Bundle CLI and Desktop (Linux)
+  # 2) Bundle CLI (Linux)
   # ------------------------------------
   build-cli-linux:
     needs: [prepare-version]
     uses: ./.github/workflows/build-cli-linux.yml
     with:
       version: ${{ needs.prepare-version.outputs.version }}
-      package_desktop: true
 
   # ------------------------------------
   # 3) Upload Install CLI Script (we only need to do this once)
@@ -69,7 +68,7 @@ jobs:
           path: download_cli.sh
 
   # ------------------------------------------------------------
-  # 4) Bundle CLI and Desktop (macOS ARM64)
+  # 4) Bundle CLI (macOS ARM64)
   # ------------------------------------------------------------
   bundle-macos-arm64:
     needs: [prepare-version]
@@ -80,11 +79,9 @@ jobs:
       version: ${{ needs.prepare-version.outputs.version }}
       target: aarch64-apple-darwin
       package_cli: true
-      package_desktop: true
-      signing: false
 
   # ------------------------------------------------------------
-  # 5) Bundle CLI and Desktop (macOS x64)
+  # 5) Bundle CLI (macOS x64)
   # ------------------------------------------------------------
   bundle-macos-x64:
     needs: [prepare-version]
@@ -95,11 +92,9 @@ jobs:
       version: ${{ needs.prepare-version.outputs.version }}
       target: x86_64-apple-darwin
       package_cli: true
-      package_desktop: true
-      signing: false
 
   # ------------------------------------------------------------
-  # 6) Bundle CLI and Desktop (Windows)
+  # 6) Bundle CLI (Windows)
   # ------------------------------------------------------------
   bundle-windows:
     needs: [prepare-version]
@@ -110,8 +105,6 @@ jobs:
     with:
       version: ${{ needs.prepare-version.outputs.version }}
       package_cli: true
-      package_desktop: true
-      signing: false
 
   bundle-windows-cuda:
     needs: [prepare-version]
@@ -122,8 +115,6 @@ jobs:
     with:
       version: ${{ needs.prepare-version.outputs.version }}
       package_cli: true
-      package_desktop: true
-      signing: false
       windows_variant: cuda
 
   # ------------------------------------
@@ -152,10 +143,6 @@ jobs:
             goose-*.tar.bz2
             goose-*.tar.gz
             goose-*.zip
-            Goose*.zip
-            *.deb
-            *.rpm
-            *.flatpak
             download_cli.sh
 
       # Create/update the canary release
@@ -169,10 +156,6 @@ jobs:
             goose-*.tar.bz2
             goose-*.tar.gz
             goose-*.zip
-            Goose*.zip
-            *.deb
-            *.rpm
-            *.flatpak
             download_cli.sh
           allowUpdates: true
           omitBody: true

@@ -62,13 +62,6 @@ function setVersions(version) {
 function checkVersions() {
   const expectedVersion = readCargoVersion();
   const errors = [];
-  const desktop = readJson(resolve(uiDirectory, "desktop/package.json"));
-
-  if (desktop.version !== expectedVersion) {
-    errors.push(
-      `goose-app is ${desktop.version}; expected ${expectedVersion} from Cargo.toml`,
-    );
-  }
 
   for (const path of packagePaths) {
     const manifest = readJson(path);

@@ -362,7 +362,7 @@ jobs:
       - name: Install Node.js Dependencies
         run: |
           source ./bin/activate-hermit
-          cd ui/desktop && pnpm install --frozen-lockfile
+          pnpm --dir ui install --frozen-lockfile
 
       - name: Check ACP Artifacts are Up-to-Date
         run: |
@@ -394,57 +394,3 @@ jobs:
 
       - name: Check generated oi-kit API reference data
         run: python3 documentation/automation/oi-kit-api/generate.py --check
-
-  desktop-lint:
-    name: Test and Lint Electron Desktop App
-    runs-on: macos-latest
-    needs: changes
-    if: needs.changes.outputs.code == 'true' || github.event_name != 'pull_request'
-    steps:
-      - name: Checkout Code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-
-      - name: Install Dependencies
-        run: source ../../bin/activate-hermit && pnpm install --frozen-lockfile
-        working-directory: ui/desktop
-
-      - name: Run Lint
-        run: source ../../bin/activate-hermit && pnpm run lint:check
-        working-directory: ui/desktop
-
-      - name: Run Tests
-        run: source ../../bin/activate-hermit && pnpm run test:run
-        working-directory: ui/desktop
-
-      - name: Test macOS update manifests
-        run: source ../../bin/activate-hermit && node --test scripts/mac-update-requirements.test.cjs
-        working-directory: ui/desktop
-
-  desktop-updater-install:
-    name: Test Desktop Updater Install (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    needs: changes
-    if: needs.changes.outputs.code == 'true' || github.event_name != 'pull_request'
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-    steps:
-      - name: Checkout Code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-
-      - name: Set up Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
-        with:
-          node-version: 24.22.3
-
-      - name: Install pnpm
-        run: npm install -g pnpm@10.30.3
-
-      - name: Install Dependencies
-        run: pnpm install --frozen-lockfile
-        working-directory: ui/desktop
-
-      - name: Run Updater Install Test
-        run: pnpm exec vitest run src/utils/githubUpdater.install.test.ts
-        working-directory: ui/desktop

@@ -41,11 +41,13 @@ use crate::recipes::recipe::{explain_recipe, render_recipe_as_yaml};
 use crate::session::{
     build_session, is_provider_unavailable_error, try_build_session, SessionBuilderConfig,
 };
-use goose::agents::Container;
 use goose::session::session_manager::SessionType;
 use goose::session::SessionManager;
 use std::io::Read;
 use std::path::PathBuf;
+#[cfg(feature = "acp-http")]
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
 #[cfg(feature = "acp-http")]
 const GOOSE_SERVER_SECRET_KEY_ENV: &str = "GOOSE_SERVER__SECRET_KEY";
 
@@ -57,6 +59,81 @@ fn generate_serve_secret_key() -> String {
         "goose-acp-{}",
         Alphanumeric.sample_string(&mut rand::rng(), 32)
     )
+}
+
+#[cfg(feature = "acp-http")]
+#[cfg(unix)]
+fn open_runtime_bootstrap_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+}
+
+#[cfg(feature = "acp-http")]
+#[cfg(not(unix))]
+fn open_runtime_bootstrap_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new().read(true).open(path)
+}
+
+#[cfg(feature = "acp-http")]
+async fn read_runtime_bootstrap(
+    path: &std::path::Path,
+) -> anyhow::Result<goose::runtime::RuntimeBootstrap> {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        match tokio::fs::symlink_metadata(path).await {
+            Ok(_) => {
+                let bootstrap_path = path.to_path_buf();
+                let file = tokio::task::spawn_blocking(move || {
+                    open_runtime_bootstrap_file(&bootstrap_path)
+                })
+                .await??;
+                let metadata = file.metadata()?;
+                anyhow::ensure!(
+                    metadata.file_type().is_file(),
+                    "Workspace Runtime bootstrap must be a regular file"
+                );
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    anyhow::ensure!(
+                        metadata.permissions().mode() & 0o077 == 0,
+                        "Workspace Runtime bootstrap must not be accessible by group or other users"
+                    );
+                }
+                let mut file = tokio::fs::File::from_std(file);
+                let mut contents = String::new();
+                file.read_to_string(&mut contents).await?;
+                drop(file);
+                let bootstrap = serde_json::from_str(&contents)?;
+                let consumed_marker = path.with_file_name("domainry-runtime-bootstrap-consumed");
+                tokio::fs::remove_file(path).await?;
+                match tokio::fs::remove_file(&consumed_marker).await {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
+                tokio::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&consumed_marker)
+                    .await?
+                    .write_all(b"consumed")
+                    .await?;
+                return Ok(bootstrap);
+            }
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && tokio::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
 }
 
 #[derive(clap::ValueEnum, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -138,14 +215,6 @@ pub struct SessionOptions {
         long_help = "Set a limit on how many turns (iterations) the agent can take without asking for user input to continue."
     )]
     pub max_turns: Option<u32>,
-
-    #[arg(
-        long = "container",
-        value_name = "CONTAINER_ID",
-        help = "Docker container ID to run extensions inside",
-        long_help = "Run extensions (stdio and built-in) inside the specified container. The extension must exist in the container. For built-in extensions, goose must be installed inside the container."
-    )]
-    pub container: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -928,6 +997,18 @@ enum Command {
         roam: bool,
     },
 
+    /// Start the single service inside a Domainry Workspace Runtime
+    #[cfg(feature = "acp-http")]
+    #[command(about = "Start the Domainry Workspace Runtime service")]
+    Runtime {
+        #[arg(
+            long,
+            default_value = "/tmp/domainry-runtime-bootstrap",
+            help = "Read Runtime authentication and provider configuration from this one-time file"
+        )]
+        bootstrap_file: PathBuf,
+    },
+
     /// Start or resume interactive chat sessions
     #[command(
         about = "Start or resume interactive chat sessions",
@@ -1322,6 +1403,8 @@ fn get_command_name(command: &Option<Command>) -> &'static str {
         Some(Command::Roam { .. }) => "roam",
         #[cfg(feature = "acp-http")]
         Some(Command::Serve { .. }) => "serve",
+        #[cfg(feature = "acp-http")]
+        Some(Command::Runtime { .. }) => "runtime",
         Some(Command::Session { .. }) => "session",
         Some(Command::Run { .. }) => "run",
         Some(Command::Gateway { .. }) => "gateway",
@@ -1736,6 +1819,7 @@ async fn handle_serve_command(args: ServeCommandArgs) -> Result<()> {
         additional_source_roots,
         session_cwd: None,
         enable_scheduler,
+        conversation_guard: None,
     }));
     let env_secret = std::env::var(GOOSE_SERVER_SECRET_KEY_ENV)
         .ok()
@@ -2038,7 +2122,6 @@ async fn handle_interactive_session(args: InteractiveSessionArgs) -> Result<()> 
         interactive: true,
         quiet: false,
         output_format: "text".to_string(),
-        container: session_opts.container.map(Container::new),
         stats: false,
     })
     .await;
@@ -2253,7 +2336,6 @@ async fn handle_run_command(
         interactive: run_behavior.interactive,
         quiet: output_opts.quiet,
         output_format: output_opts.output_format,
-        container: session_opts.container.map(Container::new),
         stats: run_behavior.stats,
     })
     .await;
@@ -2792,7 +2874,6 @@ async fn handle_default_session() -> Result<()> {
         interactive: true,
         quiet: false,
         output_format: "text".to_string(),
-        container: None,
         stats: false,
     })
     .await
@@ -2868,6 +2949,11 @@ pub async fn cli() -> anyhow::Result<()> {
                 roam,
             })
             .await
+        }
+        #[cfg(feature = "acp-http")]
+        Some(Command::Runtime { bootstrap_file }) => {
+            let bootstrap = read_runtime_bootstrap(&bootstrap_file).await?;
+            goose::runtime::serve(goose::runtime::WorkspaceRuntimeConfig { bootstrap }).await
         }
         Some(Command::Session {
             command: Some(cmd), ..

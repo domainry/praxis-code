@@ -314,7 +314,7 @@ impl ExtensionManager {
                 session_id,
                 config.clone(),
                 &session.working_dir,
-                session.container.as_ref(),
+                None,
                 self.select(session_id, config),
             )
             .await

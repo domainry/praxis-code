@@ -2112,8 +2112,7 @@ async fn create_successor_session(
         .recipe(old_session.recipe.clone())
         .user_recipe_values(old_session.user_recipe_values.clone())
         .system_prompt_override(old_session.system_prompt_override.clone())
-        .system_prompt_extras(old_session.system_prompt_extras.clone())
-        .container(old_session.container.clone());
+        .system_prompt_extras(old_session.system_prompt_extras.clone());
 
     if let Some(provider_name) = old_session.provider_name.clone() {
         builder = builder.provider_name(provider_name);

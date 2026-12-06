@@ -1,13 +1,13 @@
 use agent_client_protocol::schema::v1::{
-    AgentCapabilities, ConfigOptionUpdate, InitializeRequest, InitializeResponse,
-    LoadSessionRequest, LoadSessionResponse, NewSessionRequest, NewSessionResponse,
-    SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOption, SessionId,
-    SessionNotification, SessionUpdate, SetSessionConfigOptionRequest,
-    SetSessionConfigOptionResponse, UsageUpdate,
+    AgentCapabilities, AuthMethod, AuthMethodAgent, AuthenticateRequest, AuthenticateResponse,
+    ConfigOptionUpdate, InitializeRequest, InitializeResponse, LoadSessionRequest,
+    LoadSessionResponse, NewSessionRequest, NewSessionResponse, SessionConfigOption,
+    SessionConfigOptionCategory, SessionConfigSelectOption, SessionId, SessionNotification,
+    SessionUpdate, SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, UsageUpdate,
 };
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::{on_receive_request, Agent as SacpAgent, ByteStreams};
-use goose::acp::{AcpProvider, AcpProviderConfig};
+use goose::acp::{AcpAuthentication, AcpProvider, AcpProviderConfig};
 use goose::config::GooseMode;
 use goose::providers::base::Provider;
 use oi_kit_providers::thinking::ThinkingEffortSupport;
@@ -16,6 +16,98 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
 use tokio::time::{timeout, Duration};
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
+
+#[tokio::test]
+async fn in_band_authentication_precedes_session_creation() {
+    let (client_read, agent_write) = tokio::io::duplex(64 * 1024);
+    let (agent_read, client_write) = tokio::io::duplex(64 * 1024);
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let initialize_calls = calls.clone();
+    let authentication_calls = calls.clone();
+    let session_calls = calls.clone();
+
+    let agent = tokio::spawn(async move {
+        SacpAgent
+            .builder()
+            .name("scripted-agent")
+            .on_receive_request(
+                async move |_req: InitializeRequest, responder, _cx| {
+                    initialize_calls.lock().unwrap().push("initialize");
+                    responder.respond(
+                        InitializeResponse::new(ProtocolVersion::LATEST).auth_methods(vec![
+                            AuthMethod::Agent(AuthMethodAgent::new("api-key", "API key")),
+                        ]),
+                    )
+                },
+                on_receive_request!(),
+            )
+            .on_receive_request(
+                async move |req: AuthenticateRequest, responder, _cx| {
+                    assert_eq!(req.method_id.0.as_ref(), "api-key");
+                    assert_eq!(
+                        req.meta
+                            .as_ref()
+                            .and_then(|meta| meta.get("api-key"))
+                            .and_then(|value| value.get("apiKey"))
+                            .and_then(serde_json::Value::as_str),
+                        Some("short-lived-credential")
+                    );
+                    authentication_calls.lock().unwrap().push("authenticate");
+                    responder.respond(AuthenticateResponse::new())
+                },
+                on_receive_request!(),
+            )
+            .on_receive_request(
+                async move |_req: NewSessionRequest, responder, _cx| {
+                    session_calls.lock().unwrap().push("session/new");
+                    responder.respond(NewSessionResponse::new(SessionId::new("scripted-session")))
+                },
+                on_receive_request!(),
+            )
+            .connect_to(ByteStreams::new(
+                agent_write.compat_write(),
+                agent_read.compat(),
+            ))
+            .await
+    });
+
+    let authentication_meta = serde_json::json!({
+        "api-key": { "apiKey": "short-lived-credential" }
+    })
+    .as_object()
+    .cloned()
+    .unwrap();
+    let provider = AcpProvider::connect_with_transport(
+        "scripted-acp".to_string(),
+        GooseMode::default(),
+        AcpProviderConfig {
+            command: "unused".into(),
+            args: vec![],
+            env: vec![],
+            env_remove: vec![],
+            clear_env: false,
+            suppress_diagnostic_content: false,
+            authentication: Some(AcpAuthentication::new("api-key").meta(authentication_meta)),
+            work_dir: std::env::temp_dir(),
+            mcp_servers: vec![],
+            session_mode_id: None,
+            session_config_options: vec![],
+            model_config_option_id: None,
+            mode_mapping: HashMap::new(),
+            notification_callback: None,
+        },
+        ByteStreams::new(client_write.compat_write(), client_read.compat()),
+    )
+    .await
+    .expect("provider should authenticate before creating its session");
+
+    assert_eq!(
+        calls.lock().unwrap().as_slice(),
+        ["initialize", "authenticate", "session/new"]
+    );
+    drop(provider);
+    agent.abort();
+}
 
 fn effort_option(current: &str, values: &[&str]) -> SessionConfigOption {
     SessionConfigOption::select(
@@ -92,6 +184,9 @@ async fn bootstrap_config_option_response_refreshes_the_effort_mirror() {
         args: vec![],
         env: vec![],
         env_remove: vec![],
+        clear_env: false,
+        suppress_diagnostic_content: false,
+        authentication: None,
         work_dir: std::env::temp_dir(),
         mcp_servers: vec![],
         session_mode_id: None,
@@ -176,6 +271,9 @@ async fn new_session_preserves_pre_response_effort_update() {
             args: vec![],
             env: vec![],
             env_remove: vec![],
+            clear_env: false,
+            suppress_diagnostic_content: false,
+            authentication: None,
             work_dir: std::env::temp_dir(),
             mcp_servers: vec![],
             session_mode_id: None,
@@ -275,6 +373,9 @@ async fn loaded_session_refreshes_the_effort_mirror() {
         args: vec![],
         env: vec![],
         env_remove: vec![],
+        clear_env: false,
+        suppress_diagnostic_content: false,
+        authentication: None,
         work_dir: std::env::temp_dir(),
         mcp_servers: vec![],
         session_mode_id: None,

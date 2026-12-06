@@ -401,6 +401,11 @@
       "responseType": "GetSessionInfoResponse_unstable"
     },
     {
+      "method": "_domainry/code/delivery-evidence",
+      "requestType": "GetDeliveryEvidenceRequest",
+      "responseType": "GetDeliveryEvidenceResponse"
+    },
+    {
       "method": "_goose/unstable/session/conversation/truncate",
       "requestType": "TruncateSessionConversationRequest_unstable",
       "responseType": "EmptyResponse"

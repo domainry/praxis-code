@@ -220,10 +220,11 @@ fn replay_conversation_to_client(
 }
 
 impl AcpConnection {
-    fn resend_pending_tool_permissions(
+    async fn resend_pending_tool_permissions(
         &self,
         cx: &ConnectionTo<Client>,
         session_id: &str,
+        run_id: &str,
         requests: &[ToolConfirmationRequest],
         cancel_token: Option<CancellationToken>,
     ) -> Result<(), agent_client_protocol::Error> {
@@ -240,9 +241,11 @@ impl AcpConnection {
                 },
                 SessionTarget {
                     session_id: session_id.to_string(),
+                    run_id: run_id.to_string(),
                     cancel_token: cancel_token.clone(),
                 },
-            )?;
+            )
+            .await?;
         }
 
         Ok(())
@@ -258,11 +261,22 @@ impl AcpConnection {
         let cancel_token = CancellationToken::new();
         self.start_active_run(session_id, run_id.clone(), cancel_token.clone())
             .await?;
+        if let Err(error) = self
+            .transition_durable_run(
+                &run_id,
+                DurableRunStatus::Queued,
+                DurableRunStatus::Running,
+                None,
+            )
+            .await
+        {
+            self.clear_active_run(session_id, &run_id).await;
+            return Err(error);
+        }
 
         let acp_session_id = SessionId::new(session_id.to_string());
         if let Err(error) = Self::send_active_run_update(cx, &acp_session_id, Some(&run_id)) {
-            self.clear_active_run(session_id, &run_id).await;
-            return Err(error);
+            warn!(session_id, ?error, "Failed to announce resumed active run");
         }
 
         let session_config = SessionConfig {
@@ -277,11 +291,21 @@ impl AcpConnection {
         {
             Ok(Some(stream)) => stream,
             Ok(None) => {
+                self.finish_durable_run(&run_id, DurableRunStatus::Completed, None)
+                    .await?;
                 self.clear_active_run(session_id, &run_id).await;
                 Self::send_active_run_update(cx, &acp_session_id, None)?;
                 return Ok(());
             }
             Err(error) => {
+                let durable_error = DurableRunError {
+                    code: "resume_start_failed".to_string(),
+                    message: error.to_string(),
+                    retryable: false,
+                };
+                let _ = self
+                    .finish_durable_run(&run_id, DurableRunStatus::Failed, Some(&durable_error))
+                    .await;
                 self.clear_active_run(session_id, &run_id).await;
                 let _ = Self::send_active_run_update(cx, &acp_session_id, None);
                 return Err(agent_client_protocol::Error::internal_error().data(format!(
@@ -296,7 +320,7 @@ impl AcpConnection {
         let task_run_id = run_id.clone();
         let task_cancel_token = cancel_token.clone();
         let task_acp_session_id = acp_session_id.clone();
-        if let Err(error) = cx.spawn(async move {
+        tokio::spawn(async move {
             let _run_guard = ActiveRunDropGuard {
                 services: Arc::clone(&server.services),
                 session_id: task_session_id.clone(),
@@ -308,10 +332,33 @@ impl AcpConnection {
                     &task_cx,
                     &task_acp_session_id,
                     &task_session_id,
+                    &task_run_id,
                     &task_cancel_token,
                     stream,
                 )
                 .await;
+            let (terminal_status, durable_error) = match &result {
+                Ok(outcome) if outcome.was_cancelled => (DurableRunStatus::Cancelled, None),
+                Ok(_) => (DurableRunStatus::Completed, None),
+                Err(error) => (
+                    DurableRunStatus::Failed,
+                    Some(DurableRunError {
+                        code: "resumed_agent_stream_failed".to_string(),
+                        message: error.to_string(),
+                        retryable: false,
+                    }),
+                ),
+            };
+            if let Err(error) = server
+                .finish_durable_run(&task_run_id, terminal_status, durable_error.as_ref())
+                .await
+            {
+                warn!(
+                    session_id = task_session_id,
+                    ?error,
+                    "Failed to persist resumed run"
+                );
+            }
             if let Err(error) = server
                 .send_session_usage_updates(
                     &task_cx,
@@ -344,21 +391,22 @@ impl AcpConnection {
                     "Resumed ACP state-machine turn failed"
                 );
             }
-            Ok(())
-        }) {
-            cancel_token.cancel();
-            self.clear_active_run(session_id, &run_id).await;
-            let _ = Self::send_active_run_update(cx, &SessionId::new(session_id), None);
-            return Err(error);
-        }
+        });
 
-        if let Err(error) = self.resend_pending_tool_permissions(
-            cx,
-            session_id,
-            requests,
-            Some(cancel_token.clone()),
-        ) {
+        if let Err(error) = self
+            .resend_pending_tool_permissions(
+                cx,
+                session_id,
+                &run_id,
+                requests,
+                Some(cancel_token.clone()),
+            )
+            .await
+        {
             cancel_token.cancel();
+            let _ = self
+                .finish_durable_run(&run_id, DurableRunStatus::Cancelled, None)
+                .await;
             self.clear_active_run(session_id, &run_id).await;
             let _ = Self::send_active_run_update(cx, &acp_session_id, None);
             return Err(error);
@@ -412,12 +460,10 @@ impl AcpConnection {
                 .is_some_and(has_unapplied_tool_confirmation_response);
         let extension_results = self.prepare_acp_session(cx, &session).await?;
         self.register_acp_session(session_id_str.clone()).await;
-        let provider = self
-            .services
+        self.services
             .provider(&session.id)
             .await
             .internal_err_ctx("Failed to get provider while loading ACP session")?;
-        resume_saved_provider_session(&provider, session.conversation.as_ref()).await;
         session = self
             .services
             .session_manager
@@ -462,79 +508,7 @@ impl AcpConnection {
 mod tests {
     use super::*;
     use crate::conversation::message::InferenceMetadata;
-    use oi_kit_providers::thinking::{
-        ThinkingEffortCapability, ThinkingEffortOption, ThinkingEffortSupport,
-    };
     use rmcp::model::CallToolRequestParams;
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    #[derive(Debug)]
-    struct ResumeEffortProvider {
-        resumed: AtomicBool,
-    }
-
-    #[async_trait::async_trait]
-    impl Provider for ResumeEffortProvider {
-        fn get_name(&self) -> &str {
-            "claude-acp"
-        }
-
-        async fn resume(&self, session_id: &str) -> std::result::Result<(), ProviderError> {
-            assert_eq!(session_id, "saved-inner-session");
-            self.resumed.store(true, Ordering::Release);
-            Ok(())
-        }
-
-        fn thinking_effort_support(&self) -> ThinkingEffortSupport {
-            let value = if self.resumed.load(Ordering::Acquire) {
-                "high"
-            } else {
-                "low"
-            };
-            ThinkingEffortSupport::Options(ThinkingEffortCapability {
-                option_id: "effort".to_string(),
-                values: vec![ThinkingEffortOption {
-                    value: value.to_string(),
-                    label: value.to_string(),
-                }],
-                current: Some(value.to_string()),
-            })
-        }
-
-        async fn stream(
-            &self,
-            _model_config: &oi_kit_providers::model::ModelConfig,
-            _system: &str,
-            _messages: &[Message],
-            _tools: &[rmcp::model::Tool],
-        ) -> std::result::Result<crate::providers::base::MessageStream, ProviderError> {
-            Ok(Box::pin(futures::stream::empty()))
-        }
-    }
-
-    #[tokio::test]
-    async fn saved_provider_session_is_resumed_before_effort_snapshot() {
-        let provider = Arc::new(ResumeEffortProvider {
-            resumed: AtomicBool::new(false),
-        });
-        let conversation = Conversation::new_unvalidated([Message::assistant().with_inference(
-            InferenceMetadata {
-                provider: "claude-acp".to_string(),
-                requested_model: "current".to_string(),
-                resolved_model: None,
-                provider_session_id: Some("saved-inner-session".to_string()),
-            },
-        )]);
-
-        let provider_dyn: Arc<dyn Provider> = provider.clone();
-        resume_saved_provider_session(&provider_dyn, Some(&conversation)).await;
-
-        let ThinkingEffortSupport::Options(capability) = provider.thinking_effort_support() else {
-            panic!("expected resumed effort capability");
-        };
-        assert_eq!(capability.current.as_deref(), Some("high"));
-    }
-
     #[test]
     fn replay_start_index_short_history_replays_everything() {
         let messages = vec![

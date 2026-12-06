@@ -117,6 +117,7 @@ impl Provider for GooseInferenceProvider {
         messages: &[Message],
         tools: &[rmcp::model::Tool],
     ) -> Result<MessageStream, ProviderError> {
+        let reservation = crate::runtime_usage::reserve(system, messages, model_config).await?;
         let (tools, toolshim_tools, system_prompt) =
             crate::agents::reply_parts::prepare_tools_for_provider(
                 tools.to_vec(),
@@ -129,7 +130,7 @@ impl Provider for GooseInferenceProvider {
             .cloned()
             .collect::<Vec<_>>();
         let session_id = crate::session_context::current_session_id().unwrap_or_default();
-        let stream = crate::agents::reply_parts::stream_response_from_provider(
+        let stream = match crate::agents::reply_parts::stream_response_from_provider(
             self.inner.clone(),
             model_config.clone(),
             &session_id,
@@ -138,8 +139,17 @@ impl Provider for GooseInferenceProvider {
             &tools,
             &toolshim_tools,
         )
-        .await?;
-        Ok(Box::pin(stream.map(move |result| {
+        .await
+        {
+            Ok(stream) => stream,
+            Err(error) => {
+                if let Some(reservation) = reservation {
+                    crate::runtime_usage::release(reservation, "provider_setup_failed").await;
+                }
+                return Err(error);
+            }
+        };
+        let stream = Box::pin(stream.map(move |result| {
             result.map(|(message, usage)| {
                 let message = message.map(|mut message| {
                     prepare_tool_requests(&mut message, &advertised_tools);
@@ -147,7 +157,8 @@ impl Provider for GooseInferenceProvider {
                 });
                 (message, usage)
             })
-        })))
+        }));
+        Ok(crate::runtime_usage::meter(stream, reservation))
     }
 
     async fn get_context_limit(&self, model: &str, override_limit: Option<usize>) -> usize {

@@ -18,10 +18,9 @@ goose's architecture is designed for extensibility. Organizations can create "re
 ```
 ┌─────────────────────────────────────────────────────────────────┐
 │                        User Interfaces                          │
-│  ┌─────────────┐  ┌─────────────┐  ┌─────────────────────────┐  │
-│  │  CLI        │  │  Desktop    │  │  Your Custom UI         │  │
-│  │  (goose-cli)│  │  (Electron) │  │  (web, mobile, etc.)    │  │
-│  └──────┬──────┘  └──────┬──────┘  └────────────┬────────────┘  │
+│  ┌───────────────────────┐  ┌────────────────────────────────┐  │
+│  │ CLI (goose-cli)       │  │ Your client (ACP)              │  │
+│  └───────────┬───────────┘  └────────────────┬───────────────┘  │
 └─────────┼────────────────┼──────────────────────┼───────────────┘
           │                │                      │
           ▼                ▼                      ▼
@@ -46,9 +45,8 @@ goose's architecture is designed for extensibility. Organizations can create "re
 |---------------|---------------|------------|
 | Preconfigure a model/provider | `config.yaml`, `init-config.yaml`, environment variables | Low |
 | Add custom AI providers | `crates/goose/src/providers/declarative/` | Low |
-| Bundle custom MCP extensions | `config.yaml` extensions section, `ui/desktop/src/built-in-extensions.json`, `ui/desktop/src/components/settings/extensions/bundled-extensions.json` | Medium |
+| Bundle custom MCP extensions | `config.yaml`, recipes, or `crates/goose-mcp/` | Medium |
 | Modify system prompts | `crates/goose/src/prompts/` | Low |
-| Customize desktop branding | `ui/desktop/` (icons, names, colors) | Medium |
 | Build a new UI (web, mobile) | Integrate with `goose serve` over ACP | High |
 | Create guided workflows | Recipes (YAML-based task definitions) | Low |
 | Build complex multi-step workflows | Recipes with sub-recipes and subagents | Medium |
@@ -70,7 +68,7 @@ cd goose
 
 ### 3. Build and Distribute
 
-See [BUILDING_LINUX.md](BUILDING_LINUX.md) and [ui/desktop/README.md](ui/desktop/README.md) for platform-specific build instructions.
+Build the runtime and CLI with the commands documented in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Important Considerations
 
@@ -126,8 +124,6 @@ export GOOSE_PROVIDER=ollama
 export GOOSE_MODEL=qwen3-coder:latest
 export OLLAMA_HOST=http://localhost:11434  # Or your hosted instance
 ```
-
-3. **Optionally hide provider selection** in the UI by modifying `ui/desktop/src/` components.
 
 ### Technical Details
 
@@ -191,9 +187,7 @@ async def query_data_lake(query: str) -> str:
     return results
 ```
 
-2. **Bundle as a built-in extension** by adding to either:
-   - `ui/desktop/src/built-in-extensions.json` (core built-ins surfaced in extension UI)
-   - `ui/desktop/src/components/settings/extensions/bundled-extensions.json` (bundled extension catalog in Settings)
+2. **Bundle the extension** through runtime configuration or a recipe.
 
 Example:
 
@@ -235,70 +229,6 @@ extensions:
 
 ---
 
-## D. Custom Branding and UI
-
-**Goal**: Rebrand the desktop application with your organization's identity.
-
-### Steps
-
-1. **Replace visual assets** in `ui/desktop/src/images/`:
-   - `icon.png`, `icon.ico`, `icon.icns` - Application icons
-   - Update splash screens and logos as needed
-
-2. **Modify application metadata** in `ui/desktop/forge.config.ts`:
-
-```typescript
-// forge.config.ts
-module.exports = {
-  packagerConfig: {
-    name: 'YourCompany AI Assistant',
-    executableName: 'yourcompany-ai',
-    icon: 'src/images/your-icon',
-    // ...
-  },
-  // ...
-};
-```
-
-3. **Update the system prompt** to reflect your branding in `crates/goose/src/prompts/system.md`:
-
-```markdown
-You are an AI assistant called [YourName], created by [YourCompany].
-...
-```
-
-4. **Customize UI components** in `ui/desktop/src/` (React/TypeScript):
-   - Color schemes in CSS/Tailwind config
-   - Component text and labels
-   - Feature visibility
-
-5. **Align packaging and updater names** when rebranding:
-   - Update static branding metadata in `ui/desktop/package.json` (`productName`, description) and Linux desktop templates (`ui/desktop/forge.deb.desktop`, `ui/desktop/forge.rpm.desktop`)
-
-   - Set build/release environment variables consistently:
-     - `GITHUB_OWNER` and `GITHUB_REPO` for publisher + updater repository lookup
-     - `GOOSE_BUNDLE_NAME` for bundle/debug scripts and updater asset naming (defaults to `Goose`)
-
-Example:
-
-```bash
-export GITHUB_OWNER="your-org"
-export GITHUB_REPO="your-goose-fork"
-export GOOSE_BUNDLE_NAME="InsightStream-goose"
-```
-
-6. **Use this branding consistency checklist** before release:
-   - Application metadata (`forge.config.ts`, `package.json`, `index.html`) uses your distro name
-   - Release artifact names and updater lookup names are consistent
-   - Desktop launchers (Linux `.desktop` templates) point to the same executable name produced by packaging
-
-### Technical Details
-
-- Electron config: `ui/desktop/forge.config.ts`
-- UI entry point: `ui/desktop/src/renderer.tsx`
-- System prompts: `crates/goose/src/prompts/`
-
----
 
 ## E. Building a New Interface (Web, Mobile, etc.)
 
