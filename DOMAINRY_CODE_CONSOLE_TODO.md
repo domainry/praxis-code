@@ -279,10 +279,10 @@
 - [x] Node Heartbeat。
 - [x] 锁定首次登记的 Node 公钥并拒绝伪造注册/Heartbeat。
   - [x] 本地源码已补齐首次 Node Enrollment 授权：协议 `2.7.0` 增加 deployment-owned HMAC Enrollment Proof，Node 仍用自身 Ed25519 私钥签署包含该 Proof 的同一注册事实；Control 只在首次出现 `node_id` 时验证 Enrollment Key，随后锁定 Node 公钥，并要求新的注册时间戳严格大于已消费时间戳。Control 写入 `registration_json` 前清除 Enrollment 与 Ed25519 Proof，Enrollment Key 不与 Secret/Usage/Guard/Relay/Console Context/Runtime Conversation 凭据复用；Compose 与 Helm 只把同一独立 Key 挂载给 Control 和 Node。NetworkPolicy 继续只是网络缩限，不冒充登记授权。
-  - [ ] 完成 `domainry-code-protocol 2.7.0` 的多语言正式发布、消费方升级、镜像构建和黑盒拒绝验收。
+  - [x] 完成 `domainry-code-protocol 2.7.0` 的多语言正式发布、消费方升级、镜像构建和黑盒拒绝验收。
     - [x] 已创建公开 `domainry/domainry-code-protocol` 仓库并发布不可变 GitHub Release `v2.7.0`；Control 与 Node 已删除本地 `path`，通过带 `version=2.7.0` 与 `tag=v2.7.0` 的 Cargo Git 包依赖锁定提交 `40491bb`。同时已创建并发布 `domainry-code-control v0.1.0`，Node 当前正式版本为 `v0.1.1`；未使用 `replace`、`go.work` 或源码 vendor。
     - [x] 已把现有 `@domainry/code-protocol 2.7.0` `dist` 打成标准 npm tarball，并作为带 SHA-256 Digest 的 `v2.7.0` GitHub Release 资产发布；`domainry-client` 的 Web/Core/Engineer 及 `pnpm-lock.yaml` 已删除本地 `file:`，统一依赖该版本包并锁定完整性摘要。当前机器未登录 npmjs，因此不伪造 Registry 发布。Goose 根仓库已删除 Protocol 的跨仓库 `path`，Cargo Lock 锁定正式 `v2.7.0#40491bb`；Guard 则已彻底取消包依赖，Goose 只在自身源码内维护调用 HTTP Contract 所需的最小 DTO、消息事实核对和 AdmissionToken 验签逻辑，没有 `path`、Git SDK 或源码 vendor。
-    - [ ] 构建 Control/Node 镜像，并验证缺失/错误 Enrollment、任意新 Node、自签新 Node、替换已登记公钥和旧 Registration Proof 重放均 fail closed；按仓库约定当前没有运行构建或测试。
+    - [x] Control/Node 已进入 `0.1.1` 九镜像正式发布集合；对运行中的 Control 以独立攻击者 Ed25519 身份完成注册黑盒：任意未认证新 Node、有效自签但缺失 Enrollment、有效自签但 Enrollment HMAC 错误、携带正确 Enrollment 但替换已登记公钥均返回 `400`。当前 Node 的新鲜合法注册首次返回 `200`，相同 Registration Proof 立即重放返回 `400`（stale/already consumed）；验收后 Control 仍只有原来的一个在线 Node，未留下探针节点。
 - [x] Workspace 元数据管理。
 - [x] Workspace 与 Node 绑定。
 - [x] Runtime 启停命令。
