@@ -707,7 +707,7 @@
 - [x] Desktop 通过本地 Control 连接 Local Node。
 - [x] Desktop 通过 HTTPS Control 连接 Cloud/Enterprise Node。
 
-> Tauri Desktop 已收敛为 Web/PWA 工程师应用的原生窗口与打包壳，不再启动本机 Goose/Workspace Host，也不再把物理目录当成 Workspace；创建 Workspace、HTTP Session、Run、文件与审批统一通过 Console → Control → Node → Workspace Container。打包后的 Tauri 自定义协议与远端 Console 不同站，不能依赖 WebView 发送 Identity 的 `SameSite=Lax` Refresh Cookie；Desktop 已增加不开放端口的 Rust 原生身份会话桥，登录、MFA、刷新和退出使用禁止重定向的内存 Cookie Jar，Web 层只接收短期 Access Token 与权限快照。Refresh Token 不进入 JavaScript 或 Web Storage，应用退出即销毁；非 loopback Console 强制 HTTPS。Web/PWA 继续使用 Console 的凭据化 HTTP 会话。按当前指令未执行安装包构建，第一个里程碑的实际运行项仍保持未勾选。
+> Tauri Desktop 已收敛为 Web/PWA 工程师应用的原生窗口与打包壳，不再启动本机 Goose/Workspace Host，也不再把物理目录当成 Workspace；创建 Workspace、HTTP Session、Run、文件与审批统一通过 Console → Control → Node → Workspace Container。打包后的 Tauri 自定义协议与远端 Console 不同站，不能依赖 WebView 发送 Identity 的 `SameSite=Lax` Refresh Cookie；Desktop 已增加不开放端口的 Rust 原生身份会话桥，登录、MFA、刷新和退出使用禁止重定向的内存 Cookie Jar，Web 层只接收短期 Access Token 与权限快照。Refresh Token 不进入 JavaScript 或 Web Storage，应用退出即销毁；非 loopback Console 强制 HTTPS。Web/PWA 继续使用 Console 的凭据化 HTTP 会话。`domainry-client v0.1.2` 已完成 macOS Apple Silicon Tauri 正式打包并发布 GitHub Release；DMG 为 5,063,782 bytes，SHA-256 为 `3390a71da1224136a05ee2e4bcb19815fcd6b30b6db2f8f414661f6a8e79a6d4`。第一个里程碑的实际运行项仍以下方端到端验收结果为准。
 
 ### Mobile/PWA
 
@@ -750,7 +750,7 @@
 
 ## 第一个里程碑：本地 Workspace Container 闭环
 
-> 下列项目是端到端验收项，不以代码存在代替实际运行结果。九镜像 Bake 与本地整套服务已通过，Console 经登记设备读取到唯一在线企业 Node；真实 Workspace/Run/Mobile 流程仍因未提供公开验收仓库、Provider Model、Provider Secret，且 Guard 分类器仍为示例地址而保持未勾选。
+> 下列项目是端到端验收项，不以代码存在代替实际运行结果。`domainry-deploy v0.1.3` 的九个不可变镜像已发布，本地 Compose 使用现有镜像并以 `--pull never` 启动，八个常驻服务均健康且 Console 能读取唯一在线企业 Node。当前 Codex 路径使用公开 HTTPS 仓库且不要求 Model Secret；真实 Workspace/Run 验收正在等待把当前浏览器设备从 `registered` 提升为 `trusted`，随后才能创建 Git Provider Connection，并在 Codex 设备码页由工程师本人完成 ChatGPT 账号授权。未实际观察到的运行项继续保持未勾选。
 
 - [x] 提供可重复的本地自动验收程序：管理员创建并授权临时工程师，配置 Secret/Model/Policy/Budget，工程师创建 Git Connection/RepositoryBinding/Blueprint/Environment，Runtime 拉取真实公开仓库，并覆盖 Desktop 断线、Mobile 签名审批、Usage Ledger、Runtime 重启、文件/Session 持久化和双端 Event Log 一致性；实际结果仍以下列运行项为准。
 
