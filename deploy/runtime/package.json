@@ -4,13 +4,6 @@
   "private": true,
   "description": "Version-locked external Coding Agent CLIs and ACP adapters for the Domainry Workspace Runtime",
   "dependencies": {
-    "@agentclientprotocol/claude-agent-acp": "0.115.0",
-    "@agentclientprotocol/codex-acp": "2.13.0",
-    "@ampcode/cli": "0.0.1796529644-g648c0c",
-    "@anthropic-ai/claude-code": "2.1.337",
-    "@earendil-works/pi-coding-agent": "1.8.0",
-    "@github/copilot": "1.0.121",
-    "amp-acp": "0.13.0",
-    "pi-acp": "0.0.35"
+    "@agentclientprotocol/codex-acp": "2.13.0"
   }
 }

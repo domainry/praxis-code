@@ -30,17 +30,7 @@ if (process.argv.includes("--installed")) {
       throw new Error(`${name} installed version ${installed.version} does not match ${version}`)
     }
   }
-  for (const binary of [
-    "amp",
-    "amp-acp",
-    "claude",
-    "claude-agent-acp",
-    "codex",
-    "codex-acp",
-    "copilot",
-    "pi",
-    "pi-acp",
-  ]) {
+  for (const binary of ["codex", "codex-acp"]) {
     await access(join(root, "node_modules", ".bin", binary), constants.X_OK)
   }
 }

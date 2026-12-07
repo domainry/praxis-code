@@ -74,5 +74,5 @@ LABEL org.opencontainers.image.title="domainry-code-runtime" \
       org.opencontainers.image.version="${DOMAINRY_CODE_VERSION}" \
       io.domainry.runtime.workspace-path="/workspace" \
       io.domainry.runtime.service-port="3000" \
-      io.domainry.runtime.coding-agent-providers="codex-acp,claude-acp,copilot-acp,amp-acp,pi-acp" \
+      io.domainry.runtime.coding-agent-providers="codex-acp" \
       io.domainry.runtime.coding-agent-lock="/opt/domainry-coding-agents/package-lock.json"

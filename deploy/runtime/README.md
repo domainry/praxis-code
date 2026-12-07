@@ -11,7 +11,7 @@ goose runtime
 - Workspace Volume 挂载到 `/workspace`。
 - 容器内服务端口固定为 `3000`。
 - 容器以 UID/GID `10001:10001` 运行。
-- `codex-acp`、`claude-acp`、`copilot-acp`、`amp-acp` 和 `pi-acp` 只从 `/opt/domainry-coding-agents` 启动；外部 Coding Agent CLI 与 ACP Adapter 使用 `package.json` 精确版本和 `package-lock.json` SHA-512 integrity 锁定，镜像构建阶段会核对实际安装版本与可执行文件。
+- 当前发布镜像只安装 `codex-acp`，并且只从 `/opt/domainry-coding-agents` 启动；Codex CLI 与 ACP Adapter 使用 `package.json` 精确版本和 `package-lock.json` SHA-512 integrity 锁定，镜像构建阶段会核对实际安装版本与可执行文件。Environment Blueprint 把 `coding_agent_provider` 与对应 Runtime 镜像成对冻结，Node 只拉取客户所选 Agent 的镜像；其他 Coding Agent 等各自登录链路完成后使用独立镜像交付。
 - Rust 与 Node 基础镜像均使用不可变 `sha256` digest；Runtime 启动时拒绝不在镜像允许列表内、逃逸版本锁定目录或没有执行权限的 Provider 二进制。
 - Node 必须注入 `DOMAINRY_WORKSPACE_ID`，并在每次启动后把 Runtime 访问密钥、Provider 配置和 Guard 服务凭据写入一次性、非符号链接且权限为 `0600` 的 `/tmp/domainry-runtime-bootstrap`；Goose 读取后立即删除并写入 consumed 标记，禁止通过环境变量传递长期密钥。
 - SQLite、Session、Event Log 和 Runtime 服务日志位于 `/workspace/.domainry`，删除 Runtime 不会删除它们。
