@@ -732,6 +732,7 @@
 
 - [x] 创建独立部署仓库。
 - [x] Runtime OCI 镜像版本和摘要锁定。
+  - [x] `domainry-deploy v0.1.1` 已发布九个公开 GHCR 镜像 `ghcr.io/domainry/{code-control,guard,model,code-node,console,code-relay,code-runtime,secret,usage}:0.1.1`；发布脚本解析并锁定各自 OCI digest，生成的 `release-manifest-0.1.1.json` 已作为 GitHub Release 资产上传（SHA-256 `1b85630c38bc7b4e8a744ed56847f4b3de7bec1624f8e030450a55efbd73a244`），并通过匿名 GHCR Token 对九个 tag 逐一读取 manifest、核对 digest。
 - [x] Node 安装包。
 - [x] 本地 Docker 部署方案。
 - [x] Control Plane 部署。
