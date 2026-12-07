@@ -612,15 +612,15 @@
 
 ### 验收门槛
 
-- [ ] 本地只启动一个 Console 服务，使用一个 SQLite 数据库；重启后账号、组织、策略、资产绑定、预算和审计仍存在。
+- [x] 本地只启动一个 Console 服务，使用一个 SQLite 数据库；重启后账号、组织、策略、资产绑定、预算和审计仍存在。
   - [x] 本地启动入口固定单一 `31800`、单一 `data/console.db`、`admin@example.com / Domainry!123` 与 `AUTH_INITIAL_CREDENTIAL_ROTATION_REQUIRED=false`；Runtime 在同一进程挂载 Console 和各组合模块，不启动第二个前端服务。
   - [x] 通用容器镜像默认切换为 `APP_ENV=production`，不再把本地固定密码、JWT、Identity 数据密钥、Audit 密钥或本地 Knowledge Driver 烘进镜像；本地固定配置只由显式 development 启动入口提供。
   - [x] 本地 Compose 已实际启动 Console、Control、Guard、Model、Usage、Secret、Relay 和 Node，每项服务只有一个容器；Console 重启后固定管理员、`must_change_password=false`、Web 设备登记和在线 Node 状态均保持，初始凭据文件权限为 `0600`。
-  - [ ] 仍需写入组织、策略、资产绑定、预算和审计样本并再次重启，逐项验证这些业务对象的持久性。
-- [ ] 管理员登录后直接进入 Enterprise Console，不出现首次强制改密；无权限用户无法通过直接请求绕过页面限制。
+  - [x] 已通过真实 Console API 写入组织 `orgunit_11111111111111111111111111111111`、客户端策略 `rec_e590a2c23338b54ed3a449bd8195bf9d`、资产绑定 `rec_9e410dee3977f18bb8ba08231b99c3eb`、Usage 硬预算 `budget_rkyiaJqGEeqS-agCGcdy4g`，并记录审计事件 `audevt_9e0d1c726a24d00edb40f87e95dcf1b0` 与 `audevt_9c0ee7090639f48043016d749c40f46d`；只重启唯一 Console 容器并恢复健康后，以上对象、固定管理员、签名 Web 设备和唯一在线企业 Node 均以原 ID 保持存在。
+- [x] 管理员登录后直接进入 Enterprise Console，不出现首次强制改密；无权限用户无法通过直接请求绕过页面限制。
   - [x] 本地 Runtime 明确设置 `AUTH_INITIAL_CREDENTIAL_ROTATION_REQUIRED=false`，Identity 系统种子登录名仍为 `admin@example.com`；Console 只在权威 Session 返回 `must_change_password=true` 时显示改密流程，不会自行强制本地管理员改密。
   - [x] 已用 `admin@example.com / Domainry!123` 调用真实登录入口，权威 Session 返回 `default_role=console_administrator` 与 `must_change_password=false`；Console 重启后复验结果一致。
-  - [ ] 仍需创建无权限账号，对页面与对应 HTTP API 同时完成拒绝验收。
+  - [x] 已创建并完成首次改密的 `acceptance-no-access@example.com`，权威 Session 的 Permission 数为 `0`；真实登录后仅 `/api/project/status` 可读，客户端策略、Identity 用户、Usage 预算和 Code Node API 全部返回 `403`。Web 黑盒登录停在“无法连接当前浏览器 / http.forbidden”，不展示 Enterprise Console 管理导航或页面。
 - [x] 同一用户可以同时拥有工程师与未来职业角色，导航由有效 Capability 决定，数据查询由 Data Scope 限制。
   - [x] Identity 的普通用户 Principal 将全部有效、未过期、已发布角色合并为同一 `identity_effective` 授权事实，并在同一 Authorization Revision 下投影 Permission、字段规则和 Data Scope；Session 返回全部角色，`default_role` 只用于稳定展示。Console 导航只按合并后的 `session.permissions` 聚合可见工作域，不使用默认角色收窄；Console 资源查询继续由 Runtime Engine 执行 Access Bundle，Code 请求则把精确 Permission 与 Data Scope 签入两分钟、Method/Target 绑定且单次消费的上下文，由 Control 对 Tenant、Organization、Org Child/Target Org 与 Owner 资源再次授权。
 - [x] Desktop、Web、Mobile 登记到同一用户，撤销设备后新连接和高风险审批立即失败。
