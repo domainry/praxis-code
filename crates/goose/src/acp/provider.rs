@@ -1,14 +1,15 @@
 use agent_client_protocol::schema::v1::{
     Annotations as AcpAnnotations, AuthMethod, AuthMethodId, AuthenticateRequest,
-    ClientCapabilities, CloseSessionRequest, ContentBlock, ContentChunk, EnvVariable, HttpHeader,
-    ImageContent, InitializeRequest, InitializeResponse, LoadSessionRequest, McpCapabilities,
-    McpServer, McpServerHttp, McpServerStdio, Meta, NewSessionRequest, NewSessionResponse,
-    PromptRequest, PromptResponse, RequestPermissionOutcome, RequestPermissionRequest,
-    RequestPermissionResponse, Role as AcpRole, SessionConfigKind, SessionConfigOption,
-    SessionConfigOptionCategory, SessionConfigSelectOption, SessionConfigSelectOptions, SessionId,
-    SessionModeState, SessionNotification, SessionUpdate, SetSessionConfigOptionRequest,
-    SetSessionModeRequest, SetSessionModeResponse, StopReason, TextContent, ToolCallContent,
-    ToolCallStatus, ToolKind,
+    ClientCapabilities, CloseSessionRequest, ContentBlock, ContentChunk, CreateElicitationRequest,
+    CreateElicitationResponse, ElicitationAction, ElicitationCapabilities, ElicitationMode,
+    ElicitationUrlCapabilities, EnvVariable, HttpHeader, ImageContent, InitializeRequest,
+    InitializeResponse, LoadSessionRequest, McpCapabilities, McpServer, McpServerHttp,
+    McpServerStdio, Meta, NewSessionRequest, NewSessionResponse, PromptRequest, PromptResponse,
+    RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse, Role as AcpRole,
+    SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOption,
+    SessionConfigSelectOptions, SessionId, SessionModeState, SessionNotification, SessionUpdate,
+    SetSessionConfigOptionRequest, SetSessionModeRequest, SetSessionModeResponse, StopReason,
+    TextContent, ToolCallContent, ToolCallStatus, ToolKind,
 };
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::{Agent, Client, ConnectionTo};
@@ -34,7 +35,7 @@ use tokio::sync::{mpsc, oneshot, watch, Mutex as TokioMutex};
 use tokio_util::compat::{TokioAsyncReadCompatExt as _, TokioAsyncWriteCompatExt as _};
 
 use crate::acp::handoff::{build_handoff_context_memo, memo_token_budget, prompt_token_cost};
-use crate::acp::{map_permission_response, PermissionDecision};
+use crate::acp::{map_permission_response, CodingAgentAuthenticationManager, PermissionDecision};
 use crate::config::search_path::SearchPaths;
 use crate::config::{Config, ExtensionConfig, GooseMode};
 use crate::conversation::message::{Message, MessageContent, TOOL_META_EXTERNAL_DISPATCH_KEY};
@@ -116,6 +117,7 @@ pub struct AcpProviderConfig {
     pub clear_env: bool,
     pub suppress_diagnostic_content: bool,
     pub authentication: Option<AcpAuthentication>,
+    pub authentication_manager: Option<Arc<CodingAgentAuthenticationManager>>,
     pub work_dir: PathBuf,
     pub mcp_servers: Vec<McpServer>,
     pub session_mode_id: Option<String>,
@@ -1319,6 +1321,7 @@ impl AcpClientLoop {
             effort,
         } = self;
         let notification_callback = config.notification_callback.clone();
+        let authentication_manager = config.authentication_manager.clone();
         let reverse_modes = reverse_mode_mapping(&config.mode_mapping);
         let session_state = AcpSessionState::new(effort);
 
@@ -1505,6 +1508,41 @@ impl AcpClientLoop {
             )
             .on_receive_request(
                 {
+                    let authentication_manager = authentication_manager.clone();
+                    async move |request: CreateElicitationRequest, responder, _connection_cx| {
+                        let manager = authentication_manager
+                            .as_ref()
+                            .ok_or_else(agent_client_protocol::Error::method_not_found)?;
+                        let ElicitationMode::Url(url) = request.mode else {
+                            return Err(agent_client_protocol::Error::invalid_params());
+                        };
+                        let decision = manager
+                            .request_user(
+                                domainry_code_protocol::CodingAgentAuthenticationChallenge {
+                                    challenge_id: url.elicitation_id.0.to_string(),
+                                    url: url.url,
+                                    message: request.message,
+                                },
+                            )
+                            .await;
+                        let action = match decision {
+                            domainry_code_protocol::CodingAgentAuthenticationDecision::Accept => {
+                                ElicitationAction::Accept(
+                                    agent_client_protocol::schema::v1::ElicitationAcceptAction::new(
+                                    ),
+                                )
+                            }
+                            domainry_code_protocol::CodingAgentAuthenticationDecision::Cancel => {
+                                ElicitationAction::Cancel
+                            }
+                        };
+                        responder.respond(CreateElicitationResponse::new(action))
+                    }
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
+                {
                     let prompt_response_tx = prompt_response_tx.clone();
                     async move |request: RequestPermissionRequest, responder, _connection_cx| {
                         let (response_tx, response_rx) = oneshot::channel();
@@ -1679,7 +1717,12 @@ async fn handle_requests(
 ) -> Result<(), agent_client_protocol::Error> {
     let mut init_tx = Some(init_tx);
 
-    let client_capabilities = ClientCapabilities::new();
+    let client_capabilities = if config.authentication_manager.is_some() {
+        ClientCapabilities::new()
+            .elicitation(ElicitationCapabilities::new().url(ElicitationUrlCapabilities::new()))
+    } else {
+        ClientCapabilities::new()
+    };
     let init_response: InitializeResponse = cx
         .send_request(
             InitializeRequest::new(ProtocolVersion::V1).client_capabilities(client_capabilities),
@@ -1699,6 +1742,9 @@ async fn handle_requests(
         })?;
 
     if let Some(authentication) = config.authentication.take() {
+        if let Some(manager) = config.authentication_manager.as_ref() {
+            manager.begin();
+        }
         let method_id = authentication.method_id.clone();
         let supported = init_response
             .auth_methods
@@ -1706,6 +1752,9 @@ async fn handle_requests(
             .find(|method| method.id() == &method_id)
             .is_some_and(|method| matches!(method, AuthMethod::Agent(_)));
         if !supported {
+            if let Some(manager) = config.authentication_manager.as_ref() {
+                manager.failed();
+            }
             let message =
                 format!("ACP agent does not advertise in-band authentication method {method_id}");
             if let Some(tx) = init_tx.take() {
@@ -1713,16 +1762,24 @@ async fn handle_requests(
             }
             return Err(agent_client_protocol::Error::invalid_params().data(message));
         }
-        cx.send_request(authentication.into_request())
+        let authentication_result = cx
+            .send_request(authentication.into_request())
             .block_task()
-            .await
-            .map_err(|_| {
-                let message = format!("ACP {} failed", AGENT_METHOD_NAMES.authenticate);
-                if let Some(tx) = init_tx.take() {
-                    let _ = tx.send(Err(anyhow::anyhow!(message.clone())));
-                }
-                agent_client_protocol::Error::internal_error().data(message)
-            })?;
+            .await;
+        if let Some(manager) = config.authentication_manager.as_ref() {
+            if authentication_result.is_ok() {
+                manager.authenticated();
+            } else {
+                manager.failed();
+            }
+        }
+        authentication_result.map_err(|_| {
+            let message = format!("ACP {} failed", AGENT_METHOD_NAMES.authenticate);
+            if let Some(tx) = init_tx.take() {
+                let _ = tx.send(Err(anyhow::anyhow!(message.clone())));
+            }
+            agent_client_protocol::Error::internal_error().data(message)
+        })?;
     }
 
     let supports_close = init_response
@@ -4207,6 +4264,7 @@ mod tests {
             clear_env: false,
             suppress_diagnostic_content: false,
             authentication: None,
+            authentication_manager: None,
             work_dir: PathBuf::new(),
             mcp_servers: vec![],
             session_mode_id,

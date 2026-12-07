@@ -87,6 +87,7 @@ impl ProviderDef for ClaudeAcpProvider {
                 clear_env: config.has_runtime_overrides(),
                 suppress_diagnostic_content: config.has_runtime_overrides(),
                 authentication: None,
+                authentication_manager: None,
                 work_dir: working_dir,
                 mcp_servers: extension_configs_to_mcp_servers(&extensions),
                 session_mode_id: mode_mapping[&goose_mode].first().cloned(),

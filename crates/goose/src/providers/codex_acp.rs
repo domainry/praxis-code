@@ -4,8 +4,8 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use crate::acp::{
-    extension_configs_to_mcp_servers, resolve_acp_command, AcpProvider, AcpProviderConfig,
-    ACP_CURRENT_MODEL,
+    extension_configs_to_mcp_servers, resolve_acp_command, runtime_authentication_manager,
+    AcpAuthentication, AcpProvider, AcpProviderConfig, ACP_CURRENT_MODEL,
 };
 use crate::config::{Config, GooseMode};
 use crate::providers::base::{
@@ -67,6 +67,14 @@ impl ProviderDef for CodexAcpProvider {
             let resolved_command = resolve_acp_command(CODEX_ACP_PROVIDER_NAME)?;
             let goose_mode = config.resolve_goose_mode()?;
             let mcp_servers = extension_configs_to_mcp_servers(&extensions);
+            let runtime = config.has_runtime_overrides();
+            let authentication_manager = if runtime {
+                Some(runtime_authentication_manager().ok_or_else(|| {
+                    anyhow::anyhow!("Workspace Runtime has no Coding Agent authentication manager")
+                })?)
+            } else {
+                None
+            };
 
             let mode_mapping = HashMap::from([
                 (GooseMode::Auto, vec!["agent-full-access".to_string()]),
@@ -77,11 +85,19 @@ impl ProviderDef for CodexAcpProvider {
             let provider_config = AcpProviderConfig {
                 command: resolved_command,
                 args: vec![],
-                env: vec![],
+                env: if runtime {
+                    vec![(
+                        "CODEX_HOME".to_string(),
+                        "/workspace/.domainry/codex".to_string(),
+                    )]
+                } else {
+                    vec![]
+                },
                 env_remove: vec![],
-                clear_env: config.has_runtime_overrides(),
-                suppress_diagnostic_content: config.has_runtime_overrides(),
-                authentication: None,
+                clear_env: runtime,
+                suppress_diagnostic_content: runtime,
+                authentication: runtime.then(|| AcpAuthentication::new("chat-gpt-device-code")),
+                authentication_manager,
                 work_dir: working_dir,
                 mcp_servers,
                 session_mode_id: None,

@@ -1,3 +1,4 @@
+mod coding_agent_authentication;
 mod common;
 mod domainry_workspace;
 mod handoff;
@@ -11,6 +12,10 @@ pub(crate) mod tool_call_notifier;
 #[cfg(feature = "acp-http")]
 pub mod transport;
 
+pub use coding_agent_authentication::{
+    install_runtime_authentication_manager, runtime_authentication_manager,
+    CodingAgentAuthenticationManager,
+};
 pub use common::{map_permission_response, PermissionDecision};
 pub use goose_acp_types::{custom_notifications, custom_requests};
 pub(crate) use provider::resolve_acp_command;

@@ -183,6 +183,7 @@ impl Connection for AcpProviderConnection {
             clear_env: false,
             suppress_diagnostic_content: false,
             authentication: None,
+            authentication_manager: None,
             work_dir: cwd_path.clone(),
             mcp_servers,
             session_mode_id: None,

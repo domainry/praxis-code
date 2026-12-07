@@ -13,7 +13,8 @@ use domainry_code_protocol::{
     ApprovalId, ApprovalStatus, CreateConversationSessionRequest, DeliveryEvidence,
     DeliveryEvidenceCheck, DeliveryEvidencePullRequest, DeliveryEvidencePullRequestStatus,
     DeliveryEvidenceRepository, DeliveryEvidenceRunStatus, DeliveryEvidenceVerificationStatus,
-    EventSequence, ResolveApprovalCommand, ResolveApprovalResult, SteerConversationRunRequest,
+    EventSequence, ResolveApprovalCommand, ResolveApprovalResult,
+    ResolveCodingAgentAuthenticationRequest, SteerConversationRunRequest,
     StopConversationRunRequest, SubmitConversationPromptRequest, UnixMillis, WorkspaceActivity,
     WorkspaceDiff, WorkspaceDirectoryListing, WorkspaceEvent, WorkspaceEventBatch,
     WorkspaceFileContent, WorkspaceFileEncoding, WorkspaceFileEntry, WorkspaceFileKind,
@@ -115,6 +116,10 @@ pub(super) fn routes(server: Arc<AcpServer>, secret_key: Option<String>) -> Rout
             "/domainry/v1/workspaces/{workspace_id}/logs",
             get(workspace_service_log),
         )
+        .route(
+            "/domainry/v1/workspaces/{workspace_id}/coding-agent/authentication",
+            get(coding_agent_authentication).post(resolve_coding_agent_authentication),
+        )
         .with_state(Arc::clone(&server));
     let mut approval_router = Router::new()
         .route(
@@ -151,6 +156,38 @@ pub(super) fn routes(server: Arc<AcpServer>, secret_key: Option<String>) -> Rout
         ));
     }
     router.merge(approval_router).merge(activity_router)
+}
+
+async fn coding_agent_authentication(
+    State(server): State<Arc<AcpServer>>,
+    Path(workspace_id): Path<String>,
+) -> Result<Json<domainry_code_protocol::CodingAgentAuthentication>, (StatusCode, String)> {
+    ensure_runtime_workspace(&server, &workspace_id).await?;
+    let manager = crate::acp::runtime_authentication_manager().ok_or_else(|| {
+        (
+            StatusCode::NOT_FOUND,
+            "Workspace Coding Agent does not use interactive login".to_string(),
+        )
+    })?;
+    Ok(Json(manager.status()))
+}
+
+async fn resolve_coding_agent_authentication(
+    State(server): State<Arc<AcpServer>>,
+    Path(workspace_id): Path<String>,
+    Json(request): Json<ResolveCodingAgentAuthenticationRequest>,
+) -> Result<Json<domainry_code_protocol::CodingAgentAuthentication>, (StatusCode, String)> {
+    ensure_runtime_workspace(&server, &workspace_id).await?;
+    let manager = crate::acp::runtime_authentication_manager().ok_or_else(|| {
+        (
+            StatusCode::NOT_FOUND,
+            "Workspace Coding Agent does not use interactive login".to_string(),
+        )
+    })?;
+    manager
+        .resolve(&request.challenge_id, request.decision)
+        .map(Json)
+        .map_err(|error| (StatusCode::CONFLICT, error.to_string()))
 }
 
 async fn create_session(

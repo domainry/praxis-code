@@ -46,6 +46,12 @@ pub async fn serve(config: WorkspaceRuntimeConfig) -> Result<()> {
         !bootstrap.model.provider.trim().is_empty(),
         "Workspace Runtime requires a model provider"
     );
+    if bootstrap.coding_agent.provider == "codex-acp" {
+        anyhow::ensure!(
+            bootstrap.model.secrets.is_empty(),
+            "Codex Workspace Runtime must use ChatGPT login instead of model API credentials"
+        );
+    }
     anyhow::ensure!(
         !bootstrap.guard.endpoint.trim().is_empty()
             && !bootstrap.guard.service_token.trim().is_empty(),
@@ -80,6 +86,19 @@ pub async fn serve(config: WorkspaceRuntimeConfig) -> Result<()> {
         "Workspace Runtime requires {} to be mounted",
         workspace_path.display()
     );
+    if bootstrap.coding_agent.provider == "codex-acp" {
+        let codex_home = workspace_path.join(".domainry/codex");
+        std::fs::create_dir_all(&codex_home)?;
+        #[cfg(unix)]
+        std::fs::set_permissions(&codex_home, std::fs::Permissions::from_mode(0o700))?;
+        std::fs::write(
+            codex_home.join("config.toml"),
+            "cli_auth_credentials_store = \"ephemeral\"\n",
+        )?;
+        crate::acp::install_runtime_authentication_manager(Arc::new(
+            crate::acp::CodingAgentAuthenticationManager::new("codex-acp", "chat-gpt-device-code"),
+        ))?;
+    }
     let workspace_id = std::env::var(crate::session::session_manager::WORKSPACE_ID_ENV)
         .ok()
         .filter(|value| !value.trim().is_empty())

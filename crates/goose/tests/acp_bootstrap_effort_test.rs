@@ -1,13 +1,17 @@
 use agent_client_protocol::schema::v1::{
     AgentCapabilities, AuthMethod, AuthMethodAgent, AuthenticateRequest, AuthenticateResponse,
-    ConfigOptionUpdate, InitializeRequest, InitializeResponse, LoadSessionRequest,
+    ConfigOptionUpdate, CreateElicitationRequest, ElicitationAction, ElicitationRequestScope,
+    ElicitationUrlMode, InitializeRequest, InitializeResponse, LoadSessionRequest,
     LoadSessionResponse, NewSessionRequest, NewSessionResponse, SessionConfigOption,
     SessionConfigOptionCategory, SessionConfigSelectOption, SessionId, SessionNotification,
     SessionUpdate, SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, UsageUpdate,
 };
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::{on_receive_request, Agent as SacpAgent, ByteStreams};
-use goose::acp::{AcpAuthentication, AcpProvider, AcpProviderConfig};
+use domainry_code_protocol::{CodingAgentAuthenticationDecision, CodingAgentAuthenticationState};
+use goose::acp::{
+    AcpAuthentication, AcpProvider, AcpProviderConfig, CodingAgentAuthenticationManager,
+};
 use goose::config::GooseMode;
 use goose::providers::base::Provider;
 use oi_kit_providers::thinking::ThinkingEffortSupport;
@@ -88,6 +92,7 @@ async fn in_band_authentication_precedes_session_creation() {
             clear_env: false,
             suppress_diagnostic_content: false,
             authentication: Some(AcpAuthentication::new("api-key").meta(authentication_meta)),
+            authentication_manager: None,
             work_dir: std::env::temp_dir(),
             mcp_servers: vec![],
             session_mode_id: None,
@@ -104,6 +109,133 @@ async fn in_band_authentication_precedes_session_creation() {
     assert_eq!(
         calls.lock().unwrap().as_slice(),
         ["initialize", "authenticate", "session/new"]
+    );
+    drop(provider);
+    agent.abort();
+}
+
+#[tokio::test]
+async fn device_code_authentication_uses_url_elicitation() {
+    let (client_read, agent_write) = tokio::io::duplex(64 * 1024);
+    let (agent_read, client_write) = tokio::io::duplex(64 * 1024);
+    let manager = Arc::new(CodingAgentAuthenticationManager::new(
+        "codex-acp",
+        "chat-gpt-device-code",
+    ));
+
+    let agent = tokio::spawn(async move {
+        SacpAgent
+            .builder()
+            .name("scripted-codex-agent")
+            .on_receive_request(
+                async move |req: InitializeRequest, responder, _cx| {
+                    assert!(req
+                        .client_capabilities
+                        .elicitation
+                        .as_ref()
+                        .is_some_and(|elicitation| elicitation.supports_url()));
+                    responder.respond(
+                        InitializeResponse::new(ProtocolVersion::LATEST).auth_methods(vec![
+                            AuthMethod::Agent(AuthMethodAgent::new(
+                                "chat-gpt-device-code",
+                                "ChatGPT device code",
+                            )),
+                        ]),
+                    )
+                },
+                on_receive_request!(),
+            )
+            .on_receive_request(
+                async move |req: AuthenticateRequest, responder, cx| {
+                    assert_eq!(req.method_id.0.as_ref(), "chat-gpt-device-code");
+                    cx.send_request(CreateElicitationRequest::new(
+                        ElicitationUrlMode::new(
+                            ElicitationRequestScope::new("auth-request".to_string()),
+                            "login-1",
+                            "https://auth.openai.com/device",
+                        ),
+                        "Enter CODE-1234",
+                    ))
+                    .on_receiving_result(async move |result| {
+                        assert!(matches!(result?.action, ElicitationAction::Accept(_)));
+                        responder.respond(AuthenticateResponse::new())
+                    })?;
+                    Ok(())
+                },
+                on_receive_request!(),
+            )
+            .on_receive_request(
+                async move |_req: NewSessionRequest, responder, _cx| {
+                    responder.respond(NewSessionResponse::new(SessionId::new("codex-session")))
+                },
+                on_receive_request!(),
+            )
+            .connect_to(ByteStreams::new(
+                agent_write.compat_write(),
+                agent_read.compat(),
+            ))
+            .await
+    });
+
+    let connect = {
+        let manager = Arc::clone(&manager);
+        tokio::spawn(async move {
+            AcpProvider::connect_with_transport(
+                "codex-acp".to_string(),
+                GooseMode::default(),
+                AcpProviderConfig {
+                    command: "unused".into(),
+                    args: vec![],
+                    env: vec![],
+                    env_remove: vec![],
+                    clear_env: true,
+                    suppress_diagnostic_content: true,
+                    authentication: Some(AcpAuthentication::new("chat-gpt-device-code")),
+                    authentication_manager: Some(manager),
+                    work_dir: std::env::temp_dir(),
+                    mcp_servers: vec![],
+                    session_mode_id: None,
+                    session_config_options: vec![],
+                    model_config_option_id: None,
+                    mode_mapping: HashMap::new(),
+                    notification_callback: None,
+                },
+                ByteStreams::new(client_write.compat_write(), client_read.compat()),
+            )
+            .await
+        })
+    };
+
+    timeout(Duration::from_secs(2), async {
+        loop {
+            let status = manager.status();
+            if status.state == CodingAgentAuthenticationState::AwaitingUser {
+                let challenge = status.challenge.unwrap();
+                assert_eq!(challenge.challenge_id, "login-1");
+                assert_eq!(challenge.url, "https://auth.openai.com/device");
+                assert_eq!(challenge.message, "Enter CODE-1234");
+                manager
+                    .resolve(
+                        &challenge.challenge_id,
+                        CodingAgentAuthenticationDecision::Accept,
+                    )
+                    .unwrap();
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("device login challenge should arrive");
+
+    let provider = timeout(Duration::from_secs(2), connect)
+        .await
+        .expect("provider authentication should finish")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        manager.status().state,
+        CodingAgentAuthenticationState::Authenticated
     );
     drop(provider);
     agent.abort();
@@ -187,6 +319,7 @@ async fn bootstrap_config_option_response_refreshes_the_effort_mirror() {
         clear_env: false,
         suppress_diagnostic_content: false,
         authentication: None,
+        authentication_manager: None,
         work_dir: std::env::temp_dir(),
         mcp_servers: vec![],
         session_mode_id: None,
@@ -274,6 +407,7 @@ async fn new_session_preserves_pre_response_effort_update() {
             clear_env: false,
             suppress_diagnostic_content: false,
             authentication: None,
+            authentication_manager: None,
             work_dir: std::env::temp_dir(),
             mcp_servers: vec![],
             session_mode_id: None,
@@ -376,6 +510,7 @@ async fn loaded_session_refreshes_the_effort_mirror() {
         clear_env: false,
         suppress_diagnostic_content: false,
         authentication: None,
+        authentication_manager: None,
         work_dir: std::env::temp_dir(),
         mcp_servers: vec![],
         session_mode_id: None,
