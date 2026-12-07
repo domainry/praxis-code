@@ -13,6 +13,7 @@ RUN apt-get update \
         protobuf-compiler \
     && rm -rf /var/lib/apt/lists/*
 
+ENV RUSTUP_TOOLCHAIN=1.99.1
 WORKDIR /build/domainry-code
 COPY . .
 
