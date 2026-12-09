@@ -418,7 +418,7 @@ async fn stop_run(
         .runtime_application()
         .await
         .map_err(internal_error)?
-        .stop_praxis_run(&session_id, &run_id, reason)
+        .stop_praxis_run(&request.command_id, &session_id, &run_id, reason)
         .await
         .map(Json)
         .map_err(praxis_error)

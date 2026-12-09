@@ -2,7 +2,7 @@ use super::session_manager::SessionStorage;
 use anyhow::{anyhow, ensure, Result};
 use praxis_protocol::{
     AgentPayload, AgentSessionUpdate, ApprovalConflict, ApprovalDecision, ApprovalId,
-    ApprovalRequest, ApprovalResolution, ApprovalStatus, EventId, EventSequence,
+    ApprovalRequest, ApprovalResolution, ApprovalStatus, CommandId, EventId, EventSequence,
     ResolveApprovalCommand, ResolveApprovalResult, Run as ProtocolRun, RunError, RunId, RunStatus,
     RunStatusChanged, SessionId, UnixMillis, WorkspaceEvent, WorkspaceEventData, WorkspaceId,
 };
@@ -534,6 +534,7 @@ impl SessionStorage {
 
     pub async fn commit_run_stop(
         &self,
+        command_id: &CommandId,
         session_id: &SessionId,
         run_id: &RunId,
         reason: &str,
@@ -549,19 +550,22 @@ impl SessionStorage {
 
         if let Some(row) = sqlx::query(
             r#"
-            SELECT c.session_id AS command_session_id, c.reason,
+            SELECT c.command_id, c.session_id AS command_session_id, c.reason,
                    r.run_id, r.workspace_id, r.session_id, r.status, r.created_at,
                    r.started_at, r.finished_at, r.error_json
             FROM run_stop_commands c
             JOIN runs r ON r.run_id = c.run_id
-            WHERE c.run_id = ?
+            WHERE c.command_id = ? OR c.run_id = ?
             "#,
         )
+        .bind(&command_id.0)
         .bind(&run_id.0)
         .fetch_optional(&mut *tx)
         .await?
         {
-            if row.try_get::<String, _>("command_session_id")? != session_id.0
+            if row.try_get::<String, _>("command_id")? != command_id.0
+                || row.try_get::<String, _>("run_id")? != run_id.0
+                || row.try_get::<String, _>("command_session_id")? != session_id.0
                 || row.try_get::<String, _>("reason")? != reason
                 || row.try_get::<String, _>("workspace_id")? != self.workspace_id.0
             {
@@ -619,10 +623,11 @@ impl SessionStorage {
         );
         sqlx::query(
             r#"
-            INSERT INTO run_stop_commands (run_id, session_id, reason, committed_at)
-            VALUES (?, ?, ?, ?)
+            INSERT INTO run_stop_commands (command_id, run_id, session_id, reason, committed_at)
+            VALUES (?, ?, ?, ?, ?)
             "#,
         )
+        .bind(&command_id.0)
         .bind(&run_id.0)
         .bind(&session_id.0)
         .bind(reason)

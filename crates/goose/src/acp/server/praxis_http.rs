@@ -647,6 +647,7 @@ impl RuntimeApplication {
 
     pub(crate) async fn stop_praxis_run(
         &self,
+        command_id: &praxis_protocol::CommandId,
         session_id: &str,
         run_id: &str,
         reason: &str,
@@ -656,6 +657,7 @@ impl RuntimeApplication {
             .session_manager
             .storage()
             .commit_run_stop(
+                command_id,
                 &DurableSessionId(session_id.to_string()),
                 &DurableRunId(run_id.to_string()),
                 reason,
@@ -1669,8 +1671,9 @@ mod tests {
         .await
         .unwrap();
 
+        let command_id = DurableCommandId("stop-command".to_owned());
         let first = storage
-            .commit_run_stop(&session_id, &run_id, "user requested")
+            .commit_run_stop(&command_id, &session_id, &run_id, "user requested")
             .await
             .unwrap();
         assert!(!first.already_committed);
@@ -1693,7 +1696,7 @@ mod tests {
         );
 
         let replay = storage
-            .commit_run_stop(&session_id, &run_id, " user requested ")
+            .commit_run_stop(&command_id, &session_id, &run_id, " user requested ")
             .await
             .unwrap();
         assert!(replay.already_committed);
@@ -1710,7 +1713,19 @@ mod tests {
         );
 
         let error = storage
-            .commit_run_stop(&session_id, &run_id, "different reason")
+            .commit_run_stop(&command_id, &session_id, &run_id, "different reason")
+            .await
+            .unwrap_err();
+        assert!(error
+            .chain()
+            .any(|cause| cause.is::<crate::session::RunStopCommandConflict>()));
+        let error = storage
+            .commit_run_stop(
+                &DurableCommandId("different-stop-command".to_owned()),
+                &session_id,
+                &run_id,
+                "user requested",
+            )
             .await
             .unwrap_err();
         assert!(error
