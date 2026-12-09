@@ -1326,7 +1326,7 @@ DB0、ID0、SEC0 和 S0 仍是上线前硬门槛，但不再阻塞 A1/A2 的纯 
 
 根本原因：Model、Usage、Secret、Guard、Identity、Monitoring、Control 等管理写接口将由各 Source Owner 直接暴露给 Console 前端模块。如果各服务继续独立解析静态 Token、随意开放 CORS 或只在页面隐藏按钮，攻击者可以通过错误 Audience、跨 Tenant 请求、CSRF、Origin 反射、存储型 XSS 或直接 API 调用绕过管理边界。
 
-- [ ] SEC0-001 建立语言无关 `ManagementEndpointSecurityPolicy`，端点必须声明 Kind、Audience、Exact Permission、Assurance、Body Limit、Content Type、CORS Policy、CSRF Policy、DTO Content Policy、Idempotency 和 Audit Event。
+- [x] SEC0-001 建立语言无关 `ManagementEndpointSecurityPolicy`，端点必须声明 Kind、Audience、Exact Permission、Assurance、Body Limit、Content Type、CORS Policy、CSRF Policy、DTO Content Policy、Idempotency 和 Audit Event。
 - [ ] SEC0-002 路由注册默认拒绝：任何管理 `POST/PUT/PATCH/DELETE` 或写语义 Action `POST` 缺少上述声明时，服务启动/测试失败，不能退化成“Authenticated 即可”。
 - [ ] SEC0-003 Go 服务集成发布版 Identity HTTP Middleware 与 Management HTTP Security Package；Rust/Axum 服务集成等价发布 Crate；禁止在各仓库复制粘贴实现或 vendor 源码。
 - [ ] SEC0-004 Go/Rust 两种实现共享 Conformance Fixtures，输入同一 Method/Header/Origin/Token/CSRF/DTO Case 必须得到相同状态码、稳定错误码和安全 Header。
@@ -1353,6 +1353,8 @@ DB0、ID0、SEC0 和 S0 仍是上线前硬门槛，但不再阻塞 A1/A2 的纯 
 - [ ] SEC0-025 建立服务路由矩阵，逐项覆盖 `praxis-identity`、Control、Gateway、Secret、Usage、Guard、Monitoring 的每个管理写接口；Node/Relay 无 Human 管理写路由时明确标注 Not Applicable，而不是伪造中间件完成。
 - [ ] SEC0-026 建立负向测试：错误/重复 Authorization、错误 Audience/Principal Type/Permission/Assurance、跨 Tenant、直接 API、Origin 后缀/反射/null、Preflight 绕过、CSRF、Stored/Reflected/DOM XSS、危险 URL、错误反射和 CSP/SRI 篡改全部稳定拒绝。
 - [ ] SEC0-027 建立正向回归：管理 PlainText/URL/Markdown 按声明工作，同时包含 `<script>`、JSX、HTML 和攻击样例的合法 Code/Prompt/Tool 数据仍原样通过自己的非管理数据面，不被误清洗。
+
+实施记录（2026-12-10）：`praxis-protocol v9.1.0`（Rust/TypeScript 标签 `v9.1.0`、Go Module 标签 `go/v9.1.0`，提交 `c1fc1f7`）已正式发布语言无关 `praxis-management-endpoint-security-v1`。Rust、Go、JSON Schema 和 TypeScript 同源声明 Endpoint Kind、Method/Path、Audience、Exact Permission、Assurance、Bearer/Cookie Credential、Exact-Origin CORS、CSRF、Body/Content-Type/Strict JSON、逐字段 Content Kind、Idempotency、Expected Version、Rate Limit 和成功/拒绝 Audit Event；注册表验证器拒绝空策略、重复 Policy ID 和重复 `Method + Path` 所有权。Exact-Origin 不能用 `*`、`null`、用户信息、路径、Query/Fragment 或空列表冒充配置；共享 Fixture 当前只锁定 Rust/Go 的策略有效性判定，不冒充已完成请求级 Conformance。Stage A 发布门禁通过 Rust 全目标 Check、严格 Clippy、Go 测试源码编译、TypeScript Build、生成物一致性和 Diff Check，未提前执行测试用例。因此本记录只关闭 `SEC0-001`；真实路由启动时缺策略即失败、发布版 Go/Rust 中间件、请求/响应 Conformance Fixtures 和逐服务接入仍由 `SEC0-002~027` 保持开放。
 
 验收标准：每条管理写接口都有可机器检查的 Exact Permission、Tenant/Data Scope、CORS、CSRF、内容类型、幂等和 Audit 声明；跨站、跨 Tenant、错误 Audience、直接 API 和 XSS Payload 不能绕过；Coding 数据不会因通用 Sanitizer 被损坏。
 
