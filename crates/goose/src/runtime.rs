@@ -203,12 +203,17 @@ impl PraxisRuntimeHost {
             .map(|entry| (Arc::clone(&entry.server), entry.path.clone()))
     }
 
+    pub(crate) async fn record_activity(&self) -> Result<()> {
+        self.metadata.record_activity().await
+    }
+
     pub(crate) async fn execute_workspace_command(
         &self,
         command: RuntimeWorkspaceCommand,
     ) -> Result<RuntimeWorkspaceCommandResult> {
         let command_id = workspace_command_id(&command).0.clone();
         let _gate = self.command_gate.lock().await;
+        self.record_activity().await?;
         let record = self.metadata.begin_command(&command_id, &command).await?;
         if let Some(result) = record.result {
             return Ok(result);
@@ -503,6 +508,7 @@ impl PraxisRuntimeHost {
     pub(crate) async fn aggregate_activity(&self) -> Result<WorkspaceActivity> {
         let entries = self.sorted_workspaces().await;
         let mut active_runs = 0u32;
+        let mut last_activity_at = self.metadata.last_activity_at().await?;
         let mut checkpoints = Vec::new();
         for entry in entries {
             let activity = entry
@@ -513,11 +519,12 @@ impl PraxisRuntimeHost {
                 .await
                 .map_err(|error| anyhow::anyhow!(error.message))?;
             active_runs = active_runs.saturating_add(activity.active_runs);
+            let workspace = entry.workspace.read().await;
+            last_activity_at = last_activity_at
+                .max(activity.last_activity_at)
+                .max(workspace.updated_at);
             if let Some(checkpoint) = entry.checkpoint.read().await.clone() {
-                checkpoints.push((
-                    entry.workspace.read().await.workspace_id.0.clone(),
-                    checkpoint,
-                ));
+                checkpoints.push((workspace.workspace_id.0.clone(), checkpoint));
             }
         }
         let safe_checkpoint =
@@ -532,6 +539,7 @@ impl PraxisRuntimeHost {
             };
         Ok(WorkspaceActivity {
             active_runs,
+            last_activity_at,
             safe_checkpoint,
         })
     }
@@ -601,6 +609,7 @@ impl PraxisRuntimeHost {
             drop(workspace);
             self.metadata.save_workspace(&stored).await?;
         }
+        self.record_activity().await?;
         self.aggregate_activity().await
     }
 

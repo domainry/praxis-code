@@ -718,6 +718,34 @@ impl SessionStorage {
         .collect()
     }
 
+    pub async fn last_activity_at(&self) -> Result<Option<UnixMillis>> {
+        let pool = self.pool().await?;
+        let occurred_at = sqlx::query_scalar::<_, Option<i64>>(
+            r#"
+            SELECT MAX(activity_at)
+            FROM (
+                SELECT MAX(occurred_at) AS activity_at
+                FROM workspace_events
+                WHERE workspace_id = ?
+                UNION ALL
+                SELECT MAX(updated_at) AS activity_at
+                FROM runs
+                WHERE workspace_id = ?
+                UNION ALL
+                SELECT MAX(unixepoch(updated_at) * 1000) AS activity_at
+                FROM sessions
+                WHERE workspace_id = ?
+            )
+            "#,
+        )
+        .bind(&self.workspace_id.0)
+        .bind(&self.workspace_id.0)
+        .bind(&self.workspace_id.0)
+        .fetch_one(pool)
+        .await?;
+        Ok(occurred_at.filter(|value| *value > 0).map(UnixMillis))
+    }
+
     pub async fn begin_quiesce(&self) -> Result<praxis_protocol::SafeCheckpoint> {
         self.quiescing.store(true, Ordering::SeqCst);
         let result = self.safe_checkpoint().await;

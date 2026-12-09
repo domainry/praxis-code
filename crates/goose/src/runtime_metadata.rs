@@ -1,7 +1,7 @@
 use anyhow::Result;
 use praxis_protocol::{
     RuntimeId, RuntimeOwnerKey, RuntimeWorkspace, RuntimeWorkspaceCommand,
-    RuntimeWorkspaceCommandResult, RuntimeWorkspacePolicy, SafeCheckpoint,
+    RuntimeWorkspaceCommandResult, RuntimeWorkspacePolicy, SafeCheckpoint, UnixMillis,
 };
 use sha2::{Digest, Sha256};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
@@ -97,6 +97,14 @@ impl RuntimeMetadataStore {
         )
         .execute(&mut *transaction)
         .await?;
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS runtime_activity (\
+                singleton INTEGER PRIMARY KEY CHECK (singleton = 1), \
+                occurred_at INTEGER NOT NULL\
+            )",
+        )
+        .execute(&mut *transaction)
+        .await?;
         sqlx::query("PRAGMA user_version = 1")
             .execute(&mut *transaction)
             .await?;
@@ -115,8 +123,39 @@ impl RuntimeMetadataStore {
             actual_binding == expected_binding,
             "Praxis Runtime volume belongs to a different Runtime owner"
         );
+        sqlx::query(
+            "INSERT INTO runtime_activity (singleton, occurred_at) VALUES (1, ?) \
+             ON CONFLICT(singleton) DO UPDATE SET occurred_at = MAX(occurred_at, excluded.occurred_at)",
+        )
+        .bind(now_unix_millis().0)
+        .execute(&mut *transaction)
+        .await?;
         transaction.commit().await?;
         Ok(())
+    }
+
+    pub(crate) async fn record_activity(&self) -> Result<()> {
+        self.store_activity(now_unix_millis()).await
+    }
+
+    async fn store_activity(&self, occurred_at: UnixMillis) -> Result<()> {
+        anyhow::ensure!(occurred_at.0 > 0, "Runtime activity timestamp is invalid");
+        sqlx::query(
+            "UPDATE runtime_activity SET occurred_at = MAX(occurred_at, ?) WHERE singleton = 1",
+        )
+        .bind(occurred_at.0)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn last_activity_at(&self) -> Result<UnixMillis> {
+        let occurred_at: i64 =
+            sqlx::query_scalar("SELECT occurred_at FROM runtime_activity WHERE singleton = 1")
+                .fetch_one(&self.pool)
+                .await?;
+        anyhow::ensure!(occurred_at > 0, "Runtime activity timestamp is invalid");
+        Ok(UnixMillis(occurred_at))
     }
 
     pub(crate) async fn load_workspaces(&self) -> Result<Vec<StoredRuntimeWorkspace>> {
@@ -344,4 +383,39 @@ fn secure_file(path: &Path) -> Result<()> {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     }
     Ok(())
+}
+
+fn now_unix_millis() -> UnixMillis {
+    UnixMillis(chrono::Utc::now().timestamp_millis())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RuntimeMetadataStore;
+    use praxis_protocol::{RuntimeId, RuntimeOwnerKey, UnixMillis};
+
+    #[tokio::test]
+    async fn runtime_activity_is_monotonic_and_persistent() {
+        let root = tempfile::tempdir().unwrap();
+        let runtime_id = RuntimeId("runtime-activity".to_string());
+        let owner_key = RuntimeOwnerKey("owner-activity".to_string());
+        let store = RuntimeMetadataStore::open(root.path(), &runtime_id, &owner_key)
+            .await
+            .unwrap();
+        let initial = store.last_activity_at().await.unwrap();
+        store
+            .store_activity(UnixMillis(initial.0.saturating_sub(1)))
+            .await
+            .unwrap();
+        assert_eq!(store.last_activity_at().await.unwrap(), initial);
+
+        let later = UnixMillis(initial.0 + 3_600_000);
+        store.store_activity(later).await.unwrap();
+        drop(store);
+
+        let reopened = RuntimeMetadataStore::open(root.path(), &runtime_id, &owner_key)
+            .await
+            .unwrap();
+        assert_eq!(reopened.last_activity_at().await.unwrap(), later);
+    }
 }

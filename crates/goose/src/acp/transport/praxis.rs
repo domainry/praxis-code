@@ -875,6 +875,7 @@ async fn runtime_workspace_context(
         .map_err(internal_error)?
         .ensure_workspace(&WorkspaceId(requested_workspace_id.to_string()))
         .map_err(praxis_error)?;
+    runtime.record_activity().await.map_err(internal_error)?;
     Ok(context)
 }
 

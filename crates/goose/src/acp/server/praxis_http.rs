@@ -698,8 +698,17 @@ impl RuntimeApplication {
             .list_incomplete_runs()
             .await
             .internal_err_ctx("Failed to load active Runtime Runs")?;
+        let last_activity_at = self
+            .services
+            .session_manager
+            .storage()
+            .last_activity_at()
+            .await
+            .internal_err_ctx("Failed to load Runtime Workspace activity")?
+            .unwrap_or(praxis_protocol::UnixMillis(0));
         Ok(praxis_protocol::WorkspaceActivity {
             active_runs: u32::try_from(active_runs.len()).unwrap_or(u32::MAX),
+            last_activity_at,
             safe_checkpoint: None,
         })
     }
@@ -719,6 +728,14 @@ impl RuntimeApplication {
             })?;
         Ok(praxis_protocol::WorkspaceActivity {
             active_runs: 0,
+            last_activity_at: self
+                .services
+                .session_manager
+                .storage()
+                .last_activity_at()
+                .await
+                .internal_err_ctx("Failed to load Runtime Workspace activity")?
+                .unwrap_or(praxis_protocol::UnixMillis(0)),
             safe_checkpoint: Some(checkpoint),
         })
     }
