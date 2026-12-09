@@ -401,9 +401,9 @@
       "responseType": "GetSessionInfoResponse_unstable"
     },
     {
-      "method": "_domainry/code/delivery-evidence",
-      "requestType": "GetDeliveryEvidenceRequest",
-      "responseType": "GetDeliveryEvidenceResponse"
+      "method": "_praxis/code/execution-evidence",
+      "requestType": "GetExecutionEvidenceRequest",
+      "responseType": "GetExecutionEvidenceResponse"
     },
     {
       "method": "_goose/unstable/session/conversation/truncate",

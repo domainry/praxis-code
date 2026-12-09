@@ -262,7 +262,7 @@ fn normalize_legacy_provider_thinking_effort(
 pub enum GoosePlatform {
     GooseDesktop,
     GooseCli,
-    DomainryRuntime,
+    PraxisRuntime,
 }
 
 impl fmt::Display for GoosePlatform {
@@ -270,7 +270,7 @@ impl fmt::Display for GoosePlatform {
         match self {
             GoosePlatform::GooseCli => write!(f, "goose-cli"),
             GoosePlatform::GooseDesktop => write!(f, "goose-desktop"),
-            GoosePlatform::DomainryRuntime => write!(f, "domainry-runtime"),
+            GoosePlatform::PraxisRuntime => write!(f, "praxis-runtime"),
         }
     }
 }
@@ -471,7 +471,10 @@ impl StateMachineServices {
             None => match provider_name_for(session) {
                 Ok(name) => crate::providers::get_from_registry(&name)
                     .await
-                    .is_ok_and(|entry| entry.runs_own_tool_loop()),
+                    .is_ok_and(|entry| {
+                        entry.execution_route()
+                            == crate::providers::base::ProviderExecutionRoute::ExternalAgent
+                    }),
                 Err(_) => false,
             },
         };
@@ -705,8 +708,8 @@ impl StateMachineServices {
                 .storage()
                 .create_run(
                     &session.workspace_id,
-                    &domainry_code_protocol::SessionId(session_id.to_string()),
-                    &domainry_code_protocol::RunId(run_id.clone()),
+                    &praxis_protocol::SessionId(session_id.to_string()),
+                    &praxis_protocol::RunId(run_id.clone()),
                 )
                 .await
             {
@@ -834,7 +837,7 @@ impl StateMachineServices {
                     && bound_session == created_provider_session_id => {}
             Some((bound_provider, bound_session)) if bound_provider == provider.get_name() => {
                 if let Err(error) = provider.resume(&bound_session).await {
-                    if matches!(&self.goose_platform, GoosePlatform::DomainryRuntime) {
+                    if matches!(&self.goose_platform, GoosePlatform::PraxisRuntime) {
                         return Err(anyhow!(
                             "Could not restore external Agent Session {} for Workspace Session {}: {}",
                             bound_session,
@@ -871,7 +874,7 @@ impl StateMachineServices {
                 }
             }
             Some((bound_provider, _)) => {
-                if matches!(&self.goose_platform, GoosePlatform::DomainryRuntime) {
+                if matches!(&self.goose_platform, GoosePlatform::PraxisRuntime) {
                     return Err(anyhow!(
                         "Workspace Session {} is bound to external Agent Provider {}, not {}",
                         session_id,
@@ -1293,7 +1296,15 @@ impl StateMachineServices {
         )))
     }
 
-    fn tool_confirmation_request_ids(&self, event: &AgentEvent) -> Vec<String> {
+    fn state_machine_confirmation_request_ids(
+        &self,
+        event: &AgentEvent,
+        permission_routing: PermissionRouting,
+    ) -> Vec<String> {
+        if permission_routing == PermissionRouting::ActionRequired {
+            return Vec::new();
+        }
+
         let AgentEvent::Message(message) = event else {
             return Vec::new();
         };
@@ -1324,6 +1335,7 @@ impl StateMachineServices {
         run_first: bool,
     ) -> BoxStream<'static, Result<AgentEvent>> {
         let session_id = session_config.id.clone();
+        let event_session_id = session_id.clone();
         let services = Arc::clone(self);
         let turn_end = TurnEnd {
             services: Arc::clone(self),
@@ -1332,6 +1344,10 @@ impl StateMachineServices {
         let events = async_stream::try_stream! {
             let mut turn_end = turn_end;
             let turn_guard = turn_end.turn_guard.as_ref().expect("held until the turn ends");
+            let permission_routing = services
+                .provider(&event_session_id)
+                .await?
+                .permission_routing();
             let mut run = run_first;
             loop {
                 if run {
@@ -1341,7 +1357,9 @@ impl StateMachineServices {
                     let mut has_confirmations = false;
                     while let Some(event) = stream.next().await {
                         let event = event?;
-                        for request_id in services.tool_confirmation_request_ids(&event) {
+                        for request_id in services
+                            .state_machine_confirmation_request_ids(&event, permission_routing)
+                        {
                             turn_guard.state().register_request(request_id);
                             has_confirmations = true;
                         }
@@ -1772,6 +1790,7 @@ mod tests {
         use goose_test_support::mcp::McpFixtureServer;
         use rmcp::ServiceExt;
         use tokio::sync::Barrier;
+        use tokio_util::sync::CancellationToken;
 
         use crate::agents::extension::ExtensionConfig;
         use crate::agents::{GoosePlatform, StateMachineServices, StateMachineServicesConfig};
@@ -1900,6 +1919,49 @@ mod tests {
                 client,
                 session_names: None,
             }
+        }
+
+        #[tokio::test]
+        async fn disconnecting_a_client_keeps_its_durable_run_active() {
+            let temp_dir = TempDir::new().unwrap();
+            let services = test_services(&temp_dir, 100);
+            let session = services
+                .session_manager
+                .create_session(
+                    temp_dir.path().to_path_buf(),
+                    "Disconnected client".to_owned(),
+                    SessionType::User,
+                    GooseMode::Auto,
+                )
+                .await
+                .unwrap();
+            let cancel_token = CancellationToken::new();
+            assert!(services
+                .start_prompt_run(
+                    &session.id,
+                    42,
+                    attachment("client"),
+                    "run-after-disconnect".to_owned(),
+                    cancel_token.clone(),
+                )
+                .await
+                .is_ok());
+
+            services.detach_connection(42).await;
+
+            assert_eq!(
+                services.runtime.runs.agent_run_id(&session.id).as_deref(),
+                Some("run-after-disconnect")
+            );
+            assert!(!cancel_token.is_cancelled());
+            assert!(!services.runtime.is_attached(&session.id, 42));
+            assert!(services
+                .session_manager
+                .storage()
+                .get_run(&praxis_protocol::RunId("run-after-disconnect".to_owned()))
+                .await
+                .unwrap()
+                .is_some());
         }
 
         #[tokio::test]
@@ -2288,6 +2350,25 @@ mod tests {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             f.debug_struct("ActionRequiredProvider").finish()
         }
+    }
+
+    #[tokio::test]
+    async fn provider_routed_confirmation_does_not_restart_state_machine() {
+        let (services, _session, _data_dir) = tracing_test_agent_and_session().await;
+        let event = AgentEvent::Message(Message::assistant().with_action_required(
+            "known",
+            "shell".to_string(),
+            Default::default(),
+            None,
+        ));
+
+        assert!(services
+            .state_machine_confirmation_request_ids(&event, PermissionRouting::ActionRequired,)
+            .is_empty());
+        assert_eq!(
+            services.state_machine_confirmation_request_ids(&event, PermissionRouting::Noop),
+            vec!["known"]
+        );
     }
 
     #[async_trait::async_trait]

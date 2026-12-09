@@ -94,22 +94,22 @@ async fn read_runtime_bootstrap(
                 let metadata = file.metadata()?;
                 anyhow::ensure!(
                     metadata.file_type().is_file(),
-                    "Workspace Runtime bootstrap must be a regular file"
+                    "Praxis Runtime bootstrap must be a regular file"
                 );
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
                     anyhow::ensure!(
                         metadata.permissions().mode() & 0o077 == 0,
-                        "Workspace Runtime bootstrap must not be accessible by group or other users"
+                        "Praxis Runtime bootstrap must not be accessible by group or other users"
                     );
                 }
                 let mut file = tokio::fs::File::from_std(file);
-                let mut contents = String::new();
+                let mut contents = zeroize::Zeroizing::new(String::new());
                 file.read_to_string(&mut contents).await?;
                 drop(file);
-                let bootstrap = serde_json::from_str(&contents)?;
-                let consumed_marker = path.with_file_name("domainry-runtime-bootstrap-consumed");
+                let bootstrap = serde_json::from_str(contents.as_str())?;
+                let consumed_marker = path.with_file_name("praxis-runtime-bootstrap-consumed");
                 tokio::fs::remove_file(path).await?;
                 match tokio::fs::remove_file(&consumed_marker).await {
                     Ok(()) => {}
@@ -997,16 +997,26 @@ enum Command {
         roam: bool,
     },
 
-    /// Start the single service inside a Domainry Workspace Runtime
+    /// Start the single service inside a Praxis Runtime
     #[cfg(feature = "acp-http")]
-    #[command(about = "Start the Domainry Workspace Runtime service")]
+    #[command(about = "Start the Praxis Runtime service")]
     Runtime {
         #[arg(
             long,
-            default_value = "/tmp/domainry-runtime-bootstrap",
-            help = "Read Runtime authentication and provider configuration from this one-time file"
+            default_value = "/tmp/praxis-runtime-bootstrap",
+            help = "Read Runtime authentication and identity bootstrap from this one-time file"
         )]
         bootstrap_file: PathBuf,
+        #[arg(
+            long,
+            help = "Allow Native Model HTTP only for this exact development Docker hostname"
+        )]
+        development_gateway_host: Option<String>,
+        #[arg(
+            long,
+            help = "Allow Git Broker HTTP only for this exact development Docker hostname"
+        )]
+        development_git_broker_host: Option<String>,
     },
 
     /// Start or resume interactive chat sessions
@@ -1819,7 +1829,7 @@ async fn handle_serve_command(args: ServeCommandArgs) -> Result<()> {
         additional_source_roots,
         session_cwd: None,
         enable_scheduler,
-        conversation_guard: None,
+        message_admission: None,
     }));
     let env_secret = std::env::var(GOOSE_SERVER_SECRET_KEY_ENV)
         .ok()
@@ -2951,9 +2961,21 @@ pub async fn cli() -> anyhow::Result<()> {
             .await
         }
         #[cfg(feature = "acp-http")]
-        Some(Command::Runtime { bootstrap_file }) => {
+        Some(Command::Runtime {
+            bootstrap_file,
+            development_gateway_host,
+            development_git_broker_host,
+        }) => {
             let bootstrap = read_runtime_bootstrap(&bootstrap_file).await?;
-            goose::runtime::serve(goose::runtime::WorkspaceRuntimeConfig { bootstrap }).await
+            let admission_trust_bundle =
+                std::env::var_os("PRAXIS_ADMISSION_TRUST_BUNDLE_FILE").map(PathBuf::from);
+            goose::runtime::serve(goose::runtime::PraxisRuntimeConfig {
+                bootstrap,
+                admission_trust_bundle,
+                development_gateway_host,
+                development_git_broker_host,
+            })
+            .await
         }
         Some(Command::Session {
             command: Some(cmd), ..

@@ -813,6 +813,7 @@
     },
     "SteerSessionRequest_unstable": {
       "type": "object",
+      "additionalProperties": false,
       "properties": {
         "sessionId": {
           "type": "string"
@@ -828,10 +829,16 @@
           "type": "string"
         },
         "messageId": {
-          "type": "string"
+          "type": [
+            "string",
+            "null"
+          ]
         },
-        "conversationContext": {
-          "type": "string"
+        "admissionArtifact": {
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -5072,9 +5079,12 @@
       "x-side": "agent",
       "x-method": "_goose/unstable/session/info"
     },
-    "GetDeliveryEvidenceRequest": {
+    "GetExecutionEvidenceRequest": {
       "type": "object",
       "properties": {
+        "workspaceId": {
+          "type": "string"
+        },
         "sessionId": {
           "type": "string"
         },
@@ -5083,14 +5093,56 @@
         }
       },
       "required": [
+        "workspaceId",
         "sessionId",
         "expectedRunId"
       ],
-      "description": "Return Runtime-observed delivery evidence for the latest terminal Run in a Session.",
+      "description": "Return Runtime-observed execution facts for the latest terminal Run in a Session.",
       "x-side": "agent",
-      "x-method": "_domainry/code/delivery-evidence"
+      "x-method": "_praxis/code/execution-evidence"
     },
-    "DeliveryEvidenceRunStatus": {
+    "GetExecutionEvidenceResponse": {
+      "type": "object",
+      "properties": {
+        "contractVersion": {
+          "type": "string"
+        },
+        "workspaceId": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": "string"
+        },
+        "runId": {
+          "type": "string"
+        },
+        "runStatus": {
+          "$ref": "#/$defs/ExecutionEvidenceRunStatus"
+        },
+        "observedAt": {
+          "type": "integer"
+        },
+        "repository": {
+          "$ref": "#/$defs/ExecutionEvidenceRepository"
+        },
+        "pullRequest": {
+          "$ref": "#/$defs/ExecutionEvidencePullRequestObservation"
+        }
+      },
+      "required": [
+        "contractVersion",
+        "workspaceId",
+        "sessionId",
+        "runId",
+        "runStatus",
+        "observedAt",
+        "repository",
+        "pullRequest"
+      ],
+      "x-side": "agent",
+      "x-method": "_praxis/code/execution-evidence"
+    },
+    "ExecutionEvidenceRunStatus": {
       "type": "string",
       "enum": [
         "completed",
@@ -5098,21 +5150,20 @@
         "cancelled"
       ]
     },
-    "DeliveryEvidenceVerificationStatus": {
-      "type": "string",
-      "enum": [
-        "verified",
-        "not_verified"
-      ]
-    },
-    "DeliveryEvidenceRepository": {
+    "ExecutionEvidenceRepository": {
       "type": "object",
       "properties": {
         "branch": {
-          "type": "string"
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "head": {
-          "type": "string"
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "clean": {
           "type": "boolean"
@@ -5127,7 +5178,28 @@
         "observedChangeCount"
       ]
     },
-    "DeliveryEvidencePullRequest": {
+    "ExecutionEvidencePullRequestObservation": {
+      "type": "object",
+      "properties": {
+        "provider": {
+          "type": "string"
+        },
+        "pullRequest": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ExecutionEvidencePullRequest"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "provider"
+      ]
+    },
+    "ExecutionEvidencePullRequest": {
       "type": "object",
       "properties": {
         "number": {
@@ -5162,88 +5234,6 @@
         "headRefName",
         "baseRefName"
       ]
-    },
-    "DeliveryEvidencePullRequestStatus": {
-      "type": "object",
-      "properties": {
-        "verificationStatus": {
-          "$ref": "#/$defs/DeliveryEvidenceVerificationStatus"
-        },
-        "provider": {
-          "type": "string"
-        },
-        "pullRequest": {
-          "$ref": "#/$defs/DeliveryEvidencePullRequest"
-        }
-      },
-      "required": [
-        "verificationStatus",
-        "provider"
-      ]
-    },
-    "DeliveryEvidenceCheck": {
-      "type": "object",
-      "properties": {
-        "verificationStatus": {
-          "$ref": "#/$defs/DeliveryEvidenceVerificationStatus"
-        }
-      },
-      "required": [
-        "verificationStatus"
-      ]
-    },
-    "GetDeliveryEvidenceResponse": {
-      "type": "object",
-      "properties": {
-        "contractVersion": {
-          "type": "string"
-        },
-        "workspaceId": {
-          "type": "string"
-        },
-        "sessionId": {
-          "type": "string"
-        },
-        "runId": {
-          "type": "string"
-        },
-        "runStatus": {
-          "$ref": "#/$defs/DeliveryEvidenceRunStatus"
-        },
-        "observedAt": {
-          "type": "integer"
-        },
-        "repository": {
-          "$ref": "#/$defs/DeliveryEvidenceRepository"
-        },
-        "pullRequest": {
-          "$ref": "#/$defs/DeliveryEvidencePullRequestStatus"
-        },
-        "tests": {
-          "$ref": "#/$defs/DeliveryEvidenceCheck"
-        },
-        "deployment": {
-          "$ref": "#/$defs/DeliveryEvidenceCheck"
-        },
-        "release": {
-          "$ref": "#/$defs/DeliveryEvidenceCheck"
-        }
-      },
-      "required": [
-        "contractVersion",
-        "workspaceId",
-        "sessionId",
-        "runId",
-        "runStatus",
-        "observedAt",
-        "repository",
-        "pullRequest",
-        "tests",
-        "deployment",
-        "release"
-      ],
-      "x-side": "agent",
-      "x-method": "_domainry/code/delivery-evidence"
     },
     "TruncateSessionConversationRequest_unstable": {
       "type": "object",
@@ -7258,11 +7248,6 @@
           "type": "string",
           "const": "provider_reported",
           "description": "Cost returned directly by the provider (e.g. OpenRouter `usage.cost`)."
-        },
-        {
-          "type": "string",
-          "const": "estimated",
-          "description": "Cost computed from the canonical pricing table."
         }
       ],
       "description": "Wire mirror of the conversation `CostSource`."
@@ -8121,11 +8106,11 @@
                 {
                   "allOf": [
                     {
-                      "$ref": "#/$defs/GetDeliveryEvidenceRequest"
+                      "$ref": "#/$defs/GetExecutionEvidenceRequest"
                     }
                   ],
-                  "description": "Params for _domainry/code/delivery-evidence",
-                  "title": "GetDeliveryEvidenceRequest"
+                  "description": "Params for _praxis/code/execution-evidence",
+                  "title": "GetExecutionEvidenceRequest"
                 },
                 {
                   "allOf": [
@@ -8903,10 +8888,10 @@
                     {
                       "allOf": [
                         {
-                          "$ref": "#/$defs/GetDeliveryEvidenceResponse"
+                          "$ref": "#/$defs/GetExecutionEvidenceResponse"
                         }
                       ],
-                      "title": "GetDeliveryEvidenceResponse"
+                      "title": "GetExecutionEvidenceResponse"
                     },
                     {
                       "allOf": [

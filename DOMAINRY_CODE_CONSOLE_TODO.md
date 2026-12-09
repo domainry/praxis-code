@@ -120,11 +120,11 @@
   - [x] Domainry Runtime 启动外部 ACP Provider 子进程前清空继承环境，再只设置锁定二进制运行所需的 PATH 和 Provider 显式配置；普通 Goose 本地模式仍按原行为继承用户环境。这样模型、Guard、Usage、Code Event、Node 和容器环境变量不会顺带进入外部 Agent 及其 Shell 子进程。
   - [x] 已按先前锁定版本逐项审计 `codex-acp`、`claude-acp`、`copilot-acp`、`amp-acp` 和 `pi-acp`。Provider 在 Runtime 下均启用 `clear_env`，`RuntimeCodingAgentBootstrap` 也只有 Provider 与 Mode；当前镜像只交付精确锁定的 `codex-acp@2.13.0`，它公开 `chat-gpt` 与 `chat-gpt-device-code`。其余四个 Provider 没有满足隔离要求的正式登录材料，也不再占用 Codex Runtime 镜像空间。
   - [x] 已核对 `domainry-secret`：30 秒至 15 分钟 TTL 只约束一次性 Lease Token 的兑换窗口，`redeem` 返回的仍是原始静态 Secret Value，不会向 OpenAI、Anthropic、GitHub、Amp 或 Pi 上游动态签发或吊销凭据。因此 Node 当前使用的 120 秒 Secret Lease 不能冒充外部 Coding Agent 凭据 TTL；需要独立的上游 Credential Broker/Provider 合约。
-  - [x] Goose ACP Client 已提供通用内存鉴权入口：只接受 Agent 在 `initialize` 中公开的非 Terminal Auth Method，在 `initialize` 后、`session/new` 前发送 `authenticate`，发送后从长生命周期 Provider Config 中移除鉴权对象；认证错误不记录 Adapter 返回内容。该能力不使用 argv/env，也不会自动把模型 Secret 当作 Agent Secret；Codex 已接入账号设备码登录，没有接入静态 Secret。
+  - [x] Goose ACP Client 已提供通用内存鉴权入口：只接受 Agent 在 `initialize` 中公开的非 Terminal Auth Method，在 `initialize` 后、`session/new` 前发送 `authenticate`，发送后从长生命周期 Provider Config 中移除鉴权对象；认证错误不记录 Adapter 返回内容。该能力不使用 argv/env，也不会自动把模型 Secret 当作 Agent Secret；Codex 已接入账号浏览器 OAuth，没有接入静态 Secret。
   - [x] Domainry Runtime 已对外部 Coding Agent 登录 fail closed：Runtime 模式下 Provider 没有显式 `AcpAuthentication` 时，在启动 Adapter 子进程之前直接拒绝；不会回退到交互登录、容器用户 HOME、宿主机登录态、环境变量或长期 Token。Runtime 配置同时改为 Bootstrap 白名单封印，未声明的参数与 Secret 不再回退读取环境变量、系统配置或 Workspace 配置文件。
-  - [x] Runtime 模式下 Codex 不再通过继承 PATH 搜索可执行文件，而是直接解析并校验 `/opt/domainry-coding-agents/node_modules/.bin` 内的版本锁定二进制；子进程 PATH 只保留锁定命令目录和系统 Node 路径。当前发布镜像未安装的 Provider 会在执行前失败，普通 Goose 本地模式继续使用原搜索路径。
+  - [x] Runtime 模式下 Codex 不再通过继承 PATH 搜索可执行文件，而是直接解析并校验 `/opt/praxis-coding-agents/node_modules/.bin` 内的版本锁定二进制；子进程 PATH 只保留锁定命令目录和系统 Node 路径。当前发布镜像未安装的 Provider 会在执行前失败，普通 Goose 本地模式继续使用原搜索路径。
   - [ ] 逐 Provider 定义并实现不向 Agent Shell 继承的账号登录或短期、可撤销登录材料；没有满足契约的 Provider 必须在 Domainry Runtime 启动时 fail closed，不能退回长期 Token、环境变量或宿主机登录态。
-    - [x] `codex-acp@2.13.0`：Runtime 固定使用 Adapter 公开的 `chat-gpt-device-code`，ACP Client 声明 URL elicitation 能力并在 `initialize` 后、`session/new` 前把登录网址与一次性代码交给工程师客户端；客户端打开 ChatGPT 登录后原 Session 请求自动继续。Model Route 的 Secret Reference 对 Codex 为可选，Control 明确丢弃即使存在的引用，Node 不兑换 Secret，Runtime 同时拒绝任何 Codex Model Secret。`@openai/codex@0.172.0` 固定 `cli_auth_credentials_store="ephemeral"`，Token 只留在 Codex 进程内存；持久化 `CODEX_HOME` 只保存配置与 Session 数据，同一 Runtime 内复用登录，Runtime 进程重启后重新登录，不读取宿主机 `~/.codex`。
+    - [x] `codex-acp@2.13.0`：Runtime 固定使用 Adapter 公开的 `chat-gpt` 浏览器 OAuth。Runtime 镜像内的受控 `xdg-open` 把 OpenAI 授权地址送回 Goose，桌面客户端先监听 Adapter 固定的 `127.0.0.1:1455` 回调，再用现有 Workspace Connection 把回调参数作为 JSON 经直连或端到端加密 Relay 转发给目标 Runtime；授权码不进入 URL 日志，工程师不需要开启 ChatGPT 设备码登录。Runtime 只接受 `https://auth.openai.com` 与固定 loopback 回调，并校验 OAuth state。Model Route 的 Secret Reference 对 Codex 为可选，Control 明确丢弃即使存在的引用，Node 不兑换 Secret，Runtime 同时拒绝任何 Codex Model Secret。`@openai/codex@0.172.0` 固定 `cli_auth_credentials_store="ephemeral"`，Token 只留在 Codex 进程内存；持久化 `CODEX_HOME` 只保存配置与 Session 数据，同一 Runtime 内复用登录，Runtime 进程重启后重新登录，不读取宿主机 `~/.codex`。
     - [ ] `claude-agent-acp@0.115.0`：Adapter 的 ACP Gateway 登录会把 Header 转成 `ANTHROPIC_CUSTOM_HEADERS` 并同时写入 Claude Code Query 的进程环境与 settings，当前无法证明 Agent Shell 不继承；Claude Code 虽有 `CLAUDE_CODE_*_FILE_DESCRIPTOR` 原语，但现有 Adapter 没有把 Goose 额外 FD 转交内层 CLI 的契约。必须先取得上游支持并锁定发布版本，或提供同等可验证的非继承通道，当前保持 fail closed。
     - [ ] `@github/copilot@1.0.121`：当前 `copilot --acp` 路径只有 CLI 登录态及 `GH_TOKEN`/`GITHUB_TOKEN` 类环境入口；SDK 的 per-user token 能力不等于 CLI ACP 已提供安全注入。没有上游 ACP 内存鉴权或等价隔离通道前保持 fail closed。
     - [ ] `amp-acp@0.13.0`：当前只发现 `amp login` 与 `AMP_API_KEY` 环境入口，没有不向工具 Shell 继承的 ACP 内存鉴权；保持 fail closed。
@@ -138,7 +138,7 @@
 - [ ] 具体业务 Source Owner 以自己的业务主键与 Attempt 派生稳定 Prompt/Report 幂等键；网络失败只用相同 Message ID 与相同内容重试，禁止生成新 ID 绕过 Guard pending Envelope。
 - [ ] 同一业务委派串行驱动一个 Goose Session；后续业务消息按当前 Run 状态排队 Steer 或下一次 Prompt，不允许并发 Run、跨外部 Agent Session 串线或把旧结果冒充当前任务结果。
 - [ ] 投递前保存 SessionIndex 基线；连接中断后只接受基线之后出现的新 Last Run ID，待终态后再用 `LoadSession(ExpectedRunID)` 恢复有界输出。外部 Coding Agent 文本仅用于摘要，不能作为 PR、测试、部署或发版证据。
-- [ ] 具体业务 Source Owner 在完成前调用 `GetDeliveryEvidence(ExpectedRunID)`，再按自己的业务契约提交结构化结果；Completion Condition 只能引用 verified PR 以及真实测试、部署、审批和发布 Source Owner 回执，`not_verified` 不能提升为成功。
+- [ ] 具体业务 Source Owner 在完成前调用 `GetExecutionEvidence(ExpectedRunID)` 取得 Run/Git/PR 原始观察，再按自己的业务契约组合真实测试、部署、审批和发布 Source Owner 回执；Runtime 不输出 Verified/NotVerified，也不判断 Completion Condition。
 - [ ] Merge、部署和发版是独立高风险业务动作：只有具体业务任务显式授权、当前策略允许且对应 Source Owner 返回不可变回执时才执行；默认只创建 PR，任何外部 Coding Agent 的文本建议都不能自行扩大权限。
 
 ## P3：改造 `domainry-code`
@@ -750,7 +750,7 @@
 
 ## 第一个里程碑：本地 Workspace Container 闭环
 
-> 下列项目是端到端验收项，不以代码存在代替实际运行结果。`domainry-deploy v0.1.3` 的九个不可变镜像已发布，本地 Compose 使用现有镜像并以 `--pull never` 启动，八个常驻服务均健康且 Console 能读取唯一在线企业 Node。当前 Codex 路径使用公开 HTTPS 仓库且不要求 Model Secret；真实 Workspace/Run 验收正在等待把当前浏览器设备从 `registered` 提升为 `trusted`，随后才能创建 Git Provider Connection，并在 Codex 设备码页由工程师本人完成 ChatGPT 账号授权。未实际观察到的运行项继续保持未勾选。
+> 下列项目是端到端验收项，不以代码存在代替实际运行结果。`domainry-deploy v0.1.3` 的九个不可变镜像已发布，本地 Compose 使用现有镜像并以 `--pull never` 启动，八个常驻服务均健康且 Console 能读取唯一在线企业 Node。当前 Codex 路径使用公开 HTTPS 仓库且不要求 Model Secret；真实 Workspace/Run 验收改用标准浏览器 OAuth，桌面客户端接收 loopback 回调并转发给 Runtime，不再依赖 ChatGPT 设备码安全开关。未实际观察到的运行项继续保持未勾选。
 
 - [x] 提供可重复的本地自动验收程序：管理员创建并授权临时工程师，配置 Secret/Model/Policy/Budget，工程师创建 Git Connection/RepositoryBinding/Blueprint/Environment，Runtime 拉取真实公开仓库，并覆盖 Desktop 断线、Mobile 签名审批、Usage Ledger、Runtime 重启、文件/Session 持久化和双端 Event Log 一致性；实际结果仍以下列运行项为准。
 

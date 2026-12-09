@@ -65,8 +65,8 @@ import type {
   ExportSourceResponse_unstable,
   GetConfigExtensionsRequest_unstable,
   GetConfigExtensionsResponse_unstable,
-  GetDeliveryEvidenceRequest,
-  GetDeliveryEvidenceResponse,
+  GetExecutionEvidenceRequest,
+  GetExecutionEvidenceResponse,
   GetPromptRequest_unstable,
   GetPromptResponse_unstable,
   GetSessionExtensionsRequest_unstable,
@@ -218,7 +218,7 @@ import {
   zExportSessionResponse_unstable,
   zExportSourceResponse_unstable,
   zGetConfigExtensionsResponse_unstable,
-  zGetDeliveryEvidenceResponse,
+  zGetExecutionEvidenceResponse,
   zGetPromptResponse_unstable,
   zGetSessionExtensionsResponse_unstable,
   zGetSessionInfoResponse_unstable,
@@ -1100,16 +1100,16 @@ export class GooseExtClient {
     ) as GetSessionInfoResponse_unstable;
   }
 
-  async domainryCodeDeliveryEvidence(
-    params: GetDeliveryEvidenceRequest,
-  ): Promise<GetDeliveryEvidenceResponse> {
+  async praxisCodeExecutionEvidence(
+    params: GetExecutionEvidenceRequest,
+  ): Promise<GetExecutionEvidenceResponse> {
     const raw = await this.conn.request(
-      "_domainry/code/delivery-evidence",
+      "_praxis/code/execution-evidence",
       params,
     );
-    return zGetDeliveryEvidenceResponse.parse(
+    return zGetExecutionEvidenceResponse.parse(
       raw,
-    ) as GetDeliveryEvidenceResponse;
+    ) as GetExecutionEvidenceResponse;
   }
 
   async sessionConversationTruncate_unstable(

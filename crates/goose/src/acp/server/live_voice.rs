@@ -34,7 +34,7 @@ impl AcpConnection {
         &self,
         req: LiveVoiceAvailabilityRequest,
     ) -> Result<LiveVoiceAvailabilityResponse, agent_client_protocol::Error> {
-        if self.conversation_guard.is_some() {
+        if self.is_managed_runtime() {
             return Ok(LiveVoiceAvailabilityResponse {
                 status: LiveVoiceStatus::Unavailable,
                 message:
@@ -70,7 +70,7 @@ impl AcpConnection {
         cx: &ConnectionTo<Client>,
         req: LiveVoiceStartRequest,
     ) -> Result<LiveVoiceStartResponse, agent_client_protocol::Error> {
-        if self.conversation_guard.is_some() {
+        if self.is_managed_runtime() {
             return Err(agent_client_protocol::Error::invalid_params().data(
                 "Live voice is unavailable until transcript messages use guarded admission",
             ));
@@ -214,7 +214,7 @@ impl AcpConnection {
         input: String,
         cx: ConnectionTo<Client>,
     ) -> Result<BoxFuture<'static, String>, String> {
-        if self.conversation_guard.is_some() {
+        if self.is_managed_runtime() {
             return Err("Live voice transcript admission is not available.".into());
         }
         let cancel_token = CancellationToken::new();
@@ -382,7 +382,7 @@ impl AcpConnection {
         session_id: &str,
         input: String,
     ) -> Result<String, String> {
-        if self.conversation_guard.is_some() {
+        if self.is_managed_runtime() {
             return Err(STEER_FAILED_MESSAGE.into());
         }
         if self.runs().agent_run_id(session_id).is_none() {

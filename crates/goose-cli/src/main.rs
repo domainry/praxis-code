@@ -2,6 +2,8 @@
 
 use anyhow::Result;
 use goose_cli::cli::cli;
+#[cfg(unix)]
+use std::io::Write;
 
 /// Enable ANSI/VT escape sequence processing on Windows Console Host.
 ///
@@ -35,6 +37,29 @@ async fn run() -> Result<()> {
 }
 
 fn main() -> Result<()> {
+    #[cfg(unix)]
+    if std::env::args_os()
+        .next()
+        .and_then(|value| {
+            std::path::PathBuf::from(value)
+                .file_name()
+                .map(|name| name.to_owned())
+        })
+        .is_some_and(|name| name == "xdg-open")
+    {
+        let authorization_url = std::env::args()
+            .nth(1)
+            .ok_or_else(|| anyhow::anyhow!("Codex browser login URL is required"))?;
+        let codex_home = std::env::var_os("CODEX_HOME")
+            .map(std::path::PathBuf::from)
+            .ok_or_else(|| anyhow::anyhow!("Codex browser bridge requires CODEX_HOME"))?;
+        let mut stream = std::os::unix::net::UnixStream::connect(
+            goose::acp::runtime_browser_open_socket_path(&codex_home),
+        )?;
+        stream.write_all(authorization_url.as_bytes())?;
+        return Ok(());
+    }
+
     #[cfg(windows)]
     enable_windows_vt_processing();
 

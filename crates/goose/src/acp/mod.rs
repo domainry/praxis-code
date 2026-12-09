@@ -1,9 +1,9 @@
 mod coding_agent_authentication;
 mod common;
-mod domainry_workspace;
 mod handoff;
 #[cfg(feature = "acp-http")]
 mod mcp_app_proxy;
+mod praxis_workspace;
 mod provider;
 mod response_builder;
 pub mod server;
@@ -13,16 +13,17 @@ pub(crate) mod tool_call_notifier;
 pub mod transport;
 
 pub use coding_agent_authentication::{
-    install_runtime_authentication_manager, runtime_authentication_manager,
+    install_runtime_authentication_manager, remove_runtime_authentication_manager,
+    runtime_authentication_manager, runtime_browser_open_socket_path, runtime_codex_home,
     CodingAgentAuthenticationManager,
 };
 pub use common::{map_permission_response, PermissionDecision};
 pub use goose_acp_types::{custom_notifications, custom_requests};
-pub(crate) use provider::resolve_acp_command;
 pub use provider::{
     extension_configs_to_mcp_servers, AcpAuthentication, AcpProvider, AcpProviderConfig,
     ACP_CURRENT_MODEL,
 };
+pub(crate) use provider::{resolve_acp_command, resolve_runtime_acp_command};
 
 /// `data.reason` on a prompt error raised because the agent's account is out of credits.
 /// Set by the ACP server, read by the provider to tell a spent account apart from a

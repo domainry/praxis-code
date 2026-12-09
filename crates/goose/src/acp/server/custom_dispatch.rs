@@ -9,16 +9,16 @@ impl AcpConnection {
         method: &str,
         params: serde_json::Value,
     ) -> Result<serde_json::Value, agent_client_protocol::Error> {
-        if self.conversation_guard.is_some()
+        if self.is_managed_runtime()
             && !<SteerSessionRequest as agent_client_protocol::JsonRpcMessage>::matches_method(
                 method,
             )
-            && !<GetDeliveryEvidenceRequest as agent_client_protocol::JsonRpcMessage>::matches_method(
+            && !<GetExecutionEvidenceRequest as agent_client_protocol::JsonRpcMessage>::matches_method(
                 method,
             )
         {
             return Err(agent_client_protocol::Error::method_not_found().data(
-                "Domainry Runtime only exposes guarded Steer and read-only delivery evidence custom methods",
+                "Praxis Runtime only exposes guarded Steer and read-only execution evidence custom methods",
             ));
         }
         let result = async {
@@ -682,12 +682,12 @@ impl AcpConnection {
         self.on_get_session_info(req).await
     }
 
-    #[custom_method(GetDeliveryEvidenceRequest)]
-    async fn dispatch_get_delivery_evidence(
+    #[custom_method(GetExecutionEvidenceRequest)]
+    async fn dispatch_get_execution_evidence(
         &self,
-        req: GetDeliveryEvidenceRequest,
-    ) -> Result<GetDeliveryEvidenceResponse, agent_client_protocol::Error> {
-        self.on_get_delivery_evidence(req).await
+        req: GetExecutionEvidenceRequest,
+    ) -> Result<GetExecutionEvidenceResponse, agent_client_protocol::Error> {
+        self.on_get_execution_evidence(req).await
     }
 
     #[custom_method(TruncateSessionConversationRequest)]

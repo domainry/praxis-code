@@ -54,26 +54,26 @@ use oi_kit_providers::thinking::{
 /// Sentinel: resolved to the actual model name during connect().
 pub const ACP_CURRENT_MODEL: &str = "current";
 
-const DOMAINRY_CODING_AGENT_ROOT: &str = "/opt/domainry-coding-agents/node_modules";
+const PRAXIS_CODING_AGENT_ROOT: &str = "/opt/praxis-coding-agents/node_modules";
 
 pub(crate) fn resolve_acp_command(binary: &str) -> Result<PathBuf> {
-    if !Config::global().has_runtime_overrides() {
-        return SearchPaths::builder().with_npm().resolve(binary);
-    }
+    SearchPaths::builder().with_npm().resolve(binary)
+}
 
-    let package_root = PathBuf::from(DOMAINRY_CODING_AGENT_ROOT).canonicalize()?;
+pub(crate) fn resolve_runtime_acp_command(binary: &str) -> Result<PathBuf> {
+    let package_root = PathBuf::from(PRAXIS_CODING_AGENT_ROOT).canonicalize()?;
     let binary_path = package_root.join(".bin").join(binary);
     let resolved = binary_path.canonicalize()?;
     anyhow::ensure!(
         resolved.starts_with(&package_root),
-        "Workspace Runtime Coding Agent binary escapes the version-locked package root"
+        "Praxis Runtime Coding Agent binary escapes the version-locked package root"
     );
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         anyhow::ensure!(
             resolved.metadata()?.permissions().mode() & 0o111 != 0,
-            "Workspace Runtime Coding Agent binary is not executable"
+            "Praxis Runtime Coding Agent binary is not executable"
         );
     }
     Ok(resolved)
@@ -473,7 +473,7 @@ impl AcpProvider {
     ) -> Result<Self> {
         anyhow::ensure!(
             !config.clear_env || config.authentication.is_some(),
-            "Domainry Runtime requires short-lived in-band authentication for external Coding Agent Provider {name}"
+            "Praxis Runtime requires short-lived in-band authentication for external Coding Agent Provider {name}"
         );
         let (tx, rx) = mpsc::channel(32);
         let (init_tx, init_rx) = oneshot::channel();
@@ -641,6 +641,28 @@ impl AcpProvider {
             .map_err(|_| anyhow::anyhow!("applied_model lock poisoned"))?;
         *applied = Some(model_name.to_string());
         Ok(())
+    }
+
+    async fn apply_requested_model(&self, model_name: &str) -> Result<(), ProviderError> {
+        if model_name != ACP_CURRENT_MODEL {
+            let session = self.session.lock().unwrap().clone();
+            let (_, available) = resolve_model_info(&self.name, &session.response)?;
+            if !available.iter().any(|available| available == model_name) {
+                return Err(ProviderError::InvalidValue(format!(
+                    "External Coding Agent does not offer model '{model_name}'"
+                )));
+            }
+        }
+
+        self.apply_model_if_changed(model_name)
+            .await
+            .map_err(|error| {
+                ProviderError::RequestFailed(if self.suppress_diagnostic_content {
+                    "External Coding Agent model selection failed".to_string()
+                } else {
+                    format!("Failed to set ACP model option: {error}")
+                })
+            })
     }
 
     fn effort_capability(&self) -> Result<Option<ThinkingEffortCapability>> {
@@ -904,15 +926,7 @@ impl Provider for AcpProvider {
     }
 
     async fn apply_model_selection(&self, model_config: &ModelConfig) -> Result<(), ProviderError> {
-        self.apply_model_if_changed(&model_config.model_name)
-            .await
-            .map_err(|error| {
-                ProviderError::RequestFailed(if self.suppress_diagnostic_content {
-                    "External Coding Agent model selection failed".to_string()
-                } else {
-                    format!("Failed to set ACP model option: {error}")
-                })
-            })
+        self.apply_requested_model(&model_config.model_name).await
     }
 
     fn permission_routing(&self) -> PermissionRouting {
@@ -945,15 +959,7 @@ impl Provider for AcpProvider {
     ) -> Result<MessageStream, ProviderError> {
         let session_id = self.acp_session_id();
 
-        self.apply_model_if_changed(&model_config.model_name)
-            .await
-            .map_err(|e| {
-                ProviderError::RequestFailed(if self.suppress_diagnostic_content {
-                    "External Coding Agent model selection failed".to_string()
-                } else {
-                    format!("Failed to set ACP model option: {e}")
-                })
-            })?;
+        self.apply_requested_model(&model_config.model_name).await?;
 
         self.apply_effort_if_changed(model_config)
             .await
@@ -1517,22 +1523,20 @@ impl AcpClientLoop {
                             return Err(agent_client_protocol::Error::invalid_params());
                         };
                         let decision = manager
-                            .request_user(
-                                domainry_code_protocol::CodingAgentAuthenticationChallenge {
-                                    challenge_id: url.elicitation_id.0.to_string(),
-                                    url: url.url,
-                                    message: request.message,
-                                },
-                            )
+                            .request_user(praxis_protocol::CodingAgentAuthenticationChallenge {
+                                challenge_id: url.elicitation_id.0.to_string(),
+                                url: url.url,
+                                message: request.message,
+                            })
                             .await;
                         let action = match decision {
-                            domainry_code_protocol::CodingAgentAuthenticationDecision::Accept => {
+                            praxis_protocol::CodingAgentAuthenticationDecision::Accept => {
                                 ElicitationAction::Accept(
                                     agent_client_protocol::schema::v1::ElicitationAcceptAction::new(
                                     ),
                                 )
                             }
-                            domainry_code_protocol::CodingAgentAuthenticationDecision::Cancel => {
+                            praxis_protocol::CodingAgentAuthenticationDecision::Cancel => {
                                 ElicitationAction::Cancel
                             }
                         };
@@ -2749,7 +2753,7 @@ mod tests {
     }
 
     #[test]
-    fn domainry_session_error_hides_agent_diagnostic_content() {
+    fn praxis_session_error_hides_agent_diagnostic_content() {
         let error = acp_method_error(
             AGENT_METHOD_NAMES.session_new,
             agent_client_protocol::Error::internal_error().data("secret adapter output"),
@@ -2817,7 +2821,15 @@ mod tests {
                 mode_mapping: HashMap::new(),
                 session: Mutex::new(AcpSession {
                     id: SessionId::new("test-session"),
-                    response: NewSessionResponse::new("test-session"),
+                    response: NewSessionResponse::new("test-session").config_options(vec![
+                        SessionConfigOption::select(
+                            "model",
+                            "Model",
+                            "test-model",
+                            vec![SessionConfigSelectOption::new("test-model", "Test model")],
+                        )
+                        .category(SessionConfigOptionCategory::Model),
+                    ]),
                 }),
                 pending_confirmations: Arc::new(TokioMutex::new(HashMap::new())),
                 pending_tool_updates: Arc::new(Mutex::new(HashMap::new())),
@@ -3380,6 +3392,7 @@ mod tests {
     async fn rejected_handoff_prompt_retries_once_without_the_memo() {
         use futures::StreamExt;
 
+        let _guard = env_lock::lock_env([("GOOSE_CONTEXT_LIMIT", None::<&str>)]);
         let (tx, mut rx) = mpsc::channel(2);
         let (provider, model) = test_provider_with_tx(Some(tx));
         let messages = vec![
@@ -3421,6 +3434,7 @@ mod tests {
     async fn rejected_retry_surfaces_the_error() {
         use futures::StreamExt;
 
+        let _guard = env_lock::lock_env([("GOOSE_CONTEXT_LIMIT", None::<&str>)]);
         let (tx, mut rx) = mpsc::channel(2);
         let (provider, model) = test_provider_with_tx(Some(tx));
         let messages = vec![
@@ -3593,6 +3607,21 @@ mod tests {
         let (mut provider, _) = test_provider_with_tx(Some(tx));
         provider.model_config_option_id = Some("model".to_string());
         provider.applied_model = Arc::new(Mutex::new(applied_model));
+        provider.session = Mutex::new(AcpSession {
+            id: SessionId::new("test-session"),
+            response: NewSessionResponse::new("test-session").config_options(vec![
+                SessionConfigOption::select(
+                    "model",
+                    "Model",
+                    "old-model",
+                    vec![
+                        SessionConfigSelectOption::new("old-model", "Old model"),
+                        SessionConfigSelectOption::new("new-model", "New model"),
+                    ],
+                )
+                .category(SessionConfigOptionCategory::Model),
+            ]),
+        });
         provider
     }
 
@@ -3651,6 +3680,21 @@ mod tests {
             .await
             .unwrap();
 
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn apply_requested_model_rejects_model_missing_from_agent_catalog() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let provider = test_provider_with_model_option(tx, None);
+
+        let result = provider.apply_requested_model("missing-model").await;
+
+        assert!(matches!(
+            result,
+            Err(ProviderError::InvalidValue(message))
+                if message == "External Coding Agent does not offer model 'missing-model'"
+        ));
         assert!(rx.try_recv().is_err());
     }
 

@@ -12,7 +12,58 @@ pub use oi_kit_providers::api_client::{
 
 use crate::config::ExtensionConfig;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExternalAgentAuthentication {
+    BrowserLoopback,
+    AgentManaged,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderExecutionRoute {
+    NativeModel,
+    ExternalAgent,
+}
+
+#[derive(Clone, Copy)]
+pub struct ManagedRuntimeProvider {
+    pub executable: &'static str,
+    pub authentication: ExternalAgentAuthentication,
+    pub prepare: Option<fn(&Path) -> Result<()>>,
+}
+
+impl ManagedRuntimeProvider {
+    pub const fn new(
+        executable: &'static str,
+        authentication: ExternalAgentAuthentication,
+    ) -> Self {
+        Self {
+            executable,
+            authentication,
+            prepare: None,
+        }
+    }
+
+    pub const fn with_prepare(mut self, prepare: fn(&Path) -> Result<()>) -> Self {
+        self.prepare = Some(prepare);
+        self
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        anyhow::ensure!(
+            !self.executable.trim().is_empty(),
+            "Managed Runtime Provider requires a packaged executable"
+        );
+        if self.authentication == ExternalAgentAuthentication::BrowserLoopback {
+            anyhow::ensure!(
+                self.prepare.is_some(),
+                "Browser-loopback authentication requires Runtime preparation"
+            );
+        }
+        Ok(())
+    }
+}
 
 pub use oi_kit_providers::base::*;
 
@@ -35,9 +86,13 @@ pub trait ProviderDef: ProviderDescriptor + Send + Sync {
     /// extensions and working directory, so they cannot be shared.
     const SESSION_BOUND: bool = false;
 
-    /// Is handed the session's MCP servers and runs the tool loop itself, so
-    /// goose does not start those servers.
-    const RUNS_OWN_TOOL_LOOP: bool = false;
+    /// Selects whether Goose drives a native model or delegates the complete
+    /// context and tool loop to an external Agent process.
+    const EXECUTION_ROUTE: ProviderExecutionRoute = ProviderExecutionRoute::NativeModel;
+
+    /// Declares that this external Agent Provider can run in the locked Praxis
+    /// Runtime image, including its executable and authentication ownership.
+    const MANAGED_RUNTIME: Option<ManagedRuntimeProvider> = None;
 
     fn from_env(
         extensions: Vec<ExtensionConfig>,

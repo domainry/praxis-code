@@ -41,7 +41,7 @@ pub enum SessionType {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Session {
     pub id: String,
-    pub workspace_id: domainry_code_protocol::WorkspaceId,
+    pub workspace_id: praxis_protocol::WorkspaceId,
     pub working_dir: PathBuf,
     #[serde(alias = "description")]
     pub name: String,
@@ -110,7 +110,7 @@ impl Default for Session {
     fn default() -> Self {
         Self {
             id: String::new(),
-            workspace_id: domainry_code_protocol::WorkspaceId(LOCAL_WORKSPACE_ID.to_string()),
+            workspace_id: praxis_protocol::WorkspaceId(LOCAL_WORKSPACE_ID.to_string()),
             working_dir: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             name: String::new(),
             user_set_name: false,

@@ -38,6 +38,8 @@ pub struct ApiClient {
 enum TransportPolicy {
     Default,
     HttpsOnly,
+    HttpsNoRedirects,
+    HttpDevelopmentHostNoRedirects,
     LoopbackHttp,
     SameOrigin(url::Origin),
 }
@@ -355,6 +357,12 @@ impl ApiClient {
         match transport_policy {
             TransportPolicy::Default => client_builder,
             TransportPolicy::HttpsOnly => client_builder.https_only(true),
+            TransportPolicy::HttpsNoRedirects => {
+                client_builder.https_only(true).redirect(Policy::none())
+            }
+            TransportPolicy::HttpDevelopmentHostNoRedirects => {
+                client_builder.no_proxy().redirect(Policy::none())
+            }
             TransportPolicy::LoopbackHttp => {
                 client_builder
                     .no_proxy()
@@ -461,6 +469,31 @@ impl ApiClient {
 
     pub fn with_https_only(mut self) -> Result<Self> {
         self.transport_policy = TransportPolicy::HttpsOnly;
+        self.rebuild_client()?;
+        Ok(self)
+    }
+
+    pub fn with_https_only_no_redirects(mut self) -> Result<Self> {
+        self.transport_policy = TransportPolicy::HttpsNoRedirects;
+        self.rebuild_client()?;
+        Ok(self)
+    }
+
+    pub fn with_http_development_host_no_redirects(mut self, expected_host: &str) -> Result<Self> {
+        let url = url::Url::parse(&self.host)
+            .map_err(|error| anyhow::anyhow!("Invalid development base URL: {}", error))?;
+        anyhow::ensure!(
+            url.scheme() == "http"
+                && url.host_str() == Some(expected_host)
+                && url.port().is_some()
+                && url.port() != Some(80)
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none(),
+            "Development HTTP transport requires the exact configured host and a non-default port"
+        );
+        self.transport_policy = TransportPolicy::HttpDevelopmentHostNoRedirects;
         self.rebuild_client()?;
         Ok(self)
     }
@@ -1105,5 +1138,23 @@ mod tests {
                 .and_then(|value| value.to_str().ok());
             assert_eq!(actual, Some("test-session_id-456"));
         });
+    }
+
+    #[test]
+    fn development_http_transport_requires_exact_host_and_non_default_port() {
+        let create = |host: &str, expected: &str| {
+            ApiClient::new_with_tls(host.to_string(), AuthMethod::NoAuth, None)
+                .unwrap()
+                .with_http_development_host_no_redirects(expected)
+        };
+        assert!(create("http://praxis-model:31940/api", "praxis-model").is_ok());
+        for host in [
+            "http://praxis-model/api",
+            "http://praxis-model:80/api",
+            "http://attacker:31940/api",
+            "https://praxis-model:31940/api",
+        ] {
+            assert!(create(host, "praxis-model").is_err(), "{host}");
+        }
     }
 }

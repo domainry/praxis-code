@@ -49,7 +49,7 @@ impl HandleDispatchFrom<Client> for AcpConnectionHandler {
                                 Ok(response) => {
                                     let session_id = response.session_id.0.to_string();
                                     responder.respond(response)?;
-                                    if connection.conversation_guard.is_none() {
+                                    if !connection.is_managed_runtime() {
                                         let session_setup = connection
                                             .prepare_session_setup_by_id(&session_id)
                                             .await;
@@ -89,7 +89,7 @@ impl HandleDispatchFrom<Client> for AcpConnectionHandler {
                             match connection.on_load_session(&cx_clone, req).await {
                                 Ok(response) => {
                                     responder.respond(response)?;
-                                    if connection.conversation_guard.is_none() {
+                                    if !connection.is_managed_runtime() {
                                         let session_setup = connection
                                             .prepare_session_setup_by_id(&session_id)
                                             .await;

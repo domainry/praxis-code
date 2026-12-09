@@ -17,8 +17,8 @@ pub mod bedrock;
 pub mod canonical {
     pub use oi_kit_providers::canonical::*;
 }
-pub mod canonical_cost;
 mod catalog_util;
+pub(crate) mod model_pricing;
 pub mod catalog {
     pub use super::catalog_util::*;
 }

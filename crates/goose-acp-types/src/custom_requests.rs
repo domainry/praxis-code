@@ -218,12 +218,12 @@ pub struct SetSessionSystemPromptRequest {
 }
 
 /// Add user input to the currently active prompt without starting a new prompt.
-#[derive(Debug, Default, Clone, Serialize, Deserialize, JsonSchema, JsonRpcRequest)]
+#[derive(Default, Clone, Serialize, Deserialize, JsonSchema, JsonRpcRequest)]
 #[request(
     method = "_goose/unstable/session/steer",
     response = SteerSessionResponse
 )]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SteerSessionRequest {
     pub session_id: String,
     #[serde(default)]
@@ -232,7 +232,23 @@ pub struct SteerSessionRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub conversation_context: Option<String>,
+    pub admission_artifact: Option<String>,
+}
+
+impl std::fmt::Debug for SteerSessionRequest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SteerSessionRequest")
+            .field("session_id", &self.session_id)
+            .field("prompt", &self.prompt)
+            .field("expected_run_id", &self.expected_run_id)
+            .field("message_id", &self.message_id)
+            .field(
+                "admission_artifact",
+                &self.admission_artifact.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize, JsonSchema, JsonRpcResponse)]
@@ -846,36 +862,30 @@ pub struct GetSessionInfoResponse {
     pub session: SessionInfo,
 }
 
-/// Return Runtime-observed delivery evidence for the latest terminal Run in a Session.
+/// Return Runtime-observed execution facts for the latest terminal Run in a Session.
 #[derive(Debug, Default, Clone, Serialize, Deserialize, JsonSchema, JsonRpcRequest)]
 #[request(
-    method = "_domainry/code/delivery-evidence",
-    response = GetDeliveryEvidenceResponse
+    method = "_praxis/code/execution-evidence",
+    response = GetExecutionEvidenceResponse
 )]
 #[serde(rename_all = "camelCase")]
-pub struct GetDeliveryEvidenceRequest {
+pub struct GetExecutionEvidenceRequest {
+    pub workspace_id: String,
     pub session_id: String,
     pub expected_run_id: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-pub enum DeliveryEvidenceRunStatus {
+pub enum ExecutionEvidenceRunStatus {
     Completed,
     Failed,
     Cancelled,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum DeliveryEvidenceVerificationStatus {
-    Verified,
-    NotVerified,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct DeliveryEvidenceRepository {
+pub struct ExecutionEvidenceRepository {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -886,7 +896,7 @@ pub struct DeliveryEvidenceRepository {
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct DeliveryEvidencePullRequest {
+pub struct ExecutionEvidencePullRequest {
     pub number: u64,
     pub title: String,
     pub state: String,
@@ -898,33 +908,23 @@ pub struct DeliveryEvidencePullRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct DeliveryEvidencePullRequestStatus {
-    pub verification_status: DeliveryEvidenceVerificationStatus,
+pub struct ExecutionEvidencePullRequestObservation {
     pub provider: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pull_request: Option<DeliveryEvidencePullRequest>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct DeliveryEvidenceCheck {
-    pub verification_status: DeliveryEvidenceVerificationStatus,
+    pub pull_request: Option<ExecutionEvidencePullRequest>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, JsonRpcResponse)]
 #[serde(rename_all = "camelCase")]
-pub struct GetDeliveryEvidenceResponse {
+pub struct GetExecutionEvidenceResponse {
     pub contract_version: String,
     pub workspace_id: String,
     pub session_id: String,
     pub run_id: String,
-    pub run_status: DeliveryEvidenceRunStatus,
+    pub run_status: ExecutionEvidenceRunStatus,
     pub observed_at: i64,
-    pub repository: DeliveryEvidenceRepository,
-    pub pull_request: DeliveryEvidencePullRequestStatus,
-    pub tests: DeliveryEvidenceCheck,
-    pub deployment: DeliveryEvidenceCheck,
-    pub release: DeliveryEvidenceCheck,
+    pub repository: ExecutionEvidenceRepository,
+    pub pull_request: ExecutionEvidencePullRequestObservation,
 }
 
 /// Truncate a session conversation from the given message timestamp onward.
@@ -2509,5 +2509,27 @@ mod tests {
             serde_json::from_str(r#"{"sessionId":"abc","format":"markdown"}"#).unwrap();
 
         assert_eq!(req.format, SessionExportFormat::Markdown);
+    }
+
+    #[test]
+    fn steer_admission_artifact_is_redacted_and_legacy_context_is_rejected() {
+        let request = SteerSessionRequest {
+            session_id: "session-1".to_owned(),
+            prompt: Vec::new(),
+            expected_run_id: "run-1".to_owned(),
+            message_id: Some("message-1".to_owned()),
+            admission_artifact: Some("signed-artifact-must-not-leak".to_owned()),
+        };
+        let debug = format!("{request:?}");
+        assert!(debug.contains("[REDACTED]"));
+        assert!(!debug.contains("must-not-leak"));
+
+        let legacy = serde_json::from_value::<SteerSessionRequest>(serde_json::json!({
+            "sessionId": "session-1",
+            "prompt": [],
+            "expectedRunId": "run-1",
+            "conversationContext": "legacy"
+        }));
+        assert!(legacy.is_err());
     }
 }

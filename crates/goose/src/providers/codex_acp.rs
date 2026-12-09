@@ -1,20 +1,45 @@
 use anyhow::Result;
 use futures::future::BoxFuture;
 use std::collections::HashMap;
-use std::path::PathBuf;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::acp::{
-    extension_configs_to_mcp_servers, resolve_acp_command, runtime_authentication_manager,
-    AcpAuthentication, AcpProvider, AcpProviderConfig, ACP_CURRENT_MODEL,
+    extension_configs_to_mcp_servers, install_runtime_authentication_manager, resolve_acp_command,
+    resolve_runtime_acp_command, runtime_authentication_manager, runtime_codex_home,
+    AcpAuthentication, AcpProvider, AcpProviderConfig, CodingAgentAuthenticationManager,
+    ACP_CURRENT_MODEL,
 };
 use crate::config::{Config, GooseMode};
 use crate::providers::base::{
-    current_working_dir, ProviderDef, ProviderDescriptor, ProviderMetadata,
+    current_working_dir, ExternalAgentAuthentication, ManagedRuntimeProvider, ProviderDef,
+    ProviderDescriptor, ProviderExecutionRoute, ProviderMetadata,
 };
 use crate::providers::catalog::ProviderSetupMetadata;
 
 pub(crate) const CODEX_ACP_PROVIDER_NAME: &str = "codex-acp";
 const CODEX_ACP_DOC_URL: &str = "https://github.com/agentclientprotocol/codex-acp";
+const CODEX_RUNTIME_CONFIG: &str = r#"cli_auth_credentials_store = "ephemeral"
+mcp_oauth_credentials_store = "disabled"
+default_permissions = "praxis-runtime"
+allow_login_shell = false
+
+[permissions.praxis-runtime.filesystem]
+":minimal" = "read"
+":workspace_roots" = "write"
+"/run/praxis-runtime" = "deny"
+"/workspaces/.praxis-runtime" = "deny"
+
+[permissions.praxis-runtime.network]
+enabled = false
+
+[features]
+apps = false
+plugins = false
+remote_plugin = false
+"#;
 
 pub struct CodexAcpProvider;
 
@@ -47,7 +72,14 @@ impl oi_kit_providers::base::ProviderDescriptor for CodexAcpProvider {
 impl ProviderDef for CodexAcpProvider {
     type Provider = AcpProvider;
     const SESSION_BOUND: bool = true;
-    const RUNS_OWN_TOOL_LOOP: bool = true;
+    const EXECUTION_ROUTE: ProviderExecutionRoute = ProviderExecutionRoute::ExternalAgent;
+    const MANAGED_RUNTIME: Option<ManagedRuntimeProvider> = Some(
+        ManagedRuntimeProvider::new(
+            CODEX_ACP_PROVIDER_NAME,
+            ExternalAgentAuthentication::BrowserLoopback,
+        )
+        .with_prepare(prepare_managed_runtime),
+    );
 
     fn from_env(
         extensions: Vec<crate::config::ExtensionConfig>,
@@ -63,40 +95,48 @@ impl ProviderDef for CodexAcpProvider {
     ) -> BoxFuture<'static, Result<AcpProvider>> {
         Box::pin(async move {
             let config = Config::global();
-            // with_npm() includes npm global bin dir (desktop app PATH may not)
-            let resolved_command = resolve_acp_command(CODEX_ACP_PROVIDER_NAME)?;
             let goose_mode = config.resolve_goose_mode()?;
             let mcp_servers = extension_configs_to_mcp_servers(&extensions);
-            let runtime = config.has_runtime_overrides();
-            let authentication_manager = if runtime {
-                Some(runtime_authentication_manager().ok_or_else(|| {
-                    anyhow::anyhow!("Workspace Runtime has no Coding Agent authentication manager")
-                })?)
+            let authentication_manager = runtime_authentication_manager(&working_dir);
+            let runtime = authentication_manager.is_some();
+            let resolved_command = if runtime {
+                resolve_runtime_acp_command(CODEX_ACP_PROVIDER_NAME)?
             } else {
-                None
+                resolve_acp_command(CODEX_ACP_PROVIDER_NAME)?
+            };
+            let codex_home = if runtime {
+                runtime_codex_home(&working_dir)?
+            } else {
+                working_dir.join(".praxis/codex")
             };
 
             let mode_mapping = HashMap::from([
-                (GooseMode::Auto, vec!["agent-full-access".to_string()]),
-                (GooseMode::SmartApprove, vec!["agent".to_string()]),
-                (GooseMode::Approve, vec!["read-only".to_string()]),
+                (
+                    GooseMode::Auto,
+                    vec!["permission-profile:praxis-runtime".to_string()],
+                ),
+                (
+                    GooseMode::SmartApprove,
+                    vec!["permission-profile:praxis-runtime".to_string()],
+                ),
+                (
+                    GooseMode::Approve,
+                    vec!["permission-profile:praxis-runtime".to_string()],
+                ),
             ]);
 
             let provider_config = AcpProviderConfig {
                 command: resolved_command,
                 args: vec![],
                 env: if runtime {
-                    vec![(
-                        "CODEX_HOME".to_string(),
-                        "/workspace/.domainry/codex".to_string(),
-                    )]
+                    vec![("CODEX_HOME".to_string(), codex_home.display().to_string())]
                 } else {
                     vec![]
                 },
                 env_remove: vec![],
                 clear_env: runtime,
                 suppress_diagnostic_content: runtime,
-                authentication: runtime.then(|| AcpAuthentication::new("chat-gpt-device-code")),
+                authentication: runtime.then(|| AcpAuthentication::new("chat-gpt")),
                 authentication_manager,
                 work_dir: working_dir,
                 mcp_servers,
@@ -111,6 +151,19 @@ impl ProviderDef for CodexAcpProvider {
             AcpProvider::connect(metadata.name, goose_mode, provider_config).await
         })
     }
+}
+
+fn prepare_managed_runtime(workspace_path: &Path) -> Result<()> {
+    let codex_home = runtime_codex_home(workspace_path)?;
+    std::fs::create_dir_all(&codex_home)?;
+    #[cfg(unix)]
+    std::fs::set_permissions(&codex_home, std::fs::Permissions::from_mode(0o700))?;
+    std::fs::write(codex_home.join("config.toml"), CODEX_RUNTIME_CONFIG)?;
+    let authentication_manager = Arc::new(CodingAgentAuthenticationManager::new(
+        CODEX_ACP_PROVIDER_NAME,
+        "chat-gpt",
+    ));
+    install_runtime_authentication_manager(workspace_path, authentication_manager)
 }
 
 #[cfg(test)]

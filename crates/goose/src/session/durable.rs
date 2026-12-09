@@ -1,11 +1,12 @@
 use super::session_manager::SessionStorage;
 use anyhow::{anyhow, ensure, Result};
-use domainry_code_protocol::{
+use praxis_protocol::{
     AgentPayload, AgentSessionUpdate, ApprovalConflict, ApprovalDecision, ApprovalId,
     ApprovalRequest, ApprovalResolution, ApprovalStatus, EventId, EventSequence,
     ResolveApprovalCommand, ResolveApprovalResult, Run as ProtocolRun, RunError, RunId, RunStatus,
     RunStatusChanged, SessionId, UnixMillis, WorkspaceEvent, WorkspaceEventData, WorkspaceId,
 };
+use sha2::Digest;
 use sqlx::{Row, Sqlite, Transaction};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -24,6 +25,30 @@ pub struct DurableRunRecord {
     pub finished_at: Option<UnixMillis>,
     pub error: Option<RunError>,
 }
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DurableMessageHandoff {
+    pub run: DurableRunRecord,
+    pub already_committed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DurableStopHandoff {
+    pub run: DurableRunRecord,
+    pub already_committed: bool,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("message ID conflicts with an existing command")]
+pub struct MessageCommandConflict;
+
+#[derive(Debug, thiserror::Error)]
+#[error("Run stop command conflicts with the committed command")]
+pub struct RunStopCommandConflict;
+
+#[derive(Debug, thiserror::Error)]
+#[error("conversation changed after admission")]
+pub struct ConversationRevisionConflict;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApprovalTarget {
@@ -60,6 +85,32 @@ impl SessionStorage {
         &self.event_hub
     }
 
+    pub async fn conversation_revision(&self, session_id: &SessionId) -> Result<u64> {
+        let pool = self.pool().await?;
+        let session_workspace =
+            sqlx::query_scalar::<_, String>("SELECT workspace_id FROM sessions WHERE id = ?")
+                .bind(&session_id.0)
+                .fetch_optional(pool)
+                .await?
+                .ok_or_else(|| anyhow!("Conversation Session does not exist"))?;
+        ensure!(
+            session_workspace == self.workspace_id.0,
+            "Conversation Session belongs to another Workspace"
+        );
+        let revision = sqlx::query_scalar::<_, i64>(
+            r#"
+            SELECT COALESCE(MAX(event_seq), 0)
+            FROM workspace_events
+            WHERE workspace_id = ? AND session_id = ?
+            "#,
+        )
+        .bind(&self.workspace_id.0)
+        .bind(&session_id.0)
+        .fetch_one(pool)
+        .await?;
+        u64::try_from(revision).map_err(Into::into)
+    }
+
     pub async fn create_run(
         &self,
         workspace_id: &WorkspaceId,
@@ -68,14 +119,14 @@ impl SessionStorage {
     ) -> Result<DurableRunRecord> {
         ensure!(
             !self.quiescing.load(Ordering::SeqCst),
-            "Workspace Runtime is preparing a safe checkpoint"
+            "Praxis Runtime Workspace is preparing a safe checkpoint"
         );
         let pool = self.pool().await?;
         let created_at = now();
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
         ensure!(
             !self.quiescing.load(Ordering::SeqCst),
-            "Workspace Runtime is preparing a safe checkpoint"
+            "Praxis Runtime Workspace is preparing a safe checkpoint"
         );
         let result = sqlx::query(
             r#"
@@ -145,6 +196,241 @@ impl SessionStorage {
             .ok_or_else(|| anyhow!("new run was not persisted"))
     }
 
+    pub async fn commit_message_prompt_handoff(
+        &self,
+        session_id: &SessionId,
+        run_id: &RunId,
+        message_id: &str,
+        content_digest: &str,
+        expected_revision: u64,
+        payload: AgentPayload,
+    ) -> Result<DurableMessageHandoff> {
+        ensure!(
+            !self.quiescing.load(Ordering::SeqCst),
+            "Praxis Runtime Workspace is preparing a safe checkpoint"
+        );
+        ensure!(
+            !message_id.is_empty() && message_id.len() <= 256,
+            "message_id is invalid"
+        );
+        ensure!(
+            content_digest.len() == 64
+                && content_digest.bytes().all(|byte| byte.is_ascii_hexdigit()),
+            "message content digest is invalid"
+        );
+        let pool = self.pool().await?;
+        let committed_at = now();
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        ensure!(
+            !self.quiescing.load(Ordering::SeqCst),
+            "Praxis Runtime Workspace is preparing a safe checkpoint"
+        );
+
+        if let Some(command) = sqlx::query(
+            r#"
+            SELECT session_id, run_id, use_kind, content_digest
+            FROM message_commands
+            WHERE message_id = ?
+            "#,
+        )
+        .bind(message_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        {
+            if command.try_get::<String, _>("session_id")? != session_id.0
+                || command.try_get::<String, _>("run_id")? != run_id.0
+                || command.try_get::<String, _>("use_kind")? != "prompt"
+                || command.try_get::<String, _>("content_digest")? != content_digest
+            {
+                return Err(MessageCommandConflict.into());
+            }
+            let run = sqlx::query(
+                r#"
+                SELECT run_id, workspace_id, session_id, status, created_at,
+                       started_at, finished_at, error_json
+                FROM runs
+                WHERE run_id = ?
+                "#,
+            )
+            .bind(&run_id.0)
+            .fetch_optional(&mut *tx)
+            .await?
+            .map(run_from_row)
+            .transpose()?
+            .ok_or_else(|| anyhow!("message command has no durable Run"))?;
+            tx.rollback().await?;
+            return Ok(DurableMessageHandoff {
+                run,
+                already_committed: true,
+            });
+        }
+
+        let session_workspace =
+            sqlx::query_scalar::<_, String>("SELECT workspace_id FROM sessions WHERE id = ?")
+                .bind(&session_id.0)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(|| anyhow!("message command Session does not exist"))?;
+        ensure!(
+            session_workspace == self.workspace_id.0,
+            "message command Session belongs to another Workspace"
+        );
+        ensure_conversation_revision(&mut tx, &self.workspace_id, session_id, expected_revision)
+            .await?;
+
+        sqlx::query(
+            r#"
+            INSERT INTO runs (
+                run_id, workspace_id, session_id, status, created_at, updated_at
+            ) VALUES (?, ?, ?, 'queued', ?, ?)
+            "#,
+        )
+        .bind(&run_id.0)
+        .bind(&self.workspace_id.0)
+        .bind(&session_id.0)
+        .bind(committed_at.0)
+        .bind(committed_at.0)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            r#"
+            INSERT INTO message_commands (
+                message_id, session_id, run_id, use_kind, content_digest, committed_at
+            ) VALUES (?, ?, ?, 'prompt', ?, ?)
+            "#,
+        )
+        .bind(message_id)
+        .bind(&session_id.0)
+        .bind(&run_id.0)
+        .bind(content_digest)
+        .bind(committed_at.0)
+        .execute(&mut *tx)
+        .await?;
+        let run_event = append_event_in_transaction(
+            &mut tx,
+            self.workspace_id.clone(),
+            Some(session_id.clone()),
+            WorkspaceEventData::RunCreated(ProtocolRun {
+                run_id: run_id.clone(),
+                workspace_id: self.workspace_id.clone(),
+                session_id: session_id.clone(),
+                status: RunStatus::Queued,
+                started_at: None,
+                finished_at: None,
+                error: None,
+            }),
+        )
+        .await?;
+        let message_event = append_event_in_transaction(
+            &mut tx,
+            self.workspace_id.clone(),
+            Some(session_id.clone()),
+            WorkspaceEventData::AgentSessionUpdate(AgentSessionUpdate {
+                run_id: run_id.clone(),
+                update: payload,
+            }),
+        )
+        .await?;
+        tx.commit().await?;
+        self.event_hub.publish(run_event);
+        self.event_hub.publish(message_event);
+        let run = self
+            .get_run(run_id)
+            .await?
+            .ok_or_else(|| anyhow!("message command Run was not persisted"))?;
+        Ok(DurableMessageHandoff {
+            run,
+            already_committed: false,
+        })
+    }
+
+    pub async fn commit_message_steer_handoff(
+        &self,
+        session_id: &SessionId,
+        run_id: &RunId,
+        message_id: &str,
+        content_digest: &str,
+        expected_revision: u64,
+        payload: AgentPayload,
+    ) -> Result<bool> {
+        ensure!(
+            !message_id.is_empty() && message_id.len() <= 256,
+            "message_id is invalid"
+        );
+        ensure!(
+            content_digest.len() == 64
+                && content_digest.bytes().all(|byte| byte.is_ascii_hexdigit()),
+            "message content digest is invalid"
+        );
+        let pool = self.pool().await?;
+        let committed_at = now();
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        if let Some(command) = sqlx::query(
+            r#"
+            SELECT session_id, run_id, use_kind, content_digest
+            FROM message_commands
+            WHERE message_id = ?
+            "#,
+        )
+        .bind(message_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        {
+            if command.try_get::<String, _>("session_id")? != session_id.0
+                || command.try_get::<String, _>("run_id")? != run_id.0
+                || command.try_get::<String, _>("use_kind")? != "steer"
+                || command.try_get::<String, _>("content_digest")? != content_digest
+            {
+                return Err(MessageCommandConflict.into());
+            }
+            tx.rollback().await?;
+            return Ok(true);
+        }
+
+        let run_status = sqlx::query_scalar::<_, String>(
+            "SELECT status FROM runs WHERE run_id = ? AND session_id = ? AND workspace_id = ?",
+        )
+        .bind(&run_id.0)
+        .bind(&session_id.0)
+        .bind(&self.workspace_id.0)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| anyhow!("Steer target Run does not exist"))?;
+        ensure!(
+            matches!(run_status.as_str(), "running" | "awaiting_input"),
+            "Steer target Run is not active"
+        );
+        ensure_conversation_revision(&mut tx, &self.workspace_id, session_id, expected_revision)
+            .await?;
+        sqlx::query(
+            r#"
+            INSERT INTO message_commands (
+                message_id, session_id, run_id, use_kind, content_digest, committed_at
+            ) VALUES (?, ?, ?, 'steer', ?, ?)
+            "#,
+        )
+        .bind(message_id)
+        .bind(&session_id.0)
+        .bind(&run_id.0)
+        .bind(content_digest)
+        .bind(committed_at.0)
+        .execute(&mut *tx)
+        .await?;
+        let message_event = append_event_in_transaction(
+            &mut tx,
+            self.workspace_id.clone(),
+            Some(session_id.clone()),
+            WorkspaceEventData::AgentSessionUpdate(AgentSessionUpdate {
+                run_id: run_id.clone(),
+                update: payload,
+            }),
+        )
+        .await?;
+        tx.commit().await?;
+        self.event_hub.publish(message_event);
+        Ok(false)
+    }
+
     pub async fn transition_run(
         &self,
         run_id: &RunId,
@@ -207,7 +493,6 @@ impl SessionStorage {
             }),
         )
         .await?;
-        crate::code_events::enqueue_for_event(&mut tx, &event).await?;
         tx.commit().await?;
         self.event_hub.publish(event);
         self.get_run(run_id)
@@ -230,9 +515,147 @@ impl SessionStorage {
             self.cancel_pending_approvals_for_run(&run).await?;
             return Ok(run);
         }
-        let finished = self.transition_run(run_id, run.status, next, error).await?;
+        let finished = match self.transition_run(run_id, run.status, next, error).await {
+            Ok(finished) => finished,
+            Err(transition_error) => {
+                let current = self
+                    .get_run(run_id)
+                    .await?
+                    .ok_or_else(|| anyhow!("run disappeared during terminal transition"))?;
+                if !is_terminal(current.status) {
+                    return Err(transition_error);
+                }
+                current
+            }
+        };
         self.cancel_pending_approvals_for_run(&finished).await?;
         Ok(finished)
+    }
+
+    pub async fn commit_run_stop(
+        &self,
+        session_id: &SessionId,
+        run_id: &RunId,
+        reason: &str,
+    ) -> Result<DurableStopHandoff> {
+        let reason = reason.trim();
+        ensure!(
+            !reason.is_empty() && reason.len() <= 1024,
+            "Run stop reason must be 1-1024 bytes"
+        );
+        let pool = self.pool().await?;
+        let committed_at = now();
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+
+        if let Some(row) = sqlx::query(
+            r#"
+            SELECT c.session_id AS command_session_id, c.reason,
+                   r.run_id, r.workspace_id, r.session_id, r.status, r.created_at,
+                   r.started_at, r.finished_at, r.error_json
+            FROM run_stop_commands c
+            JOIN runs r ON r.run_id = c.run_id
+            WHERE c.run_id = ?
+            "#,
+        )
+        .bind(&run_id.0)
+        .fetch_optional(&mut *tx)
+        .await?
+        {
+            if row.try_get::<String, _>("command_session_id")? != session_id.0
+                || row.try_get::<String, _>("reason")? != reason
+                || row.try_get::<String, _>("workspace_id")? != self.workspace_id.0
+            {
+                return Err(RunStopCommandConflict.into());
+            }
+            let run = run_from_row(row)?;
+            tx.rollback().await?;
+            return Ok(DurableStopHandoff {
+                run,
+                already_committed: true,
+            });
+        }
+
+        let row = sqlx::query(
+            r#"
+            SELECT run_id, workspace_id, session_id, status, created_at,
+                   started_at, finished_at, error_json
+            FROM runs
+            WHERE run_id = ? AND session_id = ? AND workspace_id = ?
+            "#,
+        )
+        .bind(&run_id.0)
+        .bind(&session_id.0)
+        .bind(&self.workspace_id.0)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| anyhow!("Run stop target does not exist"))?;
+        let mut run = run_from_row(row)?;
+        ensure!(
+            matches!(
+                run.status,
+                RunStatus::Queued | RunStatus::Running | RunStatus::AwaitingInput
+            ),
+            "Run stop target is not active"
+        );
+        let previous = run.status;
+        let updated = sqlx::query(
+            r#"
+            UPDATE runs
+            SET status = 'cancelled', finished_at = ?, error_json = NULL, updated_at = ?
+            WHERE run_id = ? AND session_id = ? AND workspace_id = ? AND status = ?
+            "#,
+        )
+        .bind(committed_at.0)
+        .bind(committed_at.0)
+        .bind(&run_id.0)
+        .bind(&session_id.0)
+        .bind(&self.workspace_id.0)
+        .bind(status_text(previous))
+        .execute(&mut *tx)
+        .await?;
+        ensure!(
+            updated.rows_affected() == 1,
+            "Run stop target changed concurrently"
+        );
+        sqlx::query(
+            r#"
+            INSERT INTO run_stop_commands (run_id, session_id, reason, committed_at)
+            VALUES (?, ?, ?, ?)
+            "#,
+        )
+        .bind(&run_id.0)
+        .bind(&session_id.0)
+        .bind(reason)
+        .bind(committed_at.0)
+        .execute(&mut *tx)
+        .await?;
+
+        run.status = RunStatus::Cancelled;
+        run.finished_at = Some(committed_at);
+        run.error = None;
+        let run_event = append_event_in_transaction(
+            &mut tx,
+            run.workspace_id.clone(),
+            Some(run.session_id.clone()),
+            WorkspaceEventData::RunStatusChanged(RunStatusChanged {
+                run_id: run.run_id.clone(),
+                previous,
+                current: RunStatus::Cancelled,
+                error: None,
+            }),
+        )
+        .await?;
+        let approval_events =
+            cancel_pending_approvals_in_transaction(&mut tx, &run, committed_at).await?;
+        tx.commit().await?;
+        self.event_hub.publish(run_event);
+        for event in approval_events {
+            self.event_hub.publish(event);
+        }
+        Ok(DurableStopHandoff {
+            run,
+            already_committed: false,
+        })
     }
 
     pub async fn get_run(&self, run_id: &RunId) -> Result<Option<DurableRunRecord>> {
@@ -290,7 +713,7 @@ impl SessionStorage {
         .collect()
     }
 
-    pub async fn begin_quiesce(&self) -> Result<domainry_code_protocol::SafeCheckpoint> {
+    pub async fn begin_quiesce(&self) -> Result<praxis_protocol::SafeCheckpoint> {
         self.quiescing.store(true, Ordering::SeqCst);
         let result = self.safe_checkpoint().await;
         if result.is_err() {
@@ -303,7 +726,7 @@ impl SessionStorage {
         self.quiescing.store(false, Ordering::SeqCst);
     }
 
-    async fn safe_checkpoint(&self) -> Result<domainry_code_protocol::SafeCheckpoint> {
+    async fn safe_checkpoint(&self) -> Result<praxis_protocol::SafeCheckpoint> {
         let pool = self.pool().await?;
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
         let active_runs: i64 = sqlx::query_scalar(
@@ -319,10 +742,17 @@ impl SessionStorage {
         .fetch_one(&mut *tx)
         .await?;
         tx.commit().await?;
-        Ok(domainry_code_protocol::SafeCheckpoint {
-            kind: domainry_code_protocol::CheckpointKind::AgentIdle,
-            event_sequence: EventSequence(u64::try_from(event_sequence)?),
-            completed_run_id: None,
+        let mut checkpoint_digest = sha2::Sha256::new();
+        checkpoint_digest.update(self.workspace_id.0.as_bytes());
+        checkpoint_digest.update(event_sequence.to_be_bytes());
+        let checkpoint_id = checkpoint_digest
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<Vec<_>>()
+            .concat();
+        Ok(praxis_protocol::SafeCheckpoint {
+            checkpoint_id: format!("checkpoint_{checkpoint_id}"),
             created_at: now(),
         })
     }
@@ -331,7 +761,7 @@ impl SessionStorage {
         let incomplete = self.list_incomplete_runs().await?;
         let mut recovered = Vec::with_capacity(incomplete.len());
         for run in incomplete {
-            if run.status == RunStatus::Queued && self.is_resumable_guarded_run(&run).await? {
+            if run.status == RunStatus::Queued && self.is_resumable_message_run(&run).await? {
                 continue;
             }
             let error = RunError {
@@ -347,12 +777,12 @@ impl SessionStorage {
         Ok(recovered)
     }
 
-    async fn is_resumable_guarded_run(&self, run: &DurableRunRecord) -> Result<bool> {
+    async fn is_resumable_message_run(&self, run: &DurableRunRecord) -> Result<bool> {
         let count = sqlx::query_scalar::<_, i64>(
             r#"
             SELECT COUNT(*)
-            FROM conversation_message_admissions
-            WHERE run_id = ? AND session_id = ? AND use_kind = 'prompt' AND status = 'processed'
+            FROM message_commands
+            WHERE run_id = ? AND session_id = ? AND use_kind = 'prompt'
             "#,
         )
         .bind(&run.run_id.0)
@@ -360,174 +790,6 @@ impl SessionStorage {
         .fetch_one(self.pool().await?)
         .await?;
         Ok(count == 1)
-    }
-
-    pub async fn commit_guarded_prompt_handoff(
-        &self,
-        session_id: &SessionId,
-        run_id: &RunId,
-        message_id: &str,
-        payload: AgentPayload,
-    ) -> Result<DurableRunRecord> {
-        ensure!(
-            !self.quiescing.load(Ordering::SeqCst),
-            "Workspace Runtime is preparing a safe checkpoint"
-        );
-        let pool = self.pool().await?;
-        let created_at = now();
-        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-        ensure!(
-            !self.quiescing.load(Ordering::SeqCst),
-            "Workspace Runtime is preparing a safe checkpoint"
-        );
-        let envelope = sqlx::query(
-            r#"
-            SELECT session_id, run_id, use_kind, status
-            FROM conversation_message_admissions
-            WHERE message_id = ?
-            "#,
-        )
-        .bind(message_id)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(|| anyhow!("Guard Envelope does not exist"))?;
-        ensure!(
-            envelope.try_get::<String, _>("session_id")? == session_id.0
-                && envelope.try_get::<String, _>("run_id")? == run_id.0
-                && envelope.try_get::<String, _>("use_kind")? == "prompt"
-                && envelope.try_get::<String, _>("status")? == "admitted",
-            "Guard prompt Envelope is not ready for durable handoff"
-        );
-        sqlx::query(
-            r#"
-            INSERT INTO runs (
-                run_id, workspace_id, session_id, status, created_at, updated_at
-            ) VALUES (?, ?, ?, 'queued', ?, ?)
-            "#,
-        )
-        .bind(&run_id.0)
-        .bind(&self.workspace_id.0)
-        .bind(&session_id.0)
-        .bind(created_at.0)
-        .bind(created_at.0)
-        .execute(&mut *tx)
-        .await?;
-        let run_event = append_event_in_transaction(
-            &mut tx,
-            self.workspace_id.clone(),
-            Some(session_id.clone()),
-            WorkspaceEventData::RunCreated(ProtocolRun {
-                run_id: run_id.clone(),
-                workspace_id: self.workspace_id.clone(),
-                session_id: session_id.clone(),
-                status: RunStatus::Queued,
-                started_at: None,
-                finished_at: None,
-                error: None,
-            }),
-        )
-        .await?;
-        let message_event = append_event_in_transaction(
-            &mut tx,
-            self.workspace_id.clone(),
-            Some(session_id.clone()),
-            WorkspaceEventData::AgentSessionUpdate(AgentSessionUpdate {
-                run_id: run_id.clone(),
-                update: payload,
-            }),
-        )
-        .await?;
-        let updated = sqlx::query(
-            r#"
-            UPDATE conversation_message_admissions
-            SET status = 'processed', processed_at = ?
-            WHERE message_id = ? AND status = 'admitted'
-            "#,
-        )
-        .bind(created_at.0)
-        .bind(message_id)
-        .execute(&mut *tx)
-        .await?;
-        ensure!(
-            updated.rows_affected() == 1,
-            "Guard prompt handoff lost its Envelope"
-        );
-        tx.commit().await?;
-        self.event_hub.publish(run_event);
-        self.event_hub.publish(message_event);
-        self.get_run(run_id)
-            .await?
-            .ok_or_else(|| anyhow!("Guarded Run was not persisted"))
-    }
-
-    pub async fn commit_guarded_steer_handoff(
-        &self,
-        session_id: &SessionId,
-        run_id: &RunId,
-        message_id: &str,
-        payload: AgentPayload,
-    ) -> Result<()> {
-        let pool = self.pool().await?;
-        let committed_at = now();
-        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-        let envelope = sqlx::query(
-            r#"
-            SELECT session_id, run_id, use_kind, status
-            FROM conversation_message_admissions
-            WHERE message_id = ?
-            "#,
-        )
-        .bind(message_id)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(|| anyhow!("Guard Envelope does not exist"))?;
-        ensure!(
-            envelope.try_get::<String, _>("session_id")? == session_id.0
-                && envelope.try_get::<String, _>("run_id")? == run_id.0
-                && envelope.try_get::<String, _>("use_kind")? == "steer"
-                && envelope.try_get::<String, _>("status")? == "admitted",
-            "Guard steer Envelope is not ready for durable handoff"
-        );
-        let run_status = sqlx::query_scalar::<_, String>(
-            "SELECT status FROM runs WHERE run_id = ? AND session_id = ?",
-        )
-        .bind(&run_id.0)
-        .bind(&session_id.0)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(|| anyhow!("Steer target Run does not exist"))?;
-        ensure!(
-            matches!(run_status.as_str(), "running" | "awaiting_input"),
-            "Steer target Run is not active"
-        );
-        let message_event = append_event_in_transaction(
-            &mut tx,
-            self.workspace_id.clone(),
-            Some(session_id.clone()),
-            WorkspaceEventData::AgentSessionUpdate(AgentSessionUpdate {
-                run_id: run_id.clone(),
-                update: payload,
-            }),
-        )
-        .await?;
-        let updated = sqlx::query(
-            r#"
-            UPDATE conversation_message_admissions
-            SET status = 'processed', processed_at = ?
-            WHERE message_id = ? AND status = 'admitted'
-            "#,
-        )
-        .bind(committed_at.0)
-        .bind(message_id)
-        .execute(&mut *tx)
-        .await?;
-        ensure!(
-            updated.rows_affected() == 1,
-            "Guard steer handoff lost its Envelope"
-        );
-        tx.commit().await?;
-        self.event_hub.publish(message_event);
-        Ok(())
     }
 
     pub async fn append_workspace_event(
@@ -611,7 +873,6 @@ impl SessionStorage {
             WorkspaceEventData::ApprovalRequested(request.clone()),
         )
         .await?;
-        crate::code_events::enqueue_for_event(&mut tx, &approval_event).await?;
         tx.commit().await?;
         self.event_hub.publish(status_event);
         self.event_hub.publish(approval_event);
@@ -648,46 +909,7 @@ impl SessionStorage {
     async fn cancel_pending_approvals_for_run(&self, run: &DurableRunRecord) -> Result<()> {
         let pool = self.pool().await?;
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-        let pending = sqlx::query(
-            "SELECT approval_id, version FROM approvals WHERE run_id = ? AND status = 'pending'",
-        )
-        .bind(&run.run_id.0)
-        .fetch_all(&mut *tx)
-        .await?;
-        let mut events = Vec::with_capacity(pending.len());
-        for row in pending {
-            let approval_id = ApprovalId(row.try_get("approval_id")?);
-            let current_version = u64::try_from(row.try_get::<i64, _>("version")?)?;
-            let version = current_version
-                .checked_add(1)
-                .ok_or_else(|| anyhow!("approval version overflow"))?;
-            let resolution = ApprovalResolution {
-                approval_id: approval_id.clone(),
-                status: ApprovalStatus::Cancelled,
-                resolved_by_device_id: None,
-                resolved_at: now(),
-                version,
-            };
-            sqlx::query(
-                "UPDATE approvals SET status = 'cancelled', version = ?, resolution_json = ?, resolved_at = ? WHERE approval_id = ? AND status = 'pending' AND version = ?",
-            )
-            .bind(i64::try_from(version)?)
-            .bind(serde_json::to_string(&resolution)?)
-            .bind(resolution.resolved_at.0)
-            .bind(&approval_id.0)
-            .bind(i64::try_from(current_version)?)
-            .execute(&mut *tx)
-            .await?;
-            events.push(
-                append_event_in_transaction(
-                    &mut tx,
-                    run.workspace_id.clone(),
-                    Some(run.session_id.clone()),
-                    WorkspaceEventData::ApprovalResolved(resolution),
-                )
-                .await?,
-            );
-        }
+        let events = cancel_pending_approvals_in_transaction(&mut tx, run, now()).await?;
         tx.commit().await?;
         for event in events {
             self.event_hub.publish(event);
@@ -698,14 +920,13 @@ impl SessionStorage {
     pub async fn resolve_approval(
         &self,
         command: &ResolveApprovalCommand,
-        trusted_device: bool,
     ) -> Result<ResolveApprovalResult> {
         let pool = self.pool().await?;
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
         let row = sqlx::query(
             r#"
             SELECT a.workspace_id, a.run_id, a.status, a.version, a.request_json,
-                   a.resolution_json, r.session_id
+                   a.resolution_json, a.resolution_command_json, r.session_id
             FROM approvals a
             JOIN runs r ON r.run_id = a.run_id
             WHERE a.approval_id = ?
@@ -728,6 +949,18 @@ impl SessionStorage {
                 &row.try_get::<Option<String>, _>("resolution_json")?
                     .ok_or_else(|| anyhow!("resolved approval has no resolution"))?,
             )?;
+            let matching_command = row
+                .try_get::<Option<String>, _>("resolution_command_json")?
+                .map(|json| serde_json::from_str::<ResolveApprovalCommand>(&json))
+                .transpose()?
+                .is_some_and(|committed| committed == *command);
+            if !matching_command {
+                return Ok(ResolveApprovalResult::Conflict(ApprovalConflict {
+                    approval_id: command.approval_id.clone(),
+                    current_status,
+                    current_version,
+                }));
+            }
             return Ok(if current_status == ApprovalStatus::Expired {
                 ResolveApprovalResult::Expired(resolution)
             } else {
@@ -742,13 +975,6 @@ impl SessionStorage {
                 current_version,
             }));
         }
-        ensure!(
-            command.decision == ApprovalDecision::Deny
-                || !request.trusted_device_required
-                || trusted_device,
-            "approving this request requires a trusted device"
-        );
-
         let resolved_at = now();
         let expired = request
             .expires_at
@@ -774,13 +1000,14 @@ impl SessionStorage {
         let updated = sqlx::query(
             r#"
             UPDATE approvals
-            SET status = ?, version = ?, resolution_json = ?, resolved_at = ?
+            SET status = ?, version = ?, resolution_json = ?, resolution_command_json = ?, resolved_at = ?
             WHERE approval_id = ? AND status = 'pending' AND version = ?
             "#,
         )
         .bind(approval_status_text(status))
         .bind(i64::try_from(version)?)
         .bind(serde_json::to_string(&resolution)?)
+        .bind(serde_json::to_string(command)?)
         .bind(resolved_at.0)
         .bind(&command.approval_id.0)
         .bind(i64::try_from(current_version)?)
@@ -860,6 +1087,85 @@ impl SessionStorage {
 
         rows.into_iter().map(event_from_row).collect()
     }
+}
+
+async fn ensure_conversation_revision(
+    tx: &mut Transaction<'_, Sqlite>,
+    workspace_id: &WorkspaceId,
+    session_id: &SessionId,
+    expected_revision: u64,
+) -> Result<()> {
+    let actual_revision = sqlx::query_scalar::<_, i64>(
+        r#"
+        SELECT COALESCE(MAX(event_seq), 0)
+        FROM workspace_events
+        WHERE workspace_id = ? AND session_id = ?
+        "#,
+    )
+    .bind(&workspace_id.0)
+    .bind(&session_id.0)
+    .fetch_one(&mut **tx)
+    .await?;
+    if u64::try_from(actual_revision)? != expected_revision {
+        return Err(ConversationRevisionConflict.into());
+    }
+    Ok(())
+}
+
+async fn cancel_pending_approvals_in_transaction(
+    tx: &mut Transaction<'_, Sqlite>,
+    run: &DurableRunRecord,
+    resolved_at: UnixMillis,
+) -> Result<Vec<WorkspaceEvent>> {
+    let pending = sqlx::query(
+        "SELECT approval_id, version FROM approvals WHERE run_id = ? AND status = 'pending'",
+    )
+    .bind(&run.run_id.0)
+    .fetch_all(&mut **tx)
+    .await?;
+    let mut events = Vec::with_capacity(pending.len());
+    for row in pending {
+        let approval_id = ApprovalId(row.try_get("approval_id")?);
+        let current_version = u64::try_from(row.try_get::<i64, _>("version")?)?;
+        let version = current_version
+            .checked_add(1)
+            .ok_or_else(|| anyhow!("approval version overflow"))?;
+        let resolution = ApprovalResolution {
+            approval_id: approval_id.clone(),
+            status: ApprovalStatus::Cancelled,
+            resolved_by_device_id: None,
+            resolved_at,
+            version,
+        };
+        let updated = sqlx::query(
+            r#"
+            UPDATE approvals
+            SET status = 'cancelled', version = ?, resolution_json = ?, resolved_at = ?
+            WHERE approval_id = ? AND status = 'pending' AND version = ?
+            "#,
+        )
+        .bind(i64::try_from(version)?)
+        .bind(serde_json::to_string(&resolution)?)
+        .bind(resolution.resolved_at.0)
+        .bind(&approval_id.0)
+        .bind(i64::try_from(current_version)?)
+        .execute(&mut **tx)
+        .await?;
+        ensure!(
+            updated.rows_affected() == 1,
+            "approval changed concurrently"
+        );
+        events.push(
+            append_event_in_transaction(
+                tx,
+                run.workspace_id.clone(),
+                Some(run.session_id.clone()),
+                WorkspaceEventData::ApprovalResolved(resolution),
+            )
+            .await?,
+        );
+    }
+    Ok(events)
 }
 
 async fn append_event_in_transaction(

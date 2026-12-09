@@ -160,9 +160,9 @@ fn dotted_version_to_dash(name: &str) -> String {
 /// providers (Anthropic, OpenAI, Meta, etc.). `map_to_canonical_model` already infers the
 /// real underlying provider from the model name (e.g. "claude-sonnet-5" -> anthropic,
 /// "gpt-5" -> openai) and resolves its public catalog price. That price is a reasonable
-/// estimate of the real cost even though it's not guaranteed to match exactly, since Azure
-/// billing can vary by deployment region, SKU, offer, and contract/discounts. Callers should
-/// treat this as `CostSource::Estimated` rather than `CostSource::ProviderReported`.
+/// catalog metadata even though it is not guaranteed to match the actual billed rate, since
+/// Azure billing can vary by deployment region, SKU, offer, and contract/discounts. It must not
+/// be treated as provider-reported invocation cost.
 fn should_clear_catalog_pricing(provider: &str) -> bool {
     matches!(provider, "ollama" | "llmman" | "local")
 }
@@ -314,14 +314,7 @@ mod tests {
         assert_eq!(free.cost.cache_read, None);
         assert_eq!(free.cost.cache_write, None);
         assert!(free.cost.tiers.is_empty());
-        let usage = crate::conversation::token_usage::Usage {
-            input_tokens: Some(1_000_000),
-            output_tokens: Some(1_000_000),
-            total_tokens: None,
-            cache_read_input_tokens: Some(100_000),
-            cache_write_input_tokens: Some(100_000),
-        };
-        assert_eq!(free.cost.estimate_cost(&usage), Some(0.0));
+        assert!(free.cost.has_no_usable_rate());
     }
 
     #[test_case::test_case("deepseek/deepseek-v4-flash:batch"; "batch")]
@@ -333,12 +326,7 @@ mod tests {
         assert_eq!(canonical.cost.cache_read, None);
         assert_eq!(canonical.cost.cache_write, None);
         assert!(canonical.cost.tiers.is_empty());
-        assert_eq!(
-            canonical
-                .cost
-                .estimate_cost(&crate::conversation::token_usage::Usage::default()),
-            None
-        );
+        assert!(canonical.cost.has_no_usable_rate());
     }
 
     #[test_case::test_case("ollama")]

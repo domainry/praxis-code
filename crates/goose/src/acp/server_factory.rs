@@ -2,6 +2,8 @@ use crate::acp::server::{
     acp_services_config, AcpBuiltinSelection, AcpConnection, AcpConnectionOptions,
     AcpProviderFactory, LiveVoiceService,
 };
+#[cfg(feature = "acp-http")]
+use crate::acp::server::{RuntimeApplication, RuntimeApplicationConfig};
 use crate::agents::GoosePlatform;
 use crate::agents::StateMachineServices;
 use crate::config::paths::Paths;
@@ -22,7 +24,7 @@ pub struct AcpServerFactoryConfig {
     /// the connector's absolute path is meaningless on the host machine.
     pub session_cwd: Option<std::path::PathBuf>,
     pub enable_scheduler: bool,
-    pub conversation_guard: Option<Arc<crate::conversation_guard::ConversationGuard>>,
+    pub message_admission: Option<Arc<dyn crate::message_admission::MessageAdmission>>,
 }
 
 pub struct AcpServer {
@@ -30,7 +32,9 @@ pub struct AcpServer {
     data_dir: std::path::PathBuf,
     services: OnceCell<Arc<StateMachineServices>>,
     #[cfg(feature = "acp-http")]
-    domainry_engine: OnceCell<Arc<AcpConnection>>,
+    runtime_application: OnceCell<Arc<RuntimeApplication>>,
+    #[cfg(feature = "acp-http")]
+    runtime_config: Option<RuntimeApplicationConfig>,
     live_voice: std::sync::OnceLock<Arc<LiveVoiceService>>,
 }
 
@@ -42,7 +46,25 @@ impl AcpServer {
             data_dir,
             services: OnceCell::new(),
             #[cfg(feature = "acp-http")]
-            domainry_engine: OnceCell::new(),
+            runtime_application: OnceCell::new(),
+            #[cfg(feature = "acp-http")]
+            runtime_config: None,
+            live_voice: std::sync::OnceLock::new(),
+        }
+    }
+
+    #[cfg(feature = "acp-http")]
+    pub(crate) fn new_runtime_workspace(
+        config: AcpServerFactoryConfig,
+        data_dir: std::path::PathBuf,
+        runtime_config: RuntimeApplicationConfig,
+    ) -> Self {
+        Self {
+            config,
+            data_dir,
+            services: OnceCell::new(),
+            runtime_application: OnceCell::new(),
+            runtime_config: Some(runtime_config),
             live_voice: std::sync::OnceLock::new(),
         }
     }
@@ -54,18 +76,23 @@ impl AcpServer {
     }
 
     pub(crate) async fn services(&self) -> Result<Arc<StateMachineServices>> {
-        if matches!(&self.config.goose_platform, GoosePlatform::DomainryRuntime) {
-            ensure!(
-                self.config.conversation_guard.is_some(),
-                "Domainry Runtime requires guarded Conversation admission"
-            );
+        if matches!(&self.config.goose_platform, GoosePlatform::PraxisRuntime) {
             ensure!(
                 !self.config.enable_scheduler,
-                "Domainry Runtime cannot enable the unguarded local scheduler"
+                "Praxis Runtime cannot enable the unguarded local scheduler"
             );
         }
         self.services
             .get_or_try_init(|| async {
+                #[cfg(feature = "acp-http")]
+                let session_manager = Arc::new(match &self.runtime_config {
+                    Some(runtime) => SessionManager::new_for_workspace(
+                        self.data_dir.clone(),
+                        runtime.workspace_id.clone(),
+                    ),
+                    None => SessionManager::new(self.data_dir.clone()),
+                });
+                #[cfg(not(feature = "acp-http"))]
                 let session_manager = Arc::new(SessionManager::new(self.data_dir.clone()));
                 let recovered_runs = session_manager
                     .storage()
@@ -77,7 +104,6 @@ impl AcpServer {
                         "Marked interrupted Runs as failed after Runtime restart"
                     );
                 }
-                crate::code_events::start_outbox_worker(session_manager.storage().clone());
                 #[cfg(feature = "scheduler")]
                 let scheduler: Option<
                     Arc<dyn crate::scheduler_trait::SchedulerTrait>,
@@ -119,13 +145,27 @@ impl AcpServer {
     }
 
     #[cfg(feature = "acp-http")]
-    pub(crate) async fn domainry_engine(&self) -> Result<Arc<AcpConnection>> {
+    pub(crate) async fn runtime_application(&self) -> Result<Arc<RuntimeApplication>> {
         ensure!(
-            matches!(&self.config.goose_platform, GoosePlatform::DomainryRuntime),
-            "Domainry HTTP API is only available in a Workspace Runtime"
+            matches!(&self.config.goose_platform, GoosePlatform::PraxisRuntime),
+            "Praxis HTTP API is only available in a Praxis Runtime"
         );
-        self.domainry_engine
-            .get_or_try_init(|| self.create_connection())
+        self.runtime_application
+            .get_or_try_init(|| async {
+                let session_cwd = self.config.session_cwd.clone().ok_or_else(|| {
+                    anyhow::anyhow!("Praxis Runtime Workspace has no fixed directory")
+                })?;
+                let application = RuntimeApplication::new(
+                    self.services().await?,
+                    self.config.builtins.clone(),
+                    session_cwd,
+                    self.runtime_config.clone().ok_or_else(|| {
+                        anyhow::anyhow!("Praxis Runtime Workspace has no route configuration")
+                    })?,
+                    self.config.message_admission.clone(),
+                );
+                anyhow::Ok(Arc::new(application))
+            })
             .await
             .cloned()
     }
@@ -140,6 +180,10 @@ impl AcpServer {
         &self,
         session_cwd: Option<std::path::PathBuf>,
     ) -> Result<Arc<AcpConnection>> {
+        ensure!(
+            !matches!(&self.config.goose_platform, GoosePlatform::PraxisRuntime),
+            "Praxis Runtime Agent Loop is only available through RuntimeApplication"
+        );
         let services = self.services().await?;
 
         let provider_factory: AcpProviderFactory = Arc::new(|provider_name| {
@@ -158,7 +202,7 @@ impl AcpServer {
                 Arc::new(LiveVoiceService::from_config(services.runtime.runs.clone()))
             })),
             services,
-            conversation_guard: self.config.conversation_guard.clone(),
+            message_admission: self.config.message_admission.clone(),
         })
         .await?;
         info!("Created new ACP agent");
@@ -176,7 +220,9 @@ impl AcpServer {
             data_dir,
             services: OnceCell::new(),
             #[cfg(feature = "acp-http")]
-            domainry_engine: OnceCell::new(),
+            runtime_application: OnceCell::new(),
+            #[cfg(feature = "acp-http")]
+            runtime_config: None,
             live_voice: std::sync::OnceLock::new(),
         }
     }
@@ -195,7 +241,7 @@ mod tests {
                 additional_source_roots: Vec::new(),
                 session_cwd: None,
                 enable_scheduler,
-                conversation_guard: None,
+                message_admission: None,
             },
             data_dir,
         )

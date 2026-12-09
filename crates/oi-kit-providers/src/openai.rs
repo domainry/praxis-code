@@ -6,7 +6,7 @@ use super::base::{
 use super::retry::ProviderRetry;
 use crate::api_client::{AuthMethod, TlsConfig};
 use crate::conversation::message::Message;
-use crate::conversation::token_usage::{CostSource, ProviderUsage};
+use crate::conversation::token_usage::ProviderUsage;
 use crate::declarative::{DeclarativeProviderConfig, KeyResolver};
 use crate::errors::ProviderError;
 use crate::formats::openai::is_openai_responses_model;
@@ -441,7 +441,7 @@ impl OpenAiProvider {
                 .unwrap_or(&parsed.status);
             usage.finish_reasons = Some(vec![finish_reason.to_string()]);
             if let Some(cost) = get_cost(usage_json) {
-                usage = usage.with_cost(cost, CostSource::ProviderReported);
+                usage = usage.with_provider_reported_cost(cost);
             }
             log.write(
                 &serde_json::to_value(&message).unwrap_or_default(),
@@ -987,7 +987,7 @@ impl Provider for OpenAiProvider {
                 usage.request_id = request_id;
                 record_response_metadata(&mut usage, &json);
                 if let Some(cost) = get_cost(usage_json) {
-                    usage = usage.with_cost(cost, CostSource::ProviderReported);
+                    usage = usage.with_provider_reported_cost(cost);
                 }
 
                 log.write(

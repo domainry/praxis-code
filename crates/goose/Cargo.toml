@@ -247,9 +247,10 @@ image = { version = "0.24.9", default-features = false, features = ["png", "jpeg
 subtle = { version = "2.5", default-features = false, features = ["std"] }
 gethostname = "1.1.0"
 boa_engine = { version = "0.22", default-features = false, optional = true, features = ["fuzz"] }
-domainry-code-protocol = { version = "2.8.0", git = "https://github.com/domainry/domainry-code-protocol.git", tag = "v2.8.0" }
 hmac = "0.13"
-ed25519-dalek = "3"
+praxis-protocol = { git = "https://github.com/domainry/praxis-protocol", version = "7.0.0", rev = "a88a8d1" }
+zeroize = "1.8.2"
+praxis-llm-guard-admission = { git = "https://github.com/domainry/praxis-llm-guard", rev = "622bb7ec0878a2b4760246bcd7259678ad9b67af", version = "0.1.0" }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 winapi = { workspace = true, features = ["accctrl", "aclapi", "fileapi", "handleapi", "jobapi2", "minwinbase", "processthreadsapi", "sddl", "securitybaseapi", "synchapi", "winbase", "winerror"] }

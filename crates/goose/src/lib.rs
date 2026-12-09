@@ -9,15 +9,12 @@ pub use oi_kit_agent::action_required_manager;
 pub mod agents;
 pub mod builtin_extension;
 pub mod checks;
-pub mod code_events;
 pub mod config;
 pub mod context_limit;
 pub mod context_mgmt;
 pub mod conversation {
     pub use oi_kit_providers::conversation::*;
 }
-pub mod conversation_guard;
-mod conversation_guard_api;
 pub mod dictation;
 pub mod doctor;
 pub mod download_manager;
@@ -30,6 +27,7 @@ pub mod instance_id;
 mod live_voice;
 pub mod logging;
 pub mod mcp_utils;
+pub mod message_admission;
 #[cfg(feature = "online-model-meta")]
 pub mod model_catalog;
 pub mod model_config;
@@ -47,7 +45,12 @@ pub mod recipe;
 pub mod recipe_deeplink;
 #[cfg(feature = "acp-http")]
 pub mod runtime;
-pub mod runtime_usage;
+#[cfg(feature = "acp-http")]
+mod runtime_gateway;
+#[cfg(feature = "acp-http")]
+mod runtime_git;
+#[cfg(feature = "acp-http")]
+mod runtime_metadata;
 pub mod scheduler;
 pub mod scheduler_trait;
 pub mod security;

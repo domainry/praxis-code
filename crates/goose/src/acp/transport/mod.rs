@@ -1,5 +1,5 @@
 pub mod auth;
-mod domainry;
+mod praxis;
 #[cfg(any(feature = "rustls-tls", feature = "native-tls"))]
 pub mod tls;
 
@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use agent_client_protocol_http::{AcpHttpServer, CorsOptions, ServerOptions};
 use axum::{
-    extract::{Request, State},
+    extract::{DefaultBodyLimit, Request, State},
     http::{header, HeaderName, HeaderValue, Method, StatusCode},
     middleware::Next,
     response::Response,
@@ -24,6 +24,32 @@ use crate::acp::server_factory::AcpServer;
 const UPSTREAM_WS_ALLOWED_ORIGIN: &str = "http://goose.local";
 const OPAQUE_ORIGIN: &str = "null";
 const FILE_ORIGIN: &str = "file://";
+const MAX_RUNTIME_REQUEST_BYTES: usize = 2 * 1024 * 1024;
+
+async fn apply_runtime_security_headers(request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        HeaderName::from_static("content-security-policy"),
+        HeaderValue::from_static(
+            "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
+        ),
+    );
+    headers.insert(
+        HeaderName::from_static("permissions-policy"),
+        HeaderValue::from_static("camera=(), microphone=(), geolocation=(), payment=(), usb=()"),
+    );
+    headers.insert(
+        HeaderName::from_static("referrer-policy"),
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(
+        HeaderName::from_static("x-content-type-options"),
+        HeaderValue::from_static("nosniff"),
+    );
+    response
+}
 
 #[derive(Clone)]
 struct AcpOriginPolicy {
@@ -182,7 +208,7 @@ fn aux_cors_layer() -> CorsLayer {
         ])
 }
 
-fn domainry_cors_layer(policy: AcpOriginPolicy) -> CorsLayer {
+fn praxis_cors_layer(policy: AcpOriginPolicy) -> CorsLayer {
     CorsLayer::new()
         .allow_origin(AllowOrigin::predicate(move |origin, _request_parts| {
             policy.origin_allowed(origin)
@@ -192,8 +218,8 @@ fn domainry_cors_layer(policy: AcpOriginPolicy) -> CorsLayer {
             header::CONTENT_TYPE,
             header::ACCEPT,
             HeaderName::from_static("x-secret-key"),
-            HeaderName::from_static("x-domainry-activity-token"),
-            HeaderName::from_static("x-domainry-control-token"),
+            HeaderName::from_static("x-praxis-activity-token"),
+            HeaderName::from_static("x-praxis-control-token"),
             HeaderName::from_static("last-event-id"),
         ])
 }
@@ -260,17 +286,19 @@ pub fn create_router(
     acp_routes.merge(aux_routes)
 }
 
-pub fn create_domainry_router(
-    server: Arc<AcpServer>,
+pub(crate) fn create_praxis_router(
+    runtime: Arc<crate::runtime::PraxisRuntimeHost>,
     secret_key: String,
     additional_allowed_origins: Vec<HeaderValue>,
 ) -> Router {
     let policy =
         AcpOriginPolicy::loopback_and(AcpOriginPolicy::file_origins(additional_allowed_origins));
-    let runtime_routes = domainry::routes(Arc::clone(&server), Some(secret_key));
+    let runtime_routes = praxis::routes(runtime, Some(secret_key));
     Router::new()
         .route("/health", get(health))
         .route("/status", get(health))
         .merge(runtime_routes)
-        .layer(domainry_cors_layer(policy))
+        .layer(praxis_cors_layer(policy))
+        .layer(DefaultBodyLimit::max(MAX_RUNTIME_REQUEST_BYTES))
+        .layer(axum::middleware::from_fn(apply_runtime_security_headers))
 }

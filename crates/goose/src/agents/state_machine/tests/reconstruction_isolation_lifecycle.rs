@@ -61,7 +61,7 @@ async fn reconstruction_and_session_isolation() -> Result<()> {
     api.on("installed successfully").reply("analyze is ready");
 
     let first = pipeline.run(["install analyze"]).await?;
-    let first_cost = first.session.accumulated_cost.expect("estimated cost");
+    assert_eq!(first.session.accumulated_cost, None);
     assert_eq!(first.session.usage.cache_read_input_tokens, Some(11));
     assert_eq!(first.session.usage.cache_write_input_tokens, Some(7));
 
@@ -136,9 +136,7 @@ async fn reconstruction_and_session_isolation() -> Result<()> {
     let restored = pipeline.session().await?;
     assert_eq!(restored.usage.cache_read_input_tokens, Some(11));
     assert_eq!(restored.usage.cache_write_input_tokens, Some(7));
-    assert!(restored
-        .accumulated_cost
-        .is_some_and(|cost| cost > first_cost));
+    assert_eq!(restored.accumulated_cost, None);
     assert!(pipeline.tool_contexts().iter().all(|context| {
         context.session_id == pipeline.session_id
             && context.working_dir.as_deref() == Some(pipeline.working_dir())

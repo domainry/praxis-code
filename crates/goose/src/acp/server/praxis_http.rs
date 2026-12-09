@@ -1,0 +1,1903 @@
+use super::*;
+use praxis_protocol::{
+    ConversationContentBlock, ConversationRunAccepted, ConversationSession,
+    ConversationSessionList, CreateConversationSessionRequest, Run as ProtocolRun,
+    SteerConversationRunRequest, SubmitConversationPromptRequest,
+};
+
+struct PreparedPraxisRun {
+    accepted: ConversationRunAccepted,
+    message: Message,
+    cancel_token: CancellationToken,
+}
+
+enum PreparedPraxisPrompt {
+    Accepted(ConversationRunAccepted),
+    Execute(Box<PreparedPraxisRun>),
+}
+
+enum PraxisRunStart {
+    Started,
+    AlreadyActive,
+}
+
+impl RuntimeApplication {
+    pub(crate) async fn create_praxis_session(
+        &self,
+        request: CreateConversationSessionRequest,
+    ) -> Result<ConversationSession, agent_client_protocol::Error> {
+        let cwd = self.session_cwd.clone();
+        validate_absolute_cwd(&cwd)?;
+        let title = request
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+            .unwrap_or("New Chat")
+            .to_string();
+        if title.len() > 256 {
+            return Err(agent_client_protocol::Error::invalid_params()
+                .data("Session title exceeds 256 bytes"));
+        }
+        let tags = validate_praxis_tags(&request.tags)?;
+
+        let config = Config::global();
+        let mode = self.route.mode;
+        let session = self
+            .services
+            .session_manager
+            .create_session(cwd, title, SessionType::User, mode)
+            .await
+            .internal_err_ctx("Failed to create Praxis Session")?;
+        let configured = async {
+            let provider = self.route.provider.name().to_string();
+            let model_config = self.route.model_config.clone();
+            let extension_data = enabled_extensions_data(
+                &session,
+                selected_builtin_extensions(config, &self.builtin_selection),
+            )?;
+            self.services
+                .session_manager
+                .update(&session.id)
+                .provider_name(provider)
+                .model_config(model_config)
+                .extension_data(extension_data)
+                .apply()
+                .await
+                .internal_err_ctx("Failed to configure Praxis Session")?;
+            if !tags.is_empty() {
+                self.services
+                    .session_manager
+                    .set_session_tags(&session.id, &tags)
+                    .await
+                    .internal_err_ctx("Failed to save Praxis Session tags")?;
+            }
+            let session = self
+                .services
+                .session_manager
+                .get_session(&session.id, false)
+                .await
+                .internal_err_ctx("Failed to reload Praxis Session")?;
+            match &self.route.provider {
+                RuntimeApplicationProvider::ExternalAgent(_) => {
+                    self.services.provider(&session.id).await.map_err(|_| {
+                        agent_client_protocol::Error::internal_error()
+                            .data("Failed to start external Coding Agent Provider")
+                    })?;
+                }
+                RuntimeApplicationProvider::NativeModel(provider) => {
+                    self.services
+                        .update_provider(
+                            Arc::clone(provider),
+                            self.route.model_config.clone(),
+                            &session.id,
+                        )
+                        .await
+                        .map_err(|_| {
+                            agent_client_protocol::Error::internal_error()
+                                .data("Failed to start native Model Gateway Provider")
+                        })?;
+                }
+            }
+            Ok::<_, agent_client_protocol::Error>(session)
+        }
+        .await;
+
+        match configured {
+            Ok(session) => self.praxis_session(&session).await,
+            Err(error) => {
+                let _ = self
+                    .services
+                    .session_manager
+                    .delete_session(&session.id)
+                    .await;
+                self.services.release_session(&session.id).await;
+                Err(error)
+            }
+        }
+    }
+
+    pub(crate) async fn list_praxis_sessions(
+        &self,
+    ) -> Result<ConversationSessionList, agent_client_protocol::Error> {
+        let sessions = self
+            .services
+            .session_manager
+            .list_sessions_by_types(&[SessionType::User])
+            .await
+            .internal_err_ctx("Failed to list Praxis Sessions")?;
+        let mut result = Vec::with_capacity(sessions.len());
+        for session in sessions {
+            result.push(self.praxis_session(&session).await?);
+        }
+        Ok(ConversationSessionList {
+            workspace_id: self
+                .services
+                .session_manager
+                .storage()
+                .workspace_id()
+                .clone(),
+            sessions: result,
+        })
+    }
+
+    pub(crate) async fn get_praxis_session(
+        &self,
+        session_id: &str,
+    ) -> Result<ConversationSession, agent_client_protocol::Error> {
+        let session = self
+            .services
+            .session_manager
+            .get_session(session_id, false)
+            .await
+            .map_err(|_| {
+                agent_client_protocol::Error::resource_not_found(Some(session_id.to_string()))
+            })?;
+        self.praxis_session(&session).await
+    }
+
+    pub(crate) async fn get_praxis_conversation_revision(
+        &self,
+        session_id: &str,
+    ) -> Result<praxis_protocol::ConversationRevision, agent_client_protocol::Error> {
+        self.services
+            .session_manager
+            .get_session(session_id, false)
+            .await
+            .map_err(|_| {
+                agent_client_protocol::Error::resource_not_found(Some(session_id.to_string()))
+            })?;
+        let storage = self.services.session_manager.storage();
+        let event_sequence = storage
+            .conversation_revision(&DurableSessionId(session_id.to_string()))
+            .await
+            .internal_err_ctx("Failed to read Praxis Conversation Revision")?;
+        Ok(praxis_protocol::ConversationRevision {
+            workspace_id: storage.workspace_id().clone(),
+            session_id: DurableSessionId(session_id.to_string()),
+            event_sequence: praxis_protocol::EventSequence(event_sequence),
+        })
+    }
+
+    pub(crate) async fn get_praxis_run(
+        &self,
+        session_id: &str,
+        run_id: &str,
+    ) -> Result<ProtocolRun, agent_client_protocol::Error> {
+        let run = self
+            .services
+            .session_manager
+            .storage()
+            .get_run(&DurableRunId(run_id.to_string()))
+            .await
+            .internal_err_ctx("Failed to load Praxis Run")?
+            .ok_or_else(|| {
+                agent_client_protocol::Error::resource_not_found(Some(run_id.to_string()))
+            })?;
+        if run.session_id.0 != session_id {
+            return Err(agent_client_protocol::Error::resource_not_found(Some(
+                run_id.to_string(),
+            )));
+        }
+        Ok(protocol_run(run))
+    }
+
+    async fn praxis_session(
+        &self,
+        session: &Session,
+    ) -> Result<ConversationSession, agent_client_protocol::Error> {
+        let last_run = self
+            .services
+            .session_manager
+            .storage()
+            .get_latest_run_for_session(&DurableSessionId(session.id.clone()))
+            .await
+            .internal_err_ctx("Failed to load Praxis Session Run")?
+            .map(protocol_run);
+        Ok(ConversationSession {
+            workspace_id: session.workspace_id.clone(),
+            session_id: DurableSessionId(session.id.clone()),
+            title: session.name.clone(),
+            created_at: DurableUnixMillis(session.created_at.timestamp_millis()),
+            updated_at: DurableUnixMillis(session.updated_at.timestamp_millis()),
+            last_run,
+        })
+    }
+
+    pub(crate) async fn start_praxis_prompt(
+        self: &Arc<Self>,
+        session_id: String,
+        request: SubmitConversationPromptRequest,
+    ) -> Result<ConversationRunAccepted, agent_client_protocol::Error> {
+        let prepared = match self.prepare_praxis_prompt(&session_id, request).await? {
+            PreparedPraxisPrompt::Accepted(accepted) => return Ok(accepted),
+            PreparedPraxisPrompt::Execute(prepared) => *prepared,
+        };
+        let accepted = prepared.accepted.clone();
+        let engine = Arc::clone(self);
+        tokio::spawn(async move {
+            if engine.execute_praxis_run(prepared).await.is_err() {
+                warn!(session_id, "Praxis Run task failed");
+            }
+        });
+        Ok(accepted)
+    }
+
+    async fn prepare_praxis_prompt(
+        &self,
+        session_id: &str,
+        request: SubmitConversationPromptRequest,
+    ) -> Result<PreparedPraxisPrompt, agent_client_protocol::Error> {
+        self.services
+            .session_manager
+            .get_session(session_id, false)
+            .await
+            .map_err(|_| {
+                agent_client_protocol::Error::resource_not_found(Some(session_id.to_string()))
+            })?;
+        validate_praxis_content(&request.content)?;
+        crate::message_admission::validate_message_id(&request.message_id)
+            .invalid_params_err_ctx("Invalid Praxis HTTP message ID")?;
+        let admission_message =
+            crate::message_admission::canonical_praxis_message(&request.content)
+                .invalid_params_err_ctx("Message admission rejected Praxis HTTP message")?;
+        let content_digest = crate::message_admission::canonical_message_digest(&admission_message)
+            .internal_err_ctx("Failed to bind Praxis HTTP message content")?;
+        let storage = self.services.session_manager.storage();
+        let proposed_run_id = crate::message_admission::stable_run_id(
+            &storage.workspace_id().0,
+            session_id,
+            &request.message_id,
+        )
+        .internal_err_ctx("Failed to derive Praxis Run ID")?;
+        let conversation_revision = storage
+            .conversation_revision(&DurableSessionId(session_id.to_string()))
+            .await
+            .internal_err_ctx("Failed to read Praxis Conversation Revision")?;
+        if let Some(admission) = &self.message_admission {
+            let admission_artifact =
+                required_admission_artifact(request.admission_artifact.as_deref())?;
+            admission
+                .admit(crate::message_admission::MessageAdmissionRequest {
+                    workspace_id: &storage.workspace_id().0,
+                    session_id,
+                    conversation_revision,
+                    message_id: &request.message_id,
+                    admission_artifact,
+                    message: admission_message,
+                    message_digest: &content_digest,
+                    use_kind: crate::message_admission::MessageAdmissionUse::Prompt,
+                    proposed_run_id: &proposed_run_id,
+                })
+                .await
+                .map_err(message_admission_http_error)?;
+        }
+        let message_id = request.message_id.as_str();
+        let run_id = proposed_run_id;
+        let message = praxis_message(&request.content).with_id(request.message_id.clone());
+        let accepted = ConversationRunAccepted {
+            workspace_id: storage.workspace_id().clone(),
+            session_id: DurableSessionId(session_id.to_string()),
+            run_id: DurableRunId(run_id.clone()),
+            message_id: message_id.to_string(),
+        };
+        let handoff = storage
+            .commit_message_prompt_handoff(
+                &DurableSessionId(session_id.to_string()),
+                &DurableRunId(run_id.clone()),
+                message_id,
+                &content_digest,
+                conversation_revision,
+                self.durable_agent_payload(&message)?,
+            )
+            .await
+            .map_err(message_command_http_error)?;
+        if handoff.already_committed && handoff.run.status != DurableRunStatus::Queued {
+            return Ok(PreparedPraxisPrompt::Accepted(accepted));
+        }
+
+        let cancel_token = CancellationToken::new();
+        if matches!(
+            self.start_praxis_active_run(session_id, &run_id, cancel_token.clone())
+                .await?,
+            PraxisRunStart::AlreadyActive
+        ) {
+            return Ok(PreparedPraxisPrompt::Accepted(accepted));
+        }
+        if let Err(error) = self
+            .transition_durable_run(
+                &run_id,
+                DurableRunStatus::Queued,
+                DurableRunStatus::Running,
+                None,
+            )
+            .await
+        {
+            self.clear_active_run(session_id, &run_id).await;
+            return Err(error);
+        }
+        Ok(PreparedPraxisPrompt::Execute(Box::new(PreparedPraxisRun {
+            accepted,
+            message,
+            cancel_token,
+        })))
+    }
+
+    async fn start_praxis_active_run(
+        &self,
+        session_id: &str,
+        run_id: &str,
+        cancel_token: CancellationToken,
+    ) -> Result<PraxisRunStart, agent_client_protocol::Error> {
+        self.services
+            .start_prompt_run(
+                session_id,
+                self.attachment_id,
+                Attachment {
+                    client: client_context(&self.services.goose_platform, None),
+                    session_names: None,
+                },
+                run_id.to_string(),
+                cancel_token,
+            )
+            .await
+            .map(|_| PraxisRunStart::Started)
+            .or_else(|error| match error {
+                StartRunError::AgentRunExists {
+                    run_id: active_run_id,
+                } if active_run_id == run_id => Ok(PraxisRunStart::AlreadyActive),
+                StartRunError::AgentRunExists { run_id } => {
+                    Err(agent_client_protocol::Error::invalid_params()
+                        .data(format!("Session already has active Run {run_id}")))
+                }
+                StartRunError::LiveVoiceInteractionExists => {
+                    Err(agent_client_protocol::Error::invalid_params()
+                        .data("Session has an active Live interaction"))
+                }
+                StartRunError::LiveVoiceInteractionMissing => unreachable!(),
+                StartRunError::Persistence { message } => {
+                    Err(agent_client_protocol::Error::internal_error().data(message))
+                }
+            })
+    }
+
+    async fn execute_praxis_run(
+        &self,
+        prepared: PreparedPraxisRun,
+    ) -> Result<(), agent_client_protocol::Error> {
+        let session_id = prepared.accepted.session_id.0.clone();
+        let run_id = prepared.accepted.run_id.0.clone();
+        let cancel_token = prepared.cancel_token;
+        let _run_guard = ActiveRunDropGuard {
+            services: Arc::clone(&self.services),
+            session_id: session_id.clone(),
+            run_id: run_id.clone(),
+            cancel_token: cancel_token.clone(),
+        };
+        let reply = self
+            .services
+            .reply(
+                prepared.message,
+                SessionConfig {
+                    id: session_id.clone(),
+                    schedule_id: None,
+                    max_turns: None,
+                },
+                Some(cancel_token.clone()),
+            )
+            .await;
+        let stream = match reply {
+            Ok(stream) => stream,
+            Err(_) => {
+                let durable_error = DurableRunError {
+                    code: "reply_start_failed".to_string(),
+                    message: "External Coding Agent failed to start the Run".to_string(),
+                    retryable: false,
+                };
+                let _ = self
+                    .finish_durable_run(&run_id, DurableRunStatus::Failed, Some(&durable_error))
+                    .await;
+                self.clear_active_run(&session_id, &run_id).await;
+                return Err(agent_client_protocol::Error::internal_error()
+                    .data("External Coding Agent failed to start the Run"));
+            }
+        };
+        let result = self
+            .forward_praxis_agent_stream(&session_id, &run_id, &cancel_token, stream)
+            .await;
+        let (status, durable_error) = match &result {
+            Ok(outcome) if outcome.was_cancelled => (DurableRunStatus::Cancelled, None),
+            Ok(_) => (DurableRunStatus::Completed, None),
+            Err(_) => (
+                DurableRunStatus::Failed,
+                Some(DurableRunError {
+                    code: "agent_stream_failed".to_string(),
+                    message: "External Coding Agent stream failed".to_string(),
+                    retryable: false,
+                }),
+            ),
+        };
+        let durable_result = self
+            .finish_durable_run(&run_id, status, durable_error.as_ref())
+            .await;
+        self.clear_active_run(&session_id, &run_id).await;
+        durable_result?;
+        result.map(|_| ())
+    }
+
+    async fn forward_praxis_agent_stream(
+        &self,
+        session_id: &str,
+        run_id: &str,
+        cancel_token: &CancellationToken,
+        mut stream: BoxStream<'_, Result<crate::agents::AgentEvent>>,
+    ) -> Result<AgentStreamOutcome, agent_client_protocol::Error> {
+        let mut output_token_limit_reached = false;
+        let mut output_limit = OutputTokenLimitTracker::default();
+        let mut last_message_was_error = false;
+        while let Some(event) = stream.next().await {
+            if cancel_token.is_cancelled() {
+                continue;
+            }
+            match event {
+                Ok(crate::agents::AgentEvent::Message(mut message)) => {
+                    update_output_token_limit_reached(&mut output_token_limit_reached, &message);
+                    let limit = output_limit.observe(&message);
+                    populate_output_token_limit_content(&mut message, limit);
+                    last_message_was_error = message.error_kind().is_some();
+                    self.append_agent_message_event(session_id, run_id, &message)
+                        .await?;
+                    for content in &message.content {
+                        if let MessageContent::ActionRequired(action) = content {
+                            match &action.data {
+                                ActionRequiredData::ToolConfirmation {
+                                    id,
+                                    tool_name,
+                                    arguments,
+                                    prompt,
+                                } => {
+                                    self.persist_praxis_approval(
+                                        session_id,
+                                        run_id,
+                                        id,
+                                        tool_name,
+                                        arguments.clone(),
+                                        prompt.clone(),
+                                    )
+                                    .await?;
+                                }
+                                ActionRequiredData::Elicitation { .. } => {
+                                    return Err(agent_client_protocol::Error::internal_error()
+                                        .data(
+                                            "Praxis HTTP Runtime does not expose form elicitation",
+                                        ));
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                Ok(crate::agents::AgentEvent::Usage(_))
+                | Ok(crate::agents::AgentEvent::HistoryReplaced(_)) => output_limit.reset(),
+                Ok(crate::agents::AgentEvent::McpNotification(_))
+                | Ok(crate::agents::AgentEvent::MessageUsage { .. }) => {}
+                Err(_) => {
+                    return Err(agent_client_protocol::Error::internal_error()
+                        .data("External Coding Agent stream failed"));
+                }
+            }
+        }
+
+        let was_cancelled = cancel_token.is_cancelled();
+        if !was_cancelled && last_message_was_error {
+            let session = self
+                .services
+                .session_manager
+                .get_session(session_id, true)
+                .await
+                .internal_err_ctx("Failed to load completed Session")?;
+            if let Some(error) = session
+                .conversation
+                .as_ref()
+                .and_then(Conversation::last)
+                .filter(|message| message.error_kind().is_some())
+                .and_then(|message| {
+                    message
+                        .content
+                        .iter()
+                        .find_map(prompt_error_from_message_content)
+                })
+            {
+                return Err(error);
+            }
+        }
+        Ok(AgentStreamOutcome {
+            was_cancelled,
+            output_token_limit_reached,
+        })
+    }
+
+    async fn persist_praxis_approval(
+        &self,
+        _session_id: &str,
+        run_id: &str,
+        action_id: &str,
+        _tool_name: &str,
+        _arguments: serde_json::Map<String, serde_json::Value>,
+        _prompt: Option<String>,
+    ) -> Result<(), agent_client_protocol::Error> {
+        let approval_id = DurableApprovalId(format!("approval_{}", Uuid::now_v7()));
+        let storage = self.services.session_manager.storage();
+        storage
+            .create_approval(
+                &DurableApprovalRequest {
+                    approval_id,
+                    workspace_id: storage.workspace_id().clone(),
+                    run_id: DurableRunId(run_id.to_string()),
+                    title: "External Coding Agent tool approval".to_string(),
+                    description: "The external Coding Agent requested permission to execute a tool"
+                        .to_string(),
+                    requested_at: DurableUnixMillis(chrono::Utc::now().timestamp_millis()),
+                    expires_at: None,
+                    version: 0,
+                },
+                action_id,
+            )
+            .await
+            .internal_err_ctx("Failed to persist Praxis tool approval")
+    }
+
+    pub(crate) async fn steer_praxis_run(
+        &self,
+        session_id: &str,
+        run_id: &str,
+        request: SteerConversationRunRequest,
+    ) -> Result<ConversationRunAccepted, agent_client_protocol::Error> {
+        if request.expected_run_id.0 != run_id {
+            return Err(agent_client_protocol::Error::invalid_params()
+                .data("expectedRunId does not match the Run path"));
+        }
+        validate_praxis_content(&request.content)?;
+        crate::message_admission::validate_message_id(&request.message_id)
+            .invalid_params_err_ctx("Invalid Praxis HTTP steer message ID")?;
+        let active_run_id = self.require_active_run(session_id, run_id).await?;
+        let admission_message =
+            crate::message_admission::canonical_praxis_message(&request.content)
+                .invalid_params_err_ctx("Message admission rejected Praxis HTTP steer")?;
+        let content_digest = crate::message_admission::canonical_message_digest(&admission_message)
+            .internal_err_ctx("Failed to bind Praxis HTTP steer content")?;
+        let storage = self.services.session_manager.storage();
+        let conversation_revision = storage
+            .conversation_revision(&DurableSessionId(session_id.to_string()))
+            .await
+            .internal_err_ctx("Failed to read Praxis Conversation Revision")?;
+        if let Some(admission) = &self.message_admission {
+            let admission_artifact =
+                required_admission_artifact(request.admission_artifact.as_deref())?;
+            admission
+                .admit(crate::message_admission::MessageAdmissionRequest {
+                    workspace_id: &storage.workspace_id().0,
+                    session_id,
+                    conversation_revision,
+                    message_id: &request.message_id,
+                    admission_artifact,
+                    message: admission_message,
+                    message_digest: &content_digest,
+                    use_kind: crate::message_admission::MessageAdmissionUse::Steer,
+                    proposed_run_id: &active_run_id,
+                })
+                .await
+                .map_err(message_admission_http_error)?;
+        }
+        let message_id = request.message_id.as_str();
+        let message = praxis_message(&request.content).with_id(request.message_id.clone());
+        let already_committed = storage
+            .commit_message_steer_handoff(
+                &DurableSessionId(session_id.to_string()),
+                &DurableRunId(active_run_id.clone()),
+                message_id,
+                &content_digest,
+                conversation_revision,
+                self.durable_agent_payload(&message)?,
+            )
+            .await
+            .map_err(message_command_http_error)?;
+        if !already_committed && self.services.steer(session_id, message).await.is_err() {
+            if let Some(token) = self.runs().agent_cancel_token(session_id) {
+                token.cancel();
+            }
+            let _ = self
+                .finish_durable_run(&active_run_id, DurableRunStatus::Cancelled, None)
+                .await;
+            return Err(agent_client_protocol::Error::internal_error()
+                .data("HTTP Steer could not be queued; the Run was cancelled"));
+        }
+        Ok(ConversationRunAccepted {
+            workspace_id: self
+                .services
+                .session_manager
+                .storage()
+                .workspace_id()
+                .clone(),
+            session_id: DurableSessionId(session_id.to_string()),
+            run_id: DurableRunId(active_run_id),
+            message_id: message_id.to_string(),
+        })
+    }
+
+    pub(crate) async fn stop_praxis_run(
+        &self,
+        session_id: &str,
+        run_id: &str,
+        reason: &str,
+    ) -> Result<ProtocolRun, agent_client_protocol::Error> {
+        let handoff = self
+            .services
+            .session_manager
+            .storage()
+            .commit_run_stop(
+                &DurableSessionId(session_id.to_string()),
+                &DurableRunId(run_id.to_string()),
+                reason,
+            )
+            .await
+            .map_err(stop_command_http_error)?;
+        if !handoff.already_committed {
+            if let Some(token) = self.runs().agent_cancel_token(session_id) {
+                token.cancel();
+            }
+        }
+        Ok(protocol_run(handoff.run))
+    }
+
+    pub(crate) fn workspace_id(&self) -> &praxis_protocol::WorkspaceId {
+        self.services.session_manager.storage().workspace_id()
+    }
+
+    pub(crate) fn ensure_workspace(
+        &self,
+        requested_workspace_id: &praxis_protocol::WorkspaceId,
+    ) -> Result<(), agent_client_protocol::Error> {
+        if self.workspace_id() != requested_workspace_id {
+            return Err(agent_client_protocol::Error::resource_not_found(Some(
+                requested_workspace_id.0.clone(),
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn workspace_activity(
+        &self,
+    ) -> Result<praxis_protocol::WorkspaceActivity, agent_client_protocol::Error> {
+        let active_runs = self
+            .services
+            .session_manager
+            .storage()
+            .list_incomplete_runs()
+            .await
+            .internal_err_ctx("Failed to load active Runtime Runs")?;
+        Ok(praxis_protocol::WorkspaceActivity {
+            active_runs: u32::try_from(active_runs.len()).unwrap_or(u32::MAX),
+            safe_checkpoint: None,
+        })
+    }
+
+    pub(crate) async fn quiesce_workspace(
+        &self,
+    ) -> Result<praxis_protocol::WorkspaceActivity, agent_client_protocol::Error> {
+        let checkpoint = self
+            .services
+            .session_manager
+            .storage()
+            .begin_quiesce()
+            .await
+            .map_err(|_| {
+                agent_client_protocol::Error::invalid_params()
+                    .data("Workspace cannot quiesce while Runs are active")
+            })?;
+        Ok(praxis_protocol::WorkspaceActivity {
+            active_runs: 0,
+            safe_checkpoint: Some(checkpoint),
+        })
+    }
+
+    pub(crate) async fn resume_workspace(
+        &self,
+    ) -> Result<praxis_protocol::WorkspaceActivity, agent_client_protocol::Error> {
+        self.services.session_manager.storage().end_quiesce();
+        self.workspace_activity().await
+    }
+
+    pub(crate) async fn list_workspace_events(
+        &self,
+        after_sequence: Option<praxis_protocol::EventSequence>,
+        limit: u32,
+    ) -> Result<praxis_protocol::WorkspaceEventBatch, agent_client_protocol::Error> {
+        let storage = self.services.session_manager.storage();
+        let workspace_id = storage.workspace_id().clone();
+        let mut events = storage
+            .get_workspace_events(&workspace_id, after_sequence, limit.saturating_add(1))
+            .await
+            .internal_err_ctx("Failed to replay Runtime Events")?;
+        let has_more = events.len() > limit as usize;
+        events.truncate(limit as usize);
+        let last_sequence = events
+            .last()
+            .map(|event| event.sequence)
+            .or(after_sequence)
+            .unwrap_or(praxis_protocol::EventSequence(0));
+        Ok(praxis_protocol::WorkspaceEventBatch {
+            workspace_id,
+            has_more,
+            events,
+            last_sequence,
+        })
+    }
+
+    pub(crate) fn subscribe_workspace_events(
+        &self,
+    ) -> tokio::sync::broadcast::Receiver<praxis_protocol::WorkspaceEvent> {
+        self.services
+            .session_manager
+            .storage()
+            .event_hub()
+            .subscribe()
+    }
+
+    pub(crate) async fn resolve_approval(
+        &self,
+        command: &praxis_protocol::ResolveApprovalCommand,
+    ) -> Result<praxis_protocol::ResolveApprovalResult, agent_client_protocol::Error> {
+        use praxis_protocol::{ApprovalStatus, ResolveApprovalResult};
+
+        let storage = self.services.session_manager.storage();
+        let Some(target) = storage
+            .get_approval_target(&command.approval_id)
+            .await
+            .internal_err_ctx("Failed to load Runtime Approval")?
+        else {
+            return Ok(ResolveApprovalResult::NotFound);
+        };
+        if &target.workspace_id != storage.workspace_id() {
+            return Err(agent_client_protocol::Error::resource_not_found(Some(
+                command.approval_id.0.clone(),
+            )));
+        }
+
+        let result = storage
+            .resolve_approval(command)
+            .await
+            .internal_err_ctx("Failed to resolve Runtime Approval")?;
+        let permission = match &result {
+            ResolveApprovalResult::Accepted(resolution) => match resolution.status {
+                ApprovalStatus::Approved => Some(crate::permission::Permission::AllowOnce),
+                ApprovalStatus::Denied => Some(crate::permission::Permission::DenyOnce),
+                _ => None,
+            },
+            ResolveApprovalResult::Expired(_) => Some(crate::permission::Permission::DenyOnce),
+            _ => None,
+        };
+        if let Some(permission) = permission {
+            if self
+                .services
+                .submit_tool_confirmation(&target.session_id.0, &target.action_id, permission)
+                .await
+                .is_err()
+            {
+                self.runs().cancel_agent_run(&target.session_id.0);
+                let error = praxis_protocol::RunError {
+                    code: "approval_delivery_failed".to_string(),
+                    message: "Tool approval could not be delivered to the external Coding Agent"
+                        .to_string(),
+                    retryable: false,
+                };
+                storage
+                    .finish_run(
+                        &target.run_id,
+                        praxis_protocol::RunStatus::Failed,
+                        Some(&error),
+                    )
+                    .await
+                    .internal_err_ctx("Failed to terminate Run after Approval delivery failure")?;
+                return Err(agent_client_protocol::Error::internal_error()
+                    .data("Tool approval delivery failed and the Run was cancelled"));
+            }
+        }
+        Ok(result)
+    }
+
+    async fn clear_active_run(&self, session_id: &str, run_id: &str) {
+        if self.runs().remove_agent_run(session_id, run_id) {
+            self.services.discard_pending_steers(session_id);
+        }
+    }
+
+    async fn transition_durable_run(
+        &self,
+        run_id: &str,
+        expected: DurableRunStatus,
+        next: DurableRunStatus,
+        error: Option<&DurableRunError>,
+    ) -> Result<(), agent_client_protocol::Error> {
+        self.services
+            .session_manager
+            .storage()
+            .transition_run(&DurableRunId(run_id.to_string()), expected, next, error)
+            .await
+            .map(|_| ())
+            .internal_err_ctx("Failed to persist run state")
+    }
+
+    async fn finish_durable_run(
+        &self,
+        run_id: &str,
+        next: DurableRunStatus,
+        error: Option<&DurableRunError>,
+    ) -> Result<(), agent_client_protocol::Error> {
+        self.services
+            .session_manager
+            .storage()
+            .finish_run(&DurableRunId(run_id.to_string()), next, error)
+            .await
+            .map(|_| ())
+            .internal_err_ctx("Failed to persist terminal run state")
+    }
+
+    async fn append_agent_message_event(
+        &self,
+        session_id: &str,
+        run_id: &str,
+        message: &Message,
+    ) -> Result<(), agent_client_protocol::Error> {
+        let storage = self.services.session_manager.storage();
+        storage
+            .append_workspace_event(
+                storage.workspace_id().clone(),
+                Some(DurableSessionId(session_id.to_string())),
+                WorkspaceEventData::AgentSessionUpdate(DurableAgentSessionUpdate {
+                    run_id: DurableRunId(run_id.to_string()),
+                    update: self.durable_agent_payload(message)?,
+                }),
+            )
+            .await
+            .map(|_| ())
+            .internal_err_ctx("Failed to persist agent event")
+    }
+
+    fn durable_agent_payload(
+        &self,
+        message: &Message,
+    ) -> Result<DurableAgentPayload, agent_client_protocol::Error> {
+        let message = praxis_event_message(message);
+        Ok(DurableAgentPayload {
+            media_type: "application/vnd.praxis.goose.message+json".to_string(),
+            body: serde_json::to_value(message).internal_err_ctx("Failed to encode agent event")?,
+        })
+    }
+
+    async fn require_active_run(
+        &self,
+        session_id: &str,
+        expected_run_id: &str,
+    ) -> Result<String, agent_client_protocol::Error> {
+        if expected_run_id.is_empty() {
+            return Err(agent_client_protocol::Error::invalid_params()
+                .data("expectedRunId must not be empty"));
+        }
+        let active_run_id = self.runs().agent_run_id(session_id).ok_or_else(|| {
+            agent_client_protocol::Error::invalid_params().data("no active run to steer")
+        })?;
+        if active_run_id != expected_run_id {
+            return Err(
+                agent_client_protocol::Error::invalid_params().data(serde_json::json!({
+                    "message": format!(
+                        "expected active run id `{expected_run_id}` but found `{}`",
+                        active_run_id.as_str()
+                    ),
+                    "expectedRunId": expected_run_id,
+                    "actualRunId": active_run_id.as_str(),
+                })),
+            );
+        }
+        Ok(active_run_id)
+    }
+}
+
+fn validate_praxis_content(
+    content: &[ConversationContentBlock],
+) -> Result<(), agent_client_protocol::Error> {
+    if content.is_empty() {
+        return Err(
+            agent_client_protocol::Error::invalid_params().data("Conversation content is required")
+        );
+    }
+    Ok(())
+}
+
+fn message_admission_http_error(
+    error: crate::message_admission::MessageAdmissionError,
+) -> agent_client_protocol::Error {
+    let code = error.code();
+    tracing::warn!(
+        code,
+        status = error.status(),
+        "Praxis HTTP message admission failed"
+    );
+    match error {
+        crate::message_admission::MessageAdmissionError::Rejected { .. } => {
+            agent_client_protocol::Error::invalid_params()
+                .data("Conversation message was not admitted")
+        }
+        crate::message_admission::MessageAdmissionError::Unavailable { .. }
+        | crate::message_admission::MessageAdmissionError::Internal { .. } => {
+            agent_client_protocol::Error::internal_error().data(serde_json::json!({
+                "code": code,
+                "message": "Message admission is unavailable; retry with the same message ID"
+            }))
+        }
+    }
+}
+
+fn required_admission_artifact(
+    admission_artifact: Option<&str>,
+) -> Result<&str, agent_client_protocol::Error> {
+    let Some(admission_artifact) = admission_artifact else {
+        return Err(agent_client_protocol::Error::invalid_params()
+            .data("Praxis Runtime admission requires a signed artifact"));
+    };
+    if admission_artifact.trim().is_empty() {
+        return Err(agent_client_protocol::Error::invalid_params()
+            .data("Praxis Runtime admission requires a signed artifact"));
+    }
+    Ok(admission_artifact)
+}
+
+fn message_command_http_error(error: anyhow::Error) -> agent_client_protocol::Error {
+    if error
+        .chain()
+        .any(|cause| cause.is::<crate::session::ConversationRevisionConflict>())
+    {
+        return agent_client_protocol::Error::invalid_params().data(serde_json::json!({
+            "code": "conversation_revision_conflict",
+            "message": "Conversation changed after admission; retry with the same message ID"
+        }));
+    }
+    if error
+        .chain()
+        .any(|cause| cause.is::<crate::session::MessageCommandConflict>())
+    {
+        return agent_client_protocol::Error::invalid_params()
+            .data("Message ID is already bound to different command content");
+    }
+    tracing::error!("Runtime message command persistence failed");
+    agent_client_protocol::Error::internal_error()
+        .data("Runtime could not persist the message command")
+}
+
+fn stop_command_http_error(error: anyhow::Error) -> agent_client_protocol::Error {
+    if error
+        .chain()
+        .any(|cause| cause.is::<crate::session::RunStopCommandConflict>())
+    {
+        return agent_client_protocol::Error::request_cancelled()
+            .data("Run stop command conflicts with the committed command");
+    }
+    tracing::error!("Runtime Run stop command persistence failed");
+    agent_client_protocol::Error::internal_error()
+        .data("Runtime could not persist the Run stop command")
+}
+
+fn validate_praxis_tags(
+    tags: &std::collections::BTreeMap<String, String>,
+) -> Result<Vec<(String, String)>, agent_client_protocol::Error> {
+    let invalid = |message: String| agent_client_protocol::Error::invalid_params().data(message);
+    if tags.len() > MAX_SESSION_TAGS {
+        return Err(invalid(format!(
+            "tags may have at most {MAX_SESSION_TAGS} entries"
+        )));
+    }
+    tags.iter()
+        .map(|(key, value)| {
+            if key.is_empty() || key.len() > MAX_SESSION_TAG_KEY_BYTES {
+                return Err(invalid(format!(
+                    "tag keys must be 1-{MAX_SESSION_TAG_KEY_BYTES} bytes"
+                )));
+            }
+            if value.len() > MAX_SESSION_TAG_VALUE_BYTES {
+                return Err(invalid(format!(
+                    "tag {key} must be at most {MAX_SESSION_TAG_VALUE_BYTES} bytes"
+                )));
+            }
+            Ok((key.clone(), value.clone()))
+        })
+        .collect()
+}
+
+fn praxis_message(content: &[ConversationContentBlock]) -> Message {
+    let mut message = Message::user();
+    for block in content {
+        message = match block {
+            ConversationContentBlock::Text { text } => message.with_text(text.clone()),
+            ConversationContentBlock::Image { mime_type, data } => message.with_content(
+                MessageContent::Image(RmcpImageContent::new(data.clone(), mime_type.clone())),
+            ),
+            ConversationContentBlock::Resource { resource } => message.with_text(format!(
+                "--- Resource: {} ---\n{}\n---\n",
+                resource.uri, resource.text
+            )),
+            ConversationContentBlock::ResourceLink { name, uri } => message.with_text(format!(
+                "[Resource link: {}]",
+                serde_json::json!({ "name": name, "uri": uri })
+            )),
+        };
+    }
+    message
+}
+
+fn protocol_run(run: crate::session::DurableRunRecord) -> ProtocolRun {
+    ProtocolRun {
+        run_id: run.run_id,
+        workspace_id: run.workspace_id,
+        session_id: run.session_id,
+        status: run.status,
+        started_at: run.started_at,
+        finished_at: run.finished_at,
+        error: run.error,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn runtime_application_config(services: &StateMachineServices) -> RuntimeApplicationConfig {
+        RuntimeApplicationConfig {
+            workspace_id: services.session_manager.storage().workspace_id().clone(),
+            provider: RuntimeApplicationProvider::ExternalAgent("test".to_string()),
+            model_config: oi_kit_providers::model::ModelConfig::new("test-model"),
+            mode: GooseMode::Auto,
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordingAdmission {
+        calls: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::message_admission::MessageAdmission for RecordingAdmission {
+        async fn admit(
+            &self,
+            _request: crate::message_admission::MessageAdmissionRequest<'_>,
+        ) -> std::result::Result<(), crate::message_admission::MessageAdmissionError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn managed_runtime_rejects_the_generic_acp_connection_path() {
+        let root = tempfile::tempdir().unwrap();
+        let server = crate::acp::server_factory::AcpServer::new(
+            crate::acp::server_factory::AcpServerFactoryConfig {
+                builtins: AcpBuiltinSelection::default(),
+                config_dir: root.path().to_path_buf(),
+                goose_platform: GoosePlatform::PraxisRuntime,
+                additional_source_roots: Vec::new(),
+                session_cwd: Some(root.path().to_path_buf()),
+                enable_scheduler: false,
+                message_admission: None,
+            },
+        );
+
+        let error = match server.create_connection().await {
+            Ok(_) => panic!("managed Runtime must not construct a generic ACP connection"),
+            Err(error) => error,
+        };
+        assert!(error
+            .to_string()
+            .contains("only available through RuntimeApplication"));
+    }
+
+    #[test]
+    fn durable_transactions_only_publish_to_the_workspace_event_log() {
+        let source = include_str!("../../session/durable.rs");
+
+        assert!(source.contains("append_event_in_transaction"));
+        for forbidden in [
+            "reqwest::",
+            "ConversationGuard",
+            "CodeEventClient",
+            "NotificationClient",
+            "UsageClient",
+            "MonitoringClient",
+            "AuditClient",
+            "tokio::spawn",
+        ] {
+            assert!(
+                !source.contains(forbidden),
+                "durable Runtime transactions must not depend on {forbidden}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn runtime_application_rejects_foreign_workspace_scope() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace_id = praxis_protocol::WorkspaceId("workspace-owned".to_owned());
+        let manager =
+            SessionManager::new_for_workspace(root.path().to_path_buf(), workspace_id.clone());
+        let services = StateMachineServices::with_config(acp_services_config(
+            Arc::new(manager),
+            root.path().to_path_buf(),
+            true,
+            GoosePlatform::PraxisRuntime,
+        ));
+        let application = RuntimeApplication::new(
+            services.clone(),
+            AcpBuiltinSelection::default(),
+            root.path().to_path_buf(),
+            runtime_application_config(&services),
+            None,
+        );
+
+        application.ensure_workspace(&workspace_id).unwrap();
+        let error = application
+            .ensure_workspace(&praxis_protocol::WorkspaceId(
+                "workspace-foreign".to_owned(),
+            ))
+            .unwrap_err();
+        assert_eq!(
+            error.code,
+            agent_client_protocol::ErrorCode::ResourceNotFound
+        );
+    }
+
+    #[tokio::test]
+    async fn conversation_revision_preflight_reads_the_authoritative_event_sequence() {
+        let root = tempfile::tempdir().unwrap();
+        let services = StateMachineServices::with_config(acp_services_config(
+            Arc::new(SessionManager::new(root.path().to_path_buf())),
+            root.path().to_path_buf(),
+            true,
+            GoosePlatform::PraxisRuntime,
+        ));
+        let application = RuntimeApplication::new(
+            services.clone(),
+            AcpBuiltinSelection::default(),
+            root.path().to_path_buf(),
+            runtime_application_config(&services),
+            None,
+        );
+        let session = services
+            .session_manager
+            .create_session(
+                root.path().to_path_buf(),
+                "Revision preflight".to_owned(),
+                SessionType::User,
+                GooseMode::Auto,
+            )
+            .await
+            .unwrap();
+
+        let revision = application
+            .get_praxis_conversation_revision(&session.id)
+            .await
+            .unwrap();
+        assert_eq!(revision.workspace_id, session.workspace_id);
+        assert_eq!(revision.session_id.0, session.id);
+        assert_eq!(revision.event_sequence.0, 0);
+    }
+
+    #[tokio::test]
+    async fn coding_only_runtime_accepts_http_prompt_without_admission_adapter() {
+        let root = tempfile::tempdir().unwrap();
+        let services = StateMachineServices::with_config(acp_services_config(
+            Arc::new(SessionManager::new(root.path().to_path_buf())),
+            root.path().to_path_buf(),
+            true,
+            GoosePlatform::PraxisRuntime,
+        ));
+        let application = RuntimeApplication::new(
+            services.clone(),
+            AcpBuiltinSelection::default(),
+            root.path().to_path_buf(),
+            runtime_application_config(&services),
+            None,
+        );
+        let session = services
+            .session_manager
+            .create_session(
+                root.path().to_path_buf(),
+                "Coding only".to_string(),
+                SessionType::User,
+                GooseMode::Auto,
+            )
+            .await
+            .unwrap();
+        let request = SubmitConversationPromptRequest {
+            message_id: "message-001".to_string(),
+            admission_artifact: None,
+            content: vec![ConversationContentBlock::Text {
+                text: "implement the change".to_string(),
+            }],
+        };
+
+        let PreparedPraxisPrompt::Execute(prepared) = application
+            .prepare_praxis_prompt(&session.id, request.clone())
+            .await
+            .unwrap()
+        else {
+            panic!("new coding-only prompt must be prepared for execution");
+        };
+        let expected_run_id = crate::message_admission::stable_run_id(
+            &session.workspace_id.0,
+            &session.id,
+            "message-001",
+        )
+        .unwrap();
+        assert_eq!(prepared.accepted.run_id.0, expected_run_id);
+        assert_eq!(prepared.accepted.message_id, "message-001");
+        assert_eq!(
+            services
+                .session_manager
+                .storage()
+                .get_run(&prepared.accepted.run_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            DurableRunStatus::Running
+        );
+
+        let event_count_before_replay = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM workspace_events WHERE workspace_id = ?",
+        )
+        .bind(&session.workspace_id.0)
+        .fetch_one(services.session_manager.storage().pool().await.unwrap())
+        .await
+        .unwrap();
+        let PreparedPraxisPrompt::Accepted(active_replay) = application
+            .prepare_praxis_prompt(&session.id, request.clone())
+            .await
+            .unwrap()
+        else {
+            panic!("active coding-only prompt replay must not execute twice");
+        };
+        assert_eq!(active_replay.run_id, prepared.accepted.run_id);
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM workspace_events WHERE workspace_id = ?",
+            )
+            .bind(&session.workspace_id.0)
+            .fetch_one(services.session_manager.storage().pool().await.unwrap())
+            .await
+            .unwrap(),
+            event_count_before_replay
+        );
+
+        let mut conflicting = request.clone();
+        conflicting.content = vec![ConversationContentBlock::Text {
+            text: "different command".to_string(),
+        }];
+        assert!(application
+            .prepare_praxis_prompt(&session.id, conflicting)
+            .await
+            .is_err());
+
+        application
+            .finish_durable_run(
+                &prepared.accepted.run_id.0,
+                DurableRunStatus::Completed,
+                None,
+            )
+            .await
+            .unwrap();
+        application
+            .clear_active_run(&session.id, &prepared.accepted.run_id.0)
+            .await;
+        let event_count_before_terminal_replay = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM workspace_events WHERE workspace_id = ?",
+        )
+        .bind(&session.workspace_id.0)
+        .fetch_one(services.session_manager.storage().pool().await.unwrap())
+        .await
+        .unwrap();
+        let PreparedPraxisPrompt::Accepted(terminal_replay) = application
+            .prepare_praxis_prompt(&session.id, request)
+            .await
+            .unwrap()
+        else {
+            panic!("terminal coding-only prompt replay must return the original result");
+        };
+        assert_eq!(terminal_replay.run_id, prepared.accepted.run_id);
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM workspace_events WHERE workspace_id = ?",
+            )
+            .bind(&session.workspace_id.0)
+            .fetch_one(services.session_manager.storage().pool().await.unwrap())
+            .await
+            .unwrap(),
+            event_count_before_terminal_replay
+        );
+    }
+
+    #[tokio::test]
+    async fn enterprise_http_prompt_rejects_empty_artifact_before_adapter() {
+        let root = tempfile::tempdir().unwrap();
+        let services = StateMachineServices::with_config(acp_services_config(
+            Arc::new(SessionManager::new(root.path().to_path_buf())),
+            root.path().to_path_buf(),
+            true,
+            GoosePlatform::PraxisRuntime,
+        ));
+        let admission = Arc::new(RecordingAdmission::default());
+        let application = RuntimeApplication::new(
+            services.clone(),
+            AcpBuiltinSelection::default(),
+            root.path().to_path_buf(),
+            runtime_application_config(&services),
+            Some(admission.clone()),
+        );
+        let session = services
+            .session_manager
+            .create_session(
+                root.path().to_path_buf(),
+                "Enterprise".to_string(),
+                SessionType::User,
+                GooseMode::Auto,
+            )
+            .await
+            .unwrap();
+
+        let result = application
+            .prepare_praxis_prompt(
+                &session.id,
+                SubmitConversationPromptRequest {
+                    message_id: "message-empty-artifact".to_owned(),
+                    admission_artifact: Some("  ".to_owned()),
+                    content: vec![ConversationContentBlock::Text {
+                        text: "implement the change".to_owned(),
+                    }],
+                },
+            )
+            .await;
+        let Err(error) = result else {
+            panic!("empty Admission Artifact must be rejected");
+        };
+        assert!(format!("{error:?}").contains("requires a signed artifact"));
+        assert_eq!(admission.calls.load(Ordering::SeqCst), 0);
+        let run_id = DurableRunId(
+            crate::message_admission::stable_run_id(
+                &session.workspace_id.0,
+                &session.id,
+                "message-empty-artifact",
+            )
+            .unwrap(),
+        );
+        assert!(services
+            .session_manager
+            .storage()
+            .get_run(&run_id)
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn direct_message_command_handoffs_are_durable_and_idempotent() {
+        let root = tempfile::tempdir().unwrap();
+        let manager = SessionManager::new(root.path().to_path_buf());
+        let session = manager
+            .create_session(
+                root.path().to_path_buf(),
+                "Message commands".to_string(),
+                SessionType::User,
+                GooseMode::Auto,
+            )
+            .await
+            .unwrap();
+        let storage = manager.storage();
+        let run_id = DurableRunId(
+            crate::message_admission::stable_run_id(
+                &session.workspace_id.0,
+                &session.id,
+                "prompt-001",
+            )
+            .unwrap(),
+        );
+        let prompt = crate::message_admission::CanonicalMessage {
+            content: "implement the change".to_string(),
+            attachments: Vec::new(),
+        };
+        let prompt_digest = crate::message_admission::canonical_message_digest(&prompt).unwrap();
+        let prompt_payload = DurableAgentPayload {
+            media_type: "application/vnd.praxis.goose.message+json".to_string(),
+            body: serde_json::json!({ "id": "prompt-001", "content": "implement the change" }),
+        };
+        let prompt_revision = storage
+            .conversation_revision(&DurableSessionId(session.id.clone()))
+            .await
+            .unwrap();
+
+        let first = storage
+            .commit_message_prompt_handoff(
+                &DurableSessionId(session.id.clone()),
+                &run_id,
+                "prompt-001",
+                &prompt_digest,
+                prompt_revision,
+                prompt_payload.clone(),
+            )
+            .await
+            .unwrap();
+        assert!(!first.already_committed);
+        assert_eq!(first.run.status, DurableRunStatus::Queued);
+        assert!(storage
+            .fail_incomplete_runs_after_restart()
+            .await
+            .unwrap()
+            .is_empty());
+        let prompt_replay = storage
+            .commit_message_prompt_handoff(
+                &DurableSessionId(session.id.clone()),
+                &run_id,
+                "prompt-001",
+                &prompt_digest,
+                prompt_revision,
+                prompt_payload,
+            )
+            .await
+            .unwrap();
+        assert!(prompt_replay.already_committed);
+
+        storage
+            .transition_run(
+                &run_id,
+                DurableRunStatus::Queued,
+                DurableRunStatus::Running,
+                None,
+            )
+            .await
+            .unwrap();
+        let steer = crate::message_admission::CanonicalMessage {
+            content: "focus on the tests".to_string(),
+            attachments: Vec::new(),
+        };
+        let steer_digest = crate::message_admission::canonical_message_digest(&steer).unwrap();
+        let steer_payload = DurableAgentPayload {
+            media_type: "application/vnd.praxis.goose.message+json".to_string(),
+            body: serde_json::json!({ "id": "steer-001", "content": "focus on the tests" }),
+        };
+        let steer_revision = storage
+            .conversation_revision(&DurableSessionId(session.id.clone()))
+            .await
+            .unwrap();
+        assert!(!storage
+            .commit_message_steer_handoff(
+                &DurableSessionId(session.id.clone()),
+                &run_id,
+                "steer-001",
+                &steer_digest,
+                steer_revision,
+                steer_payload.clone(),
+            )
+            .await
+            .unwrap());
+        let event_count = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM workspace_events WHERE workspace_id = ?",
+        )
+        .bind(&session.workspace_id.0)
+        .fetch_one(storage.pool().await.unwrap())
+        .await
+        .unwrap();
+        assert!(storage
+            .commit_message_steer_handoff(
+                &DurableSessionId(session.id.clone()),
+                &run_id,
+                "steer-001",
+                &steer_digest,
+                steer_revision,
+                steer_payload.clone(),
+            )
+            .await
+            .unwrap());
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM workspace_events WHERE workspace_id = ?",
+            )
+            .bind(&session.workspace_id.0)
+            .fetch_one(storage.pool().await.unwrap())
+            .await
+            .unwrap(),
+            event_count
+        );
+
+        let conflicting_digest = crate::message_admission::canonical_message_digest(
+            &crate::message_admission::CanonicalMessage {
+                content: "different steer".to_string(),
+                attachments: Vec::new(),
+            },
+        )
+        .unwrap();
+        let error = storage
+            .commit_message_steer_handoff(
+                &DurableSessionId(session.id),
+                &run_id,
+                "steer-001",
+                &conflicting_digest,
+                steer_revision,
+                steer_payload,
+            )
+            .await
+            .unwrap_err();
+        assert!(error
+            .chain()
+            .any(|cause| cause.is::<crate::session::MessageCommandConflict>()));
+    }
+
+    #[tokio::test]
+    async fn workspace_events_replay_from_sqlite_after_runtime_restart() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace_id = praxis_protocol::WorkspaceId("workspace-replay".to_owned());
+        let (session_id, first_sequence) = {
+            let manager =
+                SessionManager::new_for_workspace(root.path().to_path_buf(), workspace_id.clone());
+            let session = manager
+                .create_session(
+                    root.path().to_path_buf(),
+                    "Event replay".to_owned(),
+                    SessionType::User,
+                    GooseMode::Auto,
+                )
+                .await
+                .unwrap();
+            let session_id = DurableSessionId(session.id);
+            let storage = manager.storage();
+            let mut sequences = Vec::new();
+            for index in 1..=3 {
+                let event = storage
+                    .append_workspace_event(
+                        workspace_id.clone(),
+                        Some(session_id.clone()),
+                        WorkspaceEventData::AgentSessionUpdate(DurableAgentSessionUpdate {
+                            run_id: DurableRunId("run-event-replay".to_owned()),
+                            update: DurableAgentPayload {
+                                media_type: "application/json".to_owned(),
+                                body: serde_json::json!({"index": index}),
+                            },
+                        }),
+                    )
+                    .await
+                    .unwrap();
+                sequences.push(event.sequence);
+            }
+            assert_eq!(sequences[1].0, sequences[0].0 + 1);
+            assert_eq!(sequences[2].0, sequences[1].0 + 1);
+            (session_id, sequences[0])
+        };
+
+        let reopened =
+            SessionManager::new_for_workspace(root.path().to_path_buf(), workspace_id.clone());
+        let replay = reopened
+            .storage()
+            .get_workspace_events(&workspace_id, Some(first_sequence), 100)
+            .await
+            .unwrap();
+
+        assert_eq!(replay.len(), 2);
+        assert_eq!(replay[0].sequence.0, first_sequence.0 + 1);
+        assert_eq!(replay[1].sequence.0, first_sequence.0 + 2);
+        assert!(replay
+            .iter()
+            .all(|event| event.session_id.as_ref() == Some(&session_id)));
+    }
+
+    #[tokio::test]
+    async fn stop_command_is_atomic_idempotent_and_conflict_safe() {
+        let root = tempfile::tempdir().unwrap();
+        let manager = SessionManager::new(root.path().to_path_buf());
+        let session = manager
+            .create_session(
+                root.path().to_path_buf(),
+                "Stop command".to_owned(),
+                SessionType::User,
+                GooseMode::Auto,
+            )
+            .await
+            .unwrap();
+        let storage = manager.storage();
+        let session_id = DurableSessionId(session.id);
+        let run_id = DurableRunId("run-stop-command".to_owned());
+        storage
+            .create_run(&session.workspace_id, &session_id, &run_id)
+            .await
+            .unwrap();
+        storage
+            .transition_run(
+                &run_id,
+                DurableRunStatus::Queued,
+                DurableRunStatus::Running,
+                None,
+            )
+            .await
+            .unwrap();
+        let approval_id = DurableApprovalId("approval-stop-command".to_owned());
+        storage
+            .create_approval(
+                &DurableApprovalRequest {
+                    approval_id: approval_id.clone(),
+                    workspace_id: session.workspace_id.clone(),
+                    run_id: run_id.clone(),
+                    title: "Write file".to_owned(),
+                    description: "Allow the agent to write a file".to_owned(),
+                    requested_at: DurableUnixMillis(1),
+                    expires_at: None,
+                    version: 0,
+                },
+                "action-stop-command",
+            )
+            .await
+            .unwrap();
+        let event_count_before = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM workspace_events WHERE workspace_id = ?",
+        )
+        .bind(&session.workspace_id.0)
+        .fetch_one(storage.pool().await.unwrap())
+        .await
+        .unwrap();
+
+        let first = storage
+            .commit_run_stop(&session_id, &run_id, "user requested")
+            .await
+            .unwrap();
+        assert!(!first.already_committed);
+        assert_eq!(first.run.status, DurableRunStatus::Cancelled);
+        let event_count_after = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM workspace_events WHERE workspace_id = ?",
+        )
+        .bind(&session.workspace_id.0)
+        .fetch_one(storage.pool().await.unwrap())
+        .await
+        .unwrap();
+        assert_eq!(event_count_after, event_count_before + 2);
+        assert_eq!(
+            sqlx::query_scalar::<_, String>("SELECT status FROM approvals WHERE approval_id = ?",)
+                .bind(&approval_id.0)
+                .fetch_one(storage.pool().await.unwrap())
+                .await
+                .unwrap(),
+            "cancelled"
+        );
+
+        let replay = storage
+            .commit_run_stop(&session_id, &run_id, " user requested ")
+            .await
+            .unwrap();
+        assert!(replay.already_committed);
+        assert_eq!(replay.run, first.run);
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM workspace_events WHERE workspace_id = ?",
+            )
+            .bind(&session.workspace_id.0)
+            .fetch_one(storage.pool().await.unwrap())
+            .await
+            .unwrap(),
+            event_count_after
+        );
+
+        let error = storage
+            .commit_run_stop(&session_id, &run_id, "different reason")
+            .await
+            .unwrap_err();
+        assert!(error
+            .chain()
+            .any(|cause| cause.is::<crate::session::RunStopCommandConflict>()));
+        let cancelled_resolution = storage
+            .resolve_approval(&DurableResolveApprovalCommand {
+                command_id: DurableCommandId("approval_resolution_after_stop".to_owned()),
+                approval_id,
+                expected_version: 0,
+                device_id: DurableDeviceId("device-after-stop".to_owned()),
+                decision: DurableApprovalDecision::Approve,
+                responded_at: DurableUnixMillis(2),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            cancelled_resolution,
+            DurableResolveApprovalResult::Conflict(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn approval_resolution_ignores_legacy_policy_fields_and_replays_exactly() {
+        let root = tempfile::tempdir().unwrap();
+        let manager = SessionManager::new(root.path().to_path_buf());
+        let session = manager
+            .create_session(
+                root.path().to_path_buf(),
+                "Approval command".to_owned(),
+                SessionType::User,
+                GooseMode::Auto,
+            )
+            .await
+            .unwrap();
+        let storage = manager.storage();
+        let session_id = DurableSessionId(session.id);
+        let run_id = DurableRunId("run-approval-command".to_owned());
+        storage
+            .create_run(&session.workspace_id, &session_id, &run_id)
+            .await
+            .unwrap();
+        storage
+            .transition_run(
+                &run_id,
+                DurableRunStatus::Queued,
+                DurableRunStatus::Running,
+                None,
+            )
+            .await
+            .unwrap();
+        let approval_id = DurableApprovalId("approval-command".to_owned());
+        storage
+            .create_approval(
+                &DurableApprovalRequest {
+                    approval_id: approval_id.clone(),
+                    workspace_id: session.workspace_id.clone(),
+                    run_id,
+                    title: "Execute command".to_owned(),
+                    description: "Allow the agent to execute a command".to_owned(),
+                    requested_at: DurableUnixMillis(10),
+                    expires_at: None,
+                    version: 0,
+                },
+                "action-approval-command",
+            )
+            .await
+            .unwrap();
+        let command = DurableResolveApprovalCommand {
+            command_id: DurableCommandId("approval_resolution_command".to_owned()),
+            approval_id,
+            expected_version: 0,
+            device_id: DurableDeviceId("trusted-device".to_owned()),
+            decision: DurableApprovalDecision::Approve,
+            responded_at: DurableUnixMillis(11),
+        };
+
+        let accepted = storage.resolve_approval(&command).await.unwrap();
+        assert!(matches!(
+            accepted,
+            DurableResolveApprovalResult::Accepted(_)
+        ));
+        let event_count = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM workspace_events WHERE workspace_id = ?",
+        )
+        .bind(&session.workspace_id.0)
+        .fetch_one(storage.pool().await.unwrap())
+        .await
+        .unwrap();
+        let replay = storage.resolve_approval(&command).await.unwrap();
+        assert!(matches!(
+            replay,
+            DurableResolveApprovalResult::AlreadyResolved(_)
+        ));
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM workspace_events WHERE workspace_id = ?",
+            )
+            .bind(&session.workspace_id.0)
+            .fetch_one(storage.pool().await.unwrap())
+            .await
+            .unwrap(),
+            event_count
+        );
+
+        let conflicting = DurableResolveApprovalCommand {
+            decision: DurableApprovalDecision::Deny,
+            ..command
+        };
+        assert!(matches!(
+            storage.resolve_approval(&conflicting).await.unwrap(),
+            DurableResolveApprovalResult::Conflict(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn prompt_handoff_rejects_a_stale_conversation_revision_atomically() {
+        let root = tempfile::tempdir().unwrap();
+        let manager = SessionManager::new(root.path().to_path_buf());
+        let session = manager
+            .create_session(
+                root.path().to_path_buf(),
+                "Revision conflict".to_owned(),
+                SessionType::User,
+                GooseMode::Auto,
+            )
+            .await
+            .unwrap();
+        let storage = manager.storage();
+        let session_id = DurableSessionId(session.id.clone());
+        let stale_revision = storage.conversation_revision(&session_id).await.unwrap();
+        let context_payload = DurableAgentPayload {
+            media_type: "application/vnd.praxis.goose.message+json".to_owned(),
+            body: serde_json::json!({"id": "context-1", "content": "changed context"}),
+        };
+        storage
+            .append_workspace_event(
+                session.workspace_id.clone(),
+                Some(session_id.clone()),
+                WorkspaceEventData::AgentSessionUpdate(DurableAgentSessionUpdate {
+                    run_id: DurableRunId("context-run".to_owned()),
+                    update: context_payload,
+                }),
+            )
+            .await
+            .unwrap();
+
+        let run_id = DurableRunId(
+            crate::message_admission::stable_run_id(
+                &session.workspace_id.0,
+                &session.id,
+                "prompt-stale",
+            )
+            .unwrap(),
+        );
+        let payload = DurableAgentPayload {
+            media_type: "application/vnd.praxis.goose.message+json".to_owned(),
+            body: serde_json::json!({"id": "prompt-stale", "content": "do the work"}),
+        };
+        let error = storage
+            .commit_message_prompt_handoff(
+                &session_id,
+                &run_id,
+                "prompt-stale",
+                &"a".repeat(64),
+                stale_revision,
+                payload.clone(),
+            )
+            .await
+            .unwrap_err();
+        assert!(error
+            .chain()
+            .any(|cause| cause.is::<crate::session::ConversationRevisionConflict>()));
+        assert!(storage.get_run(&run_id).await.unwrap().is_none());
+
+        let current_revision = storage.conversation_revision(&session_id).await.unwrap();
+        let handoff = storage
+            .commit_message_prompt_handoff(
+                &session_id,
+                &run_id,
+                "prompt-stale",
+                &"a".repeat(64),
+                current_revision,
+                payload,
+            )
+            .await
+            .unwrap();
+        assert!(!handoff.already_committed);
+    }
+}

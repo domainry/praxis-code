@@ -46,8 +46,8 @@ impl AcpConnection {
         cx: &ConnectionTo<Client>,
         mut args: NewSessionRequest,
     ) -> Result<NewSessionResponse, agent_client_protocol::Error> {
-        if self.conversation_guard.is_some() {
-            validate_guarded_runtime_session_request(&args)?;
+        if self.is_managed_runtime() {
+            validate_managed_runtime_session_request(&args)?;
         }
         // When the host imposes a working directory (e.g. roaming, where the
         // connector's absolute path is meaningless on this machine), ignore the
@@ -160,7 +160,7 @@ impl AcpConnection {
 
         let goose_extensions = meta_goose_extensions(args.meta.as_ref())?;
         let recipe_extensions = rendered.as_ref().and_then(|r| r.extensions.as_deref());
-        let extension_data = if self.conversation_guard.is_some() {
+        let extension_data = if self.is_managed_runtime() {
             enabled_extensions_data(
                 session,
                 selected_builtin_extensions(config, &self.builtin_selection),
@@ -247,7 +247,7 @@ impl AcpConnection {
         extension_results: &[ExtensionLoadResult],
         effort_support: &ThinkingEffortSupport,
     ) -> Result<NewSessionResponse, agent_client_protocol::Error> {
-        if self.conversation_guard.is_some() {
+        if self.is_managed_runtime() {
             return Ok(NewSessionResponse::new(SessionId::new(session.id.clone()))
                 .meta(super::session_response_meta(session, extension_results)));
         }
@@ -265,12 +265,12 @@ impl AcpConnection {
     }
 }
 
-fn validate_guarded_runtime_session_request(
+fn validate_managed_runtime_session_request(
     args: &NewSessionRequest,
 ) -> Result<(), agent_client_protocol::Error> {
     if !args.mcp_servers.is_empty() {
         return Err(agent_client_protocol::Error::invalid_params()
-            .data("Domainry Runtime MCP servers are fixed by the Environment"));
+            .data("Praxis Runtime MCP servers are fixed by the Workspace policy"));
     }
     if let Some(meta) = args.meta.as_ref() {
         if let Some(key) = meta
@@ -278,7 +278,7 @@ fn validate_guarded_runtime_session_request(
             .find(|key| !matches!(key.as_str(), "client" | "sessionTitle" | "tags"))
         {
             return Err(agent_client_protocol::Error::invalid_params().data(format!(
-                "Domainry Runtime does not accept client-owned session metadata: {key}"
+                "Praxis Runtime does not accept client-owned session metadata: {key}"
             )));
         }
     }

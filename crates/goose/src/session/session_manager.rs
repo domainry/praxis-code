@@ -36,7 +36,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
 pub use super::model::{Session, SessionType, LOCAL_WORKSPACE_ID};
-pub use super::repository::{SessionStorage, DB_NAME, SESSIONS_FOLDER, WORKSPACE_ID_ENV};
+pub use super::repository::{SessionStorage, DB_NAME, SESSIONS_FOLDER};
 const MILLISECOND_TIMESTAMP_THRESHOLD: i64 = 10_000_000_000;
 const SESSION_COUNT_BATCH_SIZE: usize = 900;
 
@@ -349,7 +349,7 @@ impl SessionManager {
 
     pub fn new_for_workspace(
         data_dir: PathBuf,
-        workspace_id: domainry_code_protocol::WorkspaceId,
+        workspace_id: praxis_protocol::WorkspaceId,
     ) -> Self {
         Self {
             storage: Arc::new(SessionStorage::new_for_workspace(data_dir, workspace_id)),
@@ -847,7 +847,7 @@ impl sqlx::FromRow<'_, sqlx::sqlite::SqliteRow> for Session {
 
         Ok(Session {
             id: row.try_get("id")?,
-            workspace_id: domainry_code_protocol::WorkspaceId(row.try_get("workspace_id")?),
+            workspace_id: praxis_protocol::WorkspaceId(row.try_get("workspace_id")?),
             working_dir: PathBuf::from(row.try_get::<String, _>("working_dir")?),
             name,
             user_set_name,
@@ -913,7 +913,6 @@ async fn insert_usage_ledger_row(
 ) -> Result<()> {
     let cost_source = usage.cost_source.map(|cs| match cs {
         CostSource::ProviderReported => "provider_reported",
-        CostSource::Estimated => "estimated",
     });
 
     sqlx::query(
@@ -4502,7 +4501,7 @@ mod tests {
             output_tokens: Some(output),
             total_tokens: Some(input + output),
             cost: Some(cost),
-            cost_source: Some(CostSource::Estimated),
+            cost_source: Some(CostSource::ProviderReported),
             is_compaction,
             ..Default::default()
         }

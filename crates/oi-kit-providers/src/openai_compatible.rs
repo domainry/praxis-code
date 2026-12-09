@@ -1,4 +1,4 @@
-use crate::conversation::token_usage::{CostSource, ProviderUsage};
+use crate::conversation::token_usage::ProviderUsage;
 use crate::http_status::read_json_response;
 use crate::images::ImageFormat;
 use anyhow::Error;
@@ -143,7 +143,7 @@ impl OpenAiCompatibleProvider {
             usage.request_id = request_id;
             record_response_metadata(&mut usage, &json);
             if let Some(cost) = get_cost(usage_json) {
-                usage = usage.with_cost(cost, CostSource::ProviderReported);
+                usage = usage.with_provider_reported_cost(cost);
             }
             log.write(
                 &serde_json::to_value(&message).unwrap_or_default(),

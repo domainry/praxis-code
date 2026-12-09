@@ -1,7 +1,7 @@
 use super::durable::WorkspaceEventHub;
 use super::model::LOCAL_WORKSPACE_ID;
 use crate::action_required_manager::ActionRequiredManager;
-use anyhow::Result;
+use anyhow::{ensure, Result};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::{Pool, Row, Sqlite};
 use std::fs;
@@ -10,33 +10,24 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 pub const SESSIONS_FOLDER: &str = "sessions";
-pub const DB_NAME: &str = "domainry-code.db";
-pub const WORKSPACE_ID_ENV: &str = "DOMAINRY_WORKSPACE_ID";
+pub const DB_NAME: &str = "praxis-code.db";
 
 pub struct SessionStorage {
     pub(super) pool: tokio::sync::OnceCell<Pool<Sqlite>>,
     pub(super) session_dir: PathBuf,
-    pub(super) workspace_id: domainry_code_protocol::WorkspaceId,
+    pub(super) workspace_id: praxis_protocol::WorkspaceId,
     pub(super) action_required: Arc<ActionRequiredManager>,
     pub(super) event_hub: Arc<WorkspaceEventHub>,
     pub(super) quiescing: AtomicBool,
 }
 
 impl SessionStorage {
-    pub fn workspace_id(&self) -> &domainry_code_protocol::WorkspaceId {
+    pub fn workspace_id(&self) -> &praxis_protocol::WorkspaceId {
         &self.workspace_id
     }
 
-    fn create_pool(path: &Path, pool_options: SqlitePoolOptions) -> Pool<Sqlite> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).expect("Failed to create session database directory");
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
-                    .expect("Failed to secure session database directory");
-            }
-        }
+    fn create_pool(path: &Path, pool_options: SqlitePoolOptions) -> Result<Pool<Sqlite>> {
+        secure_sqlite_file(path)?;
 
         let options = SqliteConnectOptions::new()
             .filename(path)
@@ -45,20 +36,19 @@ impl SessionStorage {
             .busy_timeout(std::time::Duration::from_secs(30))
             .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal);
 
-        pool_options.connect_lazy_with(options)
+        Ok(pool_options.connect_lazy_with(options))
     }
 
     pub fn new(data_dir: PathBuf) -> Self {
-        let workspace_id = std::env::var(WORKSPACE_ID_ENV)
-            .ok()
-            .filter(|value| !value.trim().is_empty())
-            .unwrap_or_else(|| LOCAL_WORKSPACE_ID.to_string());
-        Self::new_for_workspace(data_dir, domainry_code_protocol::WorkspaceId(workspace_id))
+        Self::new_for_workspace(
+            data_dir,
+            praxis_protocol::WorkspaceId(LOCAL_WORKSPACE_ID.to_string()),
+        )
     }
 
     pub fn new_for_workspace(
         data_dir: PathBuf,
-        workspace_id: domainry_code_protocol::WorkspaceId,
+        workspace_id: praxis_protocol::WorkspaceId,
     ) -> Self {
         let session_dir = data_dir.join(SESSIONS_FOLDER);
         Self {
@@ -76,10 +66,10 @@ impl SessionStorage {
             .get_or_try_init(|| async {
                 let db_path = self.session_dir.join(DB_NAME);
                 let bootstrap =
-                    Self::create_pool(&db_path, SqlitePoolOptions::new().max_connections(1));
+                    Self::create_pool(&db_path, SqlitePoolOptions::new().max_connections(1))?;
                 super::schema::create(&bootstrap).await?;
                 bootstrap.close().await;
-                Ok::<_, anyhow::Error>(Self::create_pool(&db_path, SqlitePoolOptions::new()))
+                Self::create_pool(&db_path, SqlitePoolOptions::new())
             })
             .await
     }
@@ -163,6 +153,110 @@ impl SessionStorage {
             "Workspace Session is already bound to another external Agent Session"
         );
         tx.commit().await?;
+        Ok(())
+    }
+}
+
+fn secure_sqlite_file(path: &Path) -> Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("session database path has no parent directory"))?;
+
+    match fs::symlink_metadata(parent) {
+        Ok(metadata) => {
+            ensure!(
+                metadata.is_dir() && !metadata.file_type().is_symlink(),
+                "session database directory is not a private directory"
+            );
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                let mut builder = fs::DirBuilder::new();
+                builder.recursive(true).mode(0o700).create(parent)?;
+            }
+            #[cfg(not(unix))]
+            fs::create_dir_all(parent)?;
+        }
+        Err(error) => return Err(error.into()),
+    }
+
+    let directory_metadata = fs::symlink_metadata(parent)?;
+    ensure!(
+        directory_metadata.is_dir() && !directory_metadata.file_type().is_symlink(),
+        "session database directory is not a private directory"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+
+        ensure!(
+            directory_metadata.permissions().mode() & 0o077 == 0,
+            "session database directory permissions are too broad"
+        );
+
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)?;
+        let metadata = file.metadata()?;
+        ensure!(metadata.is_file(), "session database is not a regular file");
+        ensure!(
+            metadata.nlink() == 1,
+            "session database has multiple hard links"
+        );
+        ensure!(
+            metadata.permissions().mode() & 0o077 == 0,
+            "session database permissions are too broad"
+        );
+    }
+
+    #[cfg(not(unix))]
+    {
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .open(path)?;
+        ensure!(
+            file.metadata()?.is_file(),
+            "session database is not a regular file"
+        );
+    }
+
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::secure_sqlite_file;
+    use anyhow::Result;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn secure_sqlite_file_rejects_aliases_and_broad_permissions() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700))?;
+        let database = root.path().join("sessions").join("praxis-code.db");
+
+        secure_sqlite_file(&database)?;
+        let metadata = fs::metadata(&database)?;
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+
+        let alias = root.path().join("database-alias");
+        fs::hard_link(&database, &alias)?;
+        assert!(secure_sqlite_file(&database).is_err());
+        fs::remove_file(alias)?;
+
+        fs::set_permissions(&database, fs::Permissions::from_mode(0o640))?;
+        assert!(secure_sqlite_file(&database).is_err());
+
         Ok(())
     }
 }

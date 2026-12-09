@@ -1,7 +1,7 @@
 use crate::canonical::maybe_get_canonical_model;
 use crate::canonical::ThinkingMode;
 use crate::conversation::message::{Message, MessageContentBlock};
-use crate::conversation::token_usage::{CostSource, ProviderUsage, Usage};
+use crate::conversation::token_usage::{ProviderUsage, Usage};
 use crate::documents::{
     convert_document, document_media_type_is_supported, unsupported_document_text, DocumentFormat,
     ASSISTANT_ROLE_REASON, UNSUPPORTED_MEDIA_TYPE_REASON,
@@ -797,7 +797,7 @@ fn provider_usage_with_cost(
 ) -> ProviderUsage {
     let provider_usage = ProviderUsage::new(model, usage);
     match super::openai::get_cost(data).or(fallback_cost) {
-        Some(cost) => provider_usage.with_cost(cost, CostSource::ProviderReported),
+        Some(cost) => provider_usage.with_provider_reported_cost(cost),
         None => provider_usage,
     }
 }
@@ -1504,6 +1504,7 @@ mod document_tests {
 mod tests {
     use super::*;
     use crate::conversation::message::{Message, MessageContent};
+    use crate::conversation::token_usage::CostSource;
     use crate::formats::test_support::first_content_window;
     use crate::model::ModelConfig;
     use rmcp::object;

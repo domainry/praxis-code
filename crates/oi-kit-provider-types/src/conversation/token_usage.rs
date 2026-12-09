@@ -31,7 +31,6 @@ pub struct ProviderUsage {
 #[serde(rename_all = "snake_case")]
 pub enum CostSource {
     ProviderReported,
-    Estimated,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -74,9 +73,9 @@ impl ProviderUsage {
         self
     }
 
-    pub fn with_cost(mut self, cost: f64, source: CostSource) -> Self {
+    pub fn with_provider_reported_cost(mut self, cost: f64) -> Self {
         self.cost = Some(cost);
-        self.cost_source = Some(source);
+        self.cost_source = Some(CostSource::ProviderReported);
         self
     }
 

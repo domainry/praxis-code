@@ -17,14 +17,15 @@ use oi_kit_agent::operation::{ConversationEffect, Emitter, MachineEffect, RunSta
 
 use super::ops_auto_effort::current_turn_effort;
 
-fn contains_tool_confirmation_request(message: &Message) -> bool {
-    message.content.iter().any(|content| {
-        matches!(
-            content,
-            MessageContent::ActionRequired(action)
-                if matches!(&action.data, ActionRequiredData::ToolConfirmation { .. })
-        )
-    })
+fn publish_tool_confirmation_after_persistence(message: &Message) -> bool {
+    message.metadata.inference.is_none()
+        && message.content.iter().any(|content| {
+            matches!(
+                content,
+                MessageContent::ActionRequired(action)
+                    if matches!(&action.data, ActionRequiredData::ToolConfirmation { .. })
+            )
+        })
 }
 impl MachineSession for Session {
     fn id(&self) -> &str {
@@ -67,7 +68,7 @@ impl EffectHandler<Session, GooseEffect> for SessionManager {
             effect.ensure_message_ids();
         }
         let compaction = usage::is_compaction(session, effects);
-        usage::enrich(session, effects, compaction);
+        usage::enrich(effects, compaction);
 
         for effect in effects.iter_mut() {
             match effect {
@@ -145,7 +146,7 @@ impl EffectHandler<Session, GooseEffect> for SessionManager {
         for (index, effect) in effects.iter().enumerate() {
             match effect {
                 GooseEffect::Conversation(ConversationEffect::AppendMessage(message)) => {
-                    if contains_tool_confirmation_request(message) {
+                    if publish_tool_confirmation_after_persistence(message) {
                         // Responses can arrive immediately, so publish only after the persistence pass.
                         emit.emit(AgentEvent::Message(message.clone()));
                     }
@@ -340,8 +341,36 @@ pub(crate) async fn run(
 mod tests {
     use super::*;
     use crate::config::GooseMode;
-    use crate::conversation::message::Message;
+    use crate::conversation::message::{InferenceMetadata, Message};
     use crate::session::session_manager::SessionType;
+
+    fn confirmation_request() -> Message {
+        Message::assistant().with_action_required(
+            "request",
+            "shell".to_string(),
+            Default::default(),
+            None,
+        )
+    }
+
+    #[test]
+    fn local_confirmation_is_published_after_persistence() {
+        assert!(publish_tool_confirmation_after_persistence(
+            &confirmation_request()
+        ));
+    }
+
+    #[test]
+    fn provider_confirmation_is_not_published_twice() {
+        let message = confirmation_request().with_inference(InferenceMetadata {
+            provider: "external-agent".to_string(),
+            requested_model: "current".to_string(),
+            resolved_model: None,
+            provider_session_id: Some("provider-session".to_string()),
+        });
+
+        assert!(!publish_tool_confirmation_after_persistence(&message));
+    }
 
     #[tokio::test]
     async fn live_replacement_preserves_concurrent_transcript_and_hidden_handoff() {

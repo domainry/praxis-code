@@ -1,6 +1,6 @@
 use crate::base::ThinkingPreservationFormat;
 use crate::conversation::message::{Message, MessageContentBlock, ProviderMetadata};
-use crate::conversation::token_usage::{CostSource, ProviderUsage, Usage};
+use crate::conversation::token_usage::{ProviderUsage, Usage};
 use crate::documents::{
     convert_document, document_media_type_is_supported, unsupported_document_text, DocumentFormat,
     ASSISTANT_ROLE_REASON, UNSUPPORTED_MEDIA_TYPE_REASON,
@@ -1055,7 +1055,7 @@ fn extract_usage_with_output_tokens(
             chunk.model.as_deref().or(fallback_model).map(|model| {
                 let usage = ProviderUsage::new(model.to_string(), get_usage(u));
                 match get_cost(u) {
-                    Some(cost) => usage.with_cost(cost, CostSource::ProviderReported),
+                    Some(cost) => usage.with_provider_reported_cost(cost),
                     None => usage,
                 }
             })

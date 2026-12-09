@@ -1,6 +1,6 @@
 use axum::{
     extract::{Request, State},
-    http::StatusCode,
+    http::{HeaderMap, HeaderName, StatusCode},
     middleware::Next,
     response::Response,
 };
@@ -10,12 +10,23 @@ use sha2::Sha256;
 use subtle::ConstantTimeEq;
 
 const TEMPORARY_TOKEN_VERSION: &str = "v1";
-const TEMPORARY_TOKEN_CONTEXT: &str = "domainry-runtime-access";
-const ACTIVITY_TOKEN_CONTEXT: &str = "domainry-runtime-activity";
-const CONTROL_TOKEN_CONTEXT: &str = "domainry-runtime-control";
+const TEMPORARY_TOKEN_CONTEXT: &str = "praxis-runtime-access-v1";
+const ACTIVITY_TOKEN_CONTEXT: &str = "praxis-runtime-activity-v1";
+const CONTROL_TOKEN_CONTEXT: &str = "praxis-runtime-control-v1";
 
-#[derive(Debug, Clone, Copy)]
-pub struct ApprovalTrust(pub bool);
+fn unique_header<'a>(
+    headers: &'a HeaderMap,
+    name: &'static HeaderName,
+) -> Result<Option<&'a str>, ()> {
+    let mut values = headers.get_all(name).iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(());
+    }
+    value.to_str().map(Some).map_err(|_| ())
+}
 
 pub fn token_matches(candidate: Option<&str>, expected: &str) -> bool {
     candidate
@@ -62,10 +73,9 @@ pub async fn check_activity_token(
     request: Request,
     next: Next,
 ) -> Result<Response, StatusCode> {
-    let token = request
-        .headers()
-        .get("X-Domainry-Activity-Token")
-        .and_then(|value| value.to_str().ok());
+    static ACTIVITY_TOKEN_HEADER: HeaderName = HeaderName::from_static("x-praxis-activity-token");
+    let token = unique_header(request.headers(), &ACTIVITY_TOKEN_HEADER)
+        .map_err(|_| StatusCode::UNAUTHORIZED)?;
     if token.is_some_and(|token| temporary_token_matches(token, &state, ACTIVITY_TOKEN_CONTEXT)) {
         Ok(next.run(request).await)
     } else {
@@ -78,33 +88,41 @@ pub async fn check_acp_token(
     request: Request,
     next: Next,
 ) -> Result<Response, StatusCode> {
-    let header_token = request
-        .headers()
-        .get("X-Secret-Key")
-        .and_then(|value| value.to_str().ok());
+    static SECRET_KEY_HEADER: HeaderName = HeaderName::from_static("x-secret-key");
+    let header_token = unique_header(request.headers(), &SECRET_KEY_HEADER)
+        .map_err(|_| StatusCode::UNAUTHORIZED)?;
 
-    let query_token = request.uri().query().and_then(|query| {
-        url::form_urlencoded::parse(query.as_bytes())
-            .find(|(key, _)| key == "token")
-            .map(|(_, value)| value.into_owned())
-    });
+    let query_tokens = request
+        .uri()
+        .query()
+        .into_iter()
+        .flat_map(|query| url::form_urlencoded::parse(query.as_bytes()))
+        .filter_map(|(key, value)| (key == "token").then(|| value.into_owned()))
+        .collect::<Vec<_>>();
+    let query_token = match query_tokens.as_slice() {
+        [] => None,
+        [token] => Some(token.as_str()),
+        _ => return Err(StatusCode::UNAUTHORIZED),
+    };
+    if header_token.is_some() && query_token.is_some() {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
 
-    if token_matches(header_token, &state) || token_matches(query_token.as_deref(), &state) {
+    if token_matches(header_token.or(query_token), &state) {
         Ok(next.run(request).await)
     } else {
         Err(StatusCode::UNAUTHORIZED)
     }
 }
 
-pub async fn check_domainry_token(
+pub async fn check_praxis_token(
     State(state): State<String>,
     request: Request,
     next: Next,
 ) -> Result<Response, StatusCode> {
-    let header_token = request
-        .headers()
-        .get("X-Secret-Key")
-        .and_then(|value| value.to_str().ok());
+    static SECRET_KEY_HEADER: HeaderName = HeaderName::from_static("x-secret-key");
+    let header_token = unique_header(request.headers(), &SECRET_KEY_HEADER)
+        .map_err(|_| StatusCode::UNAUTHORIZED)?;
 
     if token_matches(header_token, &state) {
         Ok(next.run(request).await)
@@ -113,28 +131,17 @@ pub async fn check_domainry_token(
     }
 }
 
-pub async fn check_approval_token(
+pub async fn check_control_token(
     State(state): State<String>,
-    mut request: Request,
+    request: Request,
     next: Next,
 ) -> Result<Response, StatusCode> {
-    let control_token = request
-        .headers()
-        .get("X-Domainry-Control-Token")
-        .and_then(|value| value.to_str().ok());
-    let trusted_control = control_token
-        .is_some_and(|token| temporary_token_matches(token, &state, CONTROL_TOKEN_CONTEXT));
-    if trusted_control {
-        request.extensions_mut().insert(ApprovalTrust(true));
-        return Ok(next.run(request).await);
-    }
-
-    let header_token = request
-        .headers()
-        .get("X-Secret-Key")
-        .and_then(|value| value.to_str().ok());
-    if token_matches(header_token, &state) {
-        request.extensions_mut().insert(ApprovalTrust(false));
+    static CONTROL_TOKEN_HEADER: HeaderName = HeaderName::from_static("x-praxis-control-token");
+    let control_token = unique_header(request.headers(), &CONTROL_TOKEN_HEADER)
+        .map_err(|_| StatusCode::UNAUTHORIZED)?;
+    if control_token
+        .is_some_and(|token| temporary_token_matches(token, &state, CONTROL_TOKEN_CONTEXT))
+    {
         Ok(next.run(request).await)
     } else {
         Err(StatusCode::UNAUTHORIZED)

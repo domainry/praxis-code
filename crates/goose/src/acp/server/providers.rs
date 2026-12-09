@@ -1217,18 +1217,16 @@ impl AcpConnection {
         use oi_kit_providers::model::ModelConfig;
 
         let config_info =
-            crate::providers::canonical_cost::configured_model_info(&req.provider, &req.model);
+            crate::providers::model_pricing::configured_model_info(&req.provider, &req.model);
         // Config-declared prices carry the config's currency; without them the
         // response reports registry rates, which are USD.
-        let currency = crate::providers::canonical_cost::display_currency(config_info.as_ref());
+        let currency = crate::providers::model_pricing::display_currency(config_info.as_ref());
         let model_info =
             crate::providers::canonical::maybe_get_canonical_model(&req.provider, &req.model)
                 .map(|canonical_model| {
-                    let pricing = crate::providers::canonical_cost::resolve_pricing(
-                        &req.provider,
-                        &req.model,
-                    )
-                    .unwrap_or_else(|| canonical_model.cost.clone());
+                    let pricing =
+                        crate::providers::model_pricing::resolve_pricing(&req.provider, &req.model)
+                            .unwrap_or_else(|| canonical_model.cost.clone());
                     CanonicalModelInfoDto {
                         provider: req.provider.clone(),
                         model: req.model.clone(),
@@ -1245,7 +1243,7 @@ impl AcpConnection {
                     }
                 })
                 .or_else(|| {
-                    crate::providers::canonical_cost::resolve_pricing(&req.provider, &req.model)
+                    crate::providers::model_pricing::resolve_pricing(&req.provider, &req.model)
                         .and_then(|pricing| {
                             config_info.map(|info| CanonicalModelInfoDto {
                                 provider: req.provider.clone(),

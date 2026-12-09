@@ -20,7 +20,10 @@ pub use diagnostics::{
     DiagnosticsLevel, DiagnosticsLogs, DiagnosticsPrompt, DiagnosticsReport,
     DiagnosticsScheduledRecipe, DiagnosticsTextFile, SystemInfo,
 };
-pub use durable::{ApprovalTarget, DurableRunRecord, WorkspaceEventHub};
+pub use durable::{
+    ApprovalTarget, ConversationRevisionConflict, DurableMessageHandoff, DurableRunRecord,
+    DurableStopHandoff, MessageCommandConflict, RunStopCommandConflict, WorkspaceEventHub,
+};
 pub use export_html::export_session_to_html;
 pub use export_markdown::{
     export_session_to_markdown, message_to_markdown, user_projected_message_to_markdown,
@@ -28,7 +31,6 @@ pub use export_markdown::{
 pub use extension_data::{
     EnabledExtensionsState, ExtensionData, ExtensionState, GoalState, TodoState,
 };
-pub(crate) use repository::SessionStorage;
 pub use session_manager::{
     Session, SessionInsights, SessionManager, SessionNameUpdate, SessionType, SessionUpdateBuilder,
 };

@@ -1,8 +1,8 @@
 {
-  "name": "domainry-code-runtime-agents",
+  "name": "praxis-code-runtime-agents",
   "version": "1.0.0",
   "private": true,
-  "description": "Version-locked external Coding Agent CLIs and ACP adapters for the Domainry Workspace Runtime",
+  "description": "Version-locked external Coding Agent CLIs and ACP adapters for the Praxis Runtime",
   "dependencies": {
     "@agentclientprotocol/codex-acp": "2.13.0"
   }

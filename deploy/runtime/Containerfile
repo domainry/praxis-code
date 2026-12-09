@@ -14,7 +14,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 ENV RUSTUP_TOOLCHAIN=1.99.1
-WORKDIR /build/domainry-code
+WORKDIR /build/praxis-code
 COPY . .
 
 RUN cargo build \
@@ -26,7 +26,7 @@ RUN cargo build \
 
 FROM node:22.22.0-bookworm-slim@sha256:dd9d21971ec4395903fa6143c2b9267d048ae01ca6d3ea96f16cb30df6187d94 AS coding-agents
 
-WORKDIR /opt/domainry-coding-agents
+WORKDIR /opt/praxis-coding-agents
 COPY deploy/runtime/package.json deploy/runtime/package-lock.json ./
 COPY deploy/runtime/verify-coding-agents.mjs ./
 
@@ -36,7 +36,7 @@ RUN npm ci --omit=dev --no-audit --no-fund \
 
 FROM node:22.22.0-bookworm-slim@sha256:dd9d21971ec4395903fa6143c2b9267d048ae01ca6d3ea96f16cb30df6187d94
 
-ARG DOMAINRY_CODE_VERSION=dev
+ARG PRAXIS_CODE_VERSION=dev
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
@@ -48,20 +48,26 @@ RUN apt-get update \
         libgomp1 \
         libssl3 \
     && rm -rf /var/lib/apt/lists/* \
-    && useradd --create-home --uid 10001 --shell /usr/sbin/nologin domainry
+    && useradd --create-home --uid 10001 --shell /usr/sbin/nologin praxis
 
-COPY --from=builder /build/domainry-code/target/release/goose /usr/local/bin/goose
-COPY --from=coding-agents /opt/domainry-coding-agents /opt/domainry-coding-agents
+COPY --from=builder /build/praxis-code/target/release/goose /usr/local/bin/goose
+COPY --from=coding-agents /opt/praxis-coding-agents /opt/praxis-coding-agents
+COPY deploy/runtime/codex-requirements.toml /etc/codex/requirements.toml
+RUN ln -s /usr/local/bin/goose /usr/local/bin/xdg-open \
+    && chown root:root /etc/codex/requirements.toml \
+    && chmod 0444 /etc/codex/requirements.toml \
+    && install -d -o 10001 -g 10001 -m 0700 /workspaces \
+    && install -d -o 10001 -g 10001 -m 0700 /run/praxis-runtime/coding-agents
 
-ENV PATH=/opt/domainry-coding-agents/node_modules/.bin:$PATH \
-    HOME=/home/domainry \
-    GOOSE_PATH_ROOT=/workspace/.domainry \
-    XDG_CONFIG_HOME=/workspace/.domainry/config \
-    XDG_DATA_HOME=/workspace/.domainry/data \
-    DOMAINRY_CODE_VERSION=${DOMAINRY_CODE_VERSION}
+ENV PATH=/opt/praxis-coding-agents/node_modules/.bin:$PATH \
+    HOME=/home/praxis \
+    GOOSE_PATH_ROOT=/tmp/praxis \
+    XDG_CONFIG_HOME=/tmp/praxis/config \
+    XDG_DATA_HOME=/tmp/praxis/data \
+    PRAXIS_CODE_VERSION=${PRAXIS_CODE_VERSION}
 
 USER 10001:10001
-WORKDIR /workspace
+WORKDIR /workspaces
 EXPOSE 3000
 
 HEALTHCHECK --interval=10s --timeout=2s --start-period=20s --retries=3 \
@@ -69,10 +75,10 @@ HEALTHCHECK --interval=10s --timeout=2s --start-period=20s --retries=3 \
 
 ENTRYPOINT ["/usr/local/bin/goose", "runtime"]
 
-LABEL org.opencontainers.image.title="domainry-code-runtime" \
-      org.opencontainers.image.description="Domainry Workspace Runtime with Goose and ACP" \
-      org.opencontainers.image.version="${DOMAINRY_CODE_VERSION}" \
-      io.domainry.runtime.workspace-path="/workspace" \
-      io.domainry.runtime.service-port="3000" \
-      io.domainry.runtime.coding-agent-providers="codex-acp" \
-      io.domainry.runtime.coding-agent-lock="/opt/domainry-coding-agents/package-lock.json"
+LABEL org.opencontainers.image.title="praxis-code-runtime" \
+      org.opencontainers.image.description="Praxis per-user multi-Workspace Runtime with Goose and ACP" \
+      org.opencontainers.image.version="${PRAXIS_CODE_VERSION}" \
+      io.praxis.runtime.workspaces-path="/workspaces" \
+      io.praxis.runtime.service-port="3000" \
+      io.praxis.runtime.coding-agent-providers="codex-acp" \
+      io.praxis.runtime.coding-agent-lock="/opt/praxis-coding-agents/package-lock.json"

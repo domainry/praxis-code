@@ -18,7 +18,8 @@ use tokio::process::Command;
 use tokio::sync::oneshot;
 
 use super::base::{
-    ConfigKey, MessageStream, PermissionRouting, Provider, ProviderDef, ProviderMetadata,
+    ConfigKey, MessageStream, PermissionRouting, Provider, ProviderDef, ProviderExecutionRoute,
+    ProviderMetadata,
 };
 use super::utils::filter_extensions_from_system_prompt;
 use crate::config::paths::Paths;
@@ -647,7 +648,7 @@ impl oi_kit_providers::base::ProviderDescriptor for ClaudeCodeProvider {
 impl ProviderDef for ClaudeCodeProvider {
     type Provider = Self;
     const SESSION_BOUND: bool = true;
-    const RUNS_OWN_TOOL_LOOP: bool = true;
+    const EXECUTION_ROUTE: ProviderExecutionRoute = ProviderExecutionRoute::ExternalAgent;
 
     fn from_env(
         extensions: Vec<ExtensionConfig>,

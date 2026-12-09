@@ -8,13 +8,13 @@ use agent_client_protocol::schema::v1::{
 };
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::{on_receive_request, Agent as SacpAgent, ByteStreams};
-use domainry_code_protocol::{CodingAgentAuthenticationDecision, CodingAgentAuthenticationState};
 use goose::acp::{
     AcpAuthentication, AcpProvider, AcpProviderConfig, CodingAgentAuthenticationManager,
 };
 use goose::config::GooseMode;
 use goose::providers::base::Provider;
 use oi_kit_providers::thinking::ThinkingEffortSupport;
+use praxis_protocol::{CodingAgentAuthenticationDecision, CodingAgentAuthenticationState};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;

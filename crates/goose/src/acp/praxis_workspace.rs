@@ -1,13 +1,11 @@
 use anyhow::{anyhow, Result};
-use domainry_code_protocol::{
+use praxis_protocol::{
     WorkspaceGitChange, WorkspaceGitStatus, WorkspacePullRequest, WorkspacePullRequestStatus,
 };
 use serde::Deserialize;
 use tokio::process::Command;
 
 const MAX_OBSERVED_CHANGES: usize = 2000;
-const MAX_ERROR_BYTES: usize = 64 * 1024;
-
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct GithubPullRequest {
@@ -20,8 +18,14 @@ struct GithubPullRequest {
     base_ref_name: String,
 }
 
-pub(crate) async fn collect_workspace_git_status() -> Result<WorkspaceGitStatus> {
-    let status = git(&["status", "--porcelain=v1", "-b", "--untracked-files=all"]).await?;
+pub(crate) async fn collect_workspace_git_status(
+    workspace_path: &std::path::Path,
+) -> Result<WorkspaceGitStatus> {
+    let status = git(
+        workspace_path,
+        &["status", "--porcelain=v1", "-b", "--untracked-files=all"],
+    )
+    .await?;
     if !status.status.success() {
         return Err(git_error(&status.stderr));
     }
@@ -42,8 +46,10 @@ pub(crate) async fn collect_workspace_git_status() -> Result<WorkspaceGitStatus>
             })
         })
         .collect();
-    let head = optional_git_value(&["rev-parse", "--verify", "HEAD"]).await?;
-    let remote_url = optional_git_value(&["remote", "get-url", "origin"]).await?;
+    let head = optional_git_value(workspace_path, &["rev-parse", "--verify", "HEAD"]).await?;
+    let remote_url = optional_git_value(workspace_path, &["remote", "get-url", "origin"])
+        .await?
+        .and_then(|value| public_remote_url(&value));
     Ok(WorkspaceGitStatus {
         branch,
         head,
@@ -52,7 +58,9 @@ pub(crate) async fn collect_workspace_git_status() -> Result<WorkspaceGitStatus>
     })
 }
 
-pub(crate) async fn collect_workspace_pull_request_status() -> Result<WorkspacePullRequestStatus> {
+pub(crate) async fn collect_workspace_pull_request_status(
+    workspace_path: &std::path::Path,
+) -> Result<WorkspacePullRequestStatus> {
     let output = tokio::time::timeout(
         std::time::Duration::from_secs(15),
         Command::new("gh")
@@ -62,22 +70,17 @@ pub(crate) async fn collect_workspace_pull_request_status() -> Result<WorkspaceP
                 "--json",
                 "number,title,state,url,isDraft,headRefName,baseRefName",
             ])
-            .current_dir(domainry_code_protocol::RUNTIME_WORKSPACE_PATH)
+            .current_dir(workspace_path)
             .kill_on_drop(true)
             .output(),
     )
     .await
     .map_err(|_| anyhow!("pull request lookup timed out"))??;
     if !output.status.success() {
-        let message = bounded_error(&output.stderr);
         return Ok(WorkspacePullRequestStatus {
             provider: "github".to_string(),
             pull_request: None,
-            message: Some(if message.trim().is_empty() {
-                "Current branch has no GitHub pull request".to_string()
-            } else {
-                message.trim().to_string()
-            }),
+            message: Some("No accessible GitHub pull request was observed".to_string()),
         });
     }
     let pull_request: GithubPullRequest = serde_json::from_slice(&output.stdout)?;
@@ -96,18 +99,21 @@ pub(crate) async fn collect_workspace_pull_request_status() -> Result<WorkspaceP
     })
 }
 
-async fn git(arguments: &[&str]) -> Result<std::process::Output> {
+async fn git(workspace_path: &std::path::Path, arguments: &[&str]) -> Result<std::process::Output> {
     Ok(Command::new("git")
         .arg("-C")
-        .arg(domainry_code_protocol::RUNTIME_WORKSPACE_PATH)
+        .arg(workspace_path)
         .args(arguments)
         .kill_on_drop(true)
         .output()
         .await?)
 }
 
-async fn optional_git_value(arguments: &[&str]) -> Result<Option<String>> {
-    let output = git(arguments).await?;
+async fn optional_git_value(
+    workspace_path: &std::path::Path,
+    arguments: &[&str],
+) -> Result<Option<String>> {
+    let output = git(workspace_path, arguments).await?;
     if !output.status.success() {
         return Ok(None);
     }
@@ -115,15 +121,48 @@ async fn optional_git_value(arguments: &[&str]) -> Result<Option<String>> {
     Ok((!value.is_empty()).then_some(value))
 }
 
-fn git_error(stderr: &[u8]) -> anyhow::Error {
-    let message = bounded_error(stderr);
-    anyhow!(if message.trim().is_empty() {
-        "workspace is not a Git repository".to_string()
-    } else {
-        message.trim().to_string()
-    })
+fn git_error(_stderr: &[u8]) -> anyhow::Error {
+    anyhow!("workspace Git status is unavailable")
 }
 
-fn bounded_error(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(&bytes[..bytes.len().min(MAX_ERROR_BYTES)]).into_owned()
+fn public_remote_url(value: &str) -> Option<String> {
+    let mut remote = url::Url::parse(value.trim()).ok()?;
+    if !matches!(remote.scheme(), "http" | "https" | "git" | "ssh") || remote.host().is_none() {
+        return None;
+    }
+    remote.set_username("").ok()?;
+    remote.set_password(None).ok()?;
+    remote.set_query(None);
+    remote.set_fragment(None);
+    Some(remote.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::public_remote_url;
+
+    #[test]
+    fn public_remote_url_removes_credentials_query_and_fragment() {
+        assert_eq!(
+            public_remote_url(
+                "https://private-user:provider-token@example.test/owner/repository.git?access_token=secret#fragment"
+            )
+            .as_deref(),
+            Some("https://example.test/owner/repository.git")
+        );
+        assert_eq!(
+            public_remote_url("ssh://git:secret@example.test/owner/repository.git").as_deref(),
+            Some("ssh://example.test/owner/repository.git")
+        );
+    }
+
+    #[test]
+    fn public_remote_url_omits_local_and_ambiguous_remote_syntax() {
+        assert_eq!(public_remote_url("/workspace/another-repository"), None);
+        assert_eq!(
+            public_remote_url("git@example.test:owner/repository.git"),
+            None
+        );
+        assert_eq!(public_remote_url("file:///workspace/repository"), None);
+    }
 }

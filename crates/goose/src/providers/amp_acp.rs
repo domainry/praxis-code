@@ -9,7 +9,8 @@ use crate::acp::{
 };
 use crate::config::{Config, GooseMode};
 use crate::providers::base::{
-    current_working_dir, ProviderDef, ProviderDescriptor, ProviderMetadata,
+    current_working_dir, ExternalAgentAuthentication, ManagedRuntimeProvider, ProviderDef,
+    ProviderDescriptor, ProviderExecutionRoute, ProviderMetadata,
 };
 use crate::providers::catalog::ProviderSetupMetadata;
 
@@ -47,7 +48,11 @@ impl oi_kit_providers::base::ProviderDescriptor for AmpAcpProvider {
 impl ProviderDef for AmpAcpProvider {
     type Provider = AcpProvider;
     const SESSION_BOUND: bool = true;
-    const RUNS_OWN_TOOL_LOOP: bool = true;
+    const EXECUTION_ROUTE: ProviderExecutionRoute = ProviderExecutionRoute::ExternalAgent;
+    const MANAGED_RUNTIME: Option<ManagedRuntimeProvider> = Some(ManagedRuntimeProvider::new(
+        AMP_ACP_BINARY,
+        ExternalAgentAuthentication::AgentManaged,
+    ));
 
     fn from_env(
         extensions: Vec<crate::config::ExtensionConfig>,

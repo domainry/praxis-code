@@ -1,0 +1,19 @@
+allowed_login_methods = ["chatgpt"]
+cli_auth_credentials_store = "ephemeral"
+allow_login_shell = false
+allowed_approval_policies = ["on-request"]
+allowed_approvals_reviewers = ["user"]
+default_permissions = "praxis-runtime"
+allow_managed_hooks_only = true
+allow_browser_and_computer_use = false
+allow_remote_control = false
+allow_local = false
+
+[allowed_permission_profiles]
+praxis-runtime = true
+
+[permissions.filesystem]
+deny_read = [
+  "/run/praxis-runtime",
+  "/workspaces/.praxis-runtime",
+]

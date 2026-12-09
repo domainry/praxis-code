@@ -416,8 +416,8 @@ export const zSteerSessionRequest_unstable = z.object({
     sessionId: z.string(),
     prompt: z.array(zContentBlock).optional().default([]),
     expectedRunId: z.string(),
-    messageId: z.string().optional(),
-    conversationContext: z.string().optional()
+    messageId: z.string().nullish(),
+    admissionArtifact: z.string().nullish()
 });
 
 export const zSteerSessionResponse_unstable = z.object({
@@ -1643,29 +1643,28 @@ export const zGetSessionInfoResponse_unstable = z.object({
 });
 
 /**
- * Return Runtime-observed delivery evidence for the latest terminal Run in a Session.
+ * Return Runtime-observed execution facts for the latest terminal Run in a Session.
  */
-export const zGetDeliveryEvidenceRequest = z.object({
+export const zGetExecutionEvidenceRequest = z.object({
+    workspaceId: z.string(),
     sessionId: z.string(),
     expectedRunId: z.string()
 });
 
-export const zDeliveryEvidenceRunStatus = z.enum([
+export const zExecutionEvidenceRunStatus = z.enum([
     'completed',
     'failed',
     'cancelled'
 ]);
 
-export const zDeliveryEvidenceVerificationStatus = z.enum(['verified', 'not_verified']);
-
-export const zDeliveryEvidenceRepository = z.object({
-    branch: z.string().optional(),
-    head: z.string().optional(),
+export const zExecutionEvidenceRepository = z.object({
+    branch: z.string().nullish(),
+    head: z.string().nullish(),
     clean: z.boolean(),
     observedChangeCount: z.int().gte(0)
 });
 
-export const zDeliveryEvidencePullRequest = z.object({
+export const zExecutionEvidencePullRequest = z.object({
     number: z.int().gte(0),
     title: z.string(),
     state: z.string(),
@@ -1675,28 +1674,20 @@ export const zDeliveryEvidencePullRequest = z.object({
     baseRefName: z.string()
 });
 
-export const zDeliveryEvidencePullRequestStatus = z.object({
-    verificationStatus: zDeliveryEvidenceVerificationStatus,
+export const zExecutionEvidencePullRequestObservation = z.object({
     provider: z.string(),
-    pullRequest: zDeliveryEvidencePullRequest.optional()
+    pullRequest: zExecutionEvidencePullRequest.nullish()
 });
 
-export const zDeliveryEvidenceCheck = z.object({
-    verificationStatus: zDeliveryEvidenceVerificationStatus
-});
-
-export const zGetDeliveryEvidenceResponse = z.object({
+export const zGetExecutionEvidenceResponse = z.object({
     contractVersion: z.string(),
     workspaceId: z.string(),
     sessionId: z.string(),
     runId: z.string(),
-    runStatus: zDeliveryEvidenceRunStatus,
+    runStatus: zExecutionEvidenceRunStatus,
     observedAt: z.int(),
-    repository: zDeliveryEvidenceRepository,
-    pullRequest: zDeliveryEvidencePullRequestStatus,
-    tests: zDeliveryEvidenceCheck,
-    deployment: zDeliveryEvidenceCheck,
-    release: zDeliveryEvidenceCheck
+    repository: zExecutionEvidenceRepository,
+    pullRequest: zExecutionEvidencePullRequestObservation
 });
 
 /**
@@ -2321,12 +2312,9 @@ export const zStatusMessageUpdate = z.object({
 });
 
 /**
- * Wire mirror of the conversation `CostSource`.
+ * Cost returned directly by the provider (e.g. OpenRouter `usage.cost`).
  */
-export const zCostSourceData = z.union([
-    z.literal('provider_reported'),
-    z.literal('estimated')
-]);
+export const zCostSourceData = z.literal('provider_reported');
 
 /**
  * Wire mirror of the conversation `MessageUsage` (this crate cannot depend on
@@ -2498,7 +2486,7 @@ export const zExtRequest = z.object({
             zKillRunningJobRequest_unstable,
             zInspectRunningJobRequest_unstable,
             zGetSessionInfoRequest_unstable,
-            zGetDeliveryEvidenceRequest,
+            zGetExecutionEvidenceRequest,
             zTruncateSessionConversationRequest_unstable,
             zUpdateSessionProjectRequest_unstable,
             zRenameSessionRequest_unstable,
@@ -2598,7 +2586,7 @@ export const zExtResponse = z.union([
                 zKillRunningJobResponse_unstable,
                 zInspectRunningJobResponse_unstable,
                 zGetSessionInfoResponse_unstable,
-                zGetDeliveryEvidenceResponse,
+                zGetExecutionEvidenceResponse,
                 zCreateSourceResponse_unstable,
                 zListSourcesResponse_unstable,
                 zListAgentMentionsResponse_unstable,

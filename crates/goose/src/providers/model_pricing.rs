@@ -1,4 +1,4 @@
-//! Cost estimation for model usage.
+//! Model pricing metadata for the provider catalog.
 //!
 //! Price resolution precedence (highest first):
 //! 1. provider-reported costs (handled by callers before this module)
@@ -11,7 +11,8 @@
 //!    registry price that is unset or zero (e.g. a name-inferred cross-provider
 //!    match against a free listing) counts as a gap here.
 //!
-//! Note: a non-zero price the registry finds by cross-provider name inference
+//! This module never calculates the cost of a model invocation. A non-zero
+//! price the registry finds by cross-provider name inference
 //! still outranks bundled provider-declared prices (a host may declare a
 //! higher negotiated rate than the inferred catalog row). Demoting inferred
 //! matches belongs in the canonical mapping layer, not here.
@@ -27,33 +28,10 @@ use crate::config::declarative_providers::{
 };
 use crate::providers::base::ModelInfo;
 use oi_kit_providers::canonical::{maybe_get_canonical_model, Pricing};
-use oi_kit_providers::conversation::token_usage::{CostSource, ProviderUsage, Usage};
 use std::sync::OnceLock;
 use tracing::warn;
 
 const DEFAULT_CURRENCY: &str = "$";
-
-/// Estimate the USD cost of a model invocation.
-pub fn estimate_model_cost(provider: &str, model: &str, usage: &Usage) -> Option<f64> {
-    resolve_pricing(provider, model).and_then(|pricing| pricing.estimate_cost(usage))
-}
-
-/// Resolve the cost of a provider-reported usage chunk: the provider's own
-/// figure when present, otherwise a public-price estimate for the model, or
-/// nothing when the model cannot be priced. Both agent loops call this so
-/// estimated and provider-reported costs behave identically on either path.
-pub(crate) fn resolve_usage_cost(
-    provider: Option<&str>,
-    usage: &ProviderUsage,
-) -> (Option<f64>, Option<CostSource>) {
-    if let Some(cost) = usage.cost {
-        return (Some(cost), Some(CostSource::ProviderReported));
-    }
-    match provider.and_then(|provider| estimate_model_cost(provider, &usage.model, &usage.usage)) {
-        Some(cost) => (Some(cost), Some(CostSource::Estimated)),
-        None => (None, None),
-    }
-}
 
 /// Resolve the pricing for a provider/model honoring the precedence described
 /// in this module's documentation.
@@ -198,43 +176,16 @@ fn full_pricing_model(config: &DeclarativeProviderConfig, model: &str) -> Option
 mod tests {
     use super::*;
 
-    fn usage(input: Option<i64>, output: Option<i64>, cache_read: Option<i64>) -> Usage {
-        Usage {
-            input_tokens: input,
-            output_tokens: output,
-            total_tokens: None,
-            cache_read_input_tokens: cache_read,
-            cache_write_input_tokens: None,
-        }
-    }
-
-    /// `expected` reads as the model's base input-plus-output rate per million
-    /// tokens; the prompt stays below every long-context tier.
-    fn assert_cost(provider: &str, model: &str, expected: f64) {
-        let used = usage(Some(10_000), Some(10_000), None);
-        let actual = estimate_model_cost(provider, model, &used)
-            .unwrap_or_else(|| panic!("{provider}/{model} should have public pricing"))
-            * 100.0;
+    fn assert_combined_rates(provider: &str, model: &str, expected: f64) {
+        let pricing = resolve_pricing(provider, model)
+            .unwrap_or_else(|| panic!("{provider}/{model} should have public pricing"));
+        let actual = pricing.input.unwrap_or_default() + pricing.output.unwrap_or_default();
         assert!((actual - expected).abs() < 1e-9, "got {actual}");
     }
 
     #[test]
-    fn provider_reported_cost_takes_precedence_over_public_estimate() {
-        let usage = ProviderUsage::new(
-            "gpt-5.6-sol".to_string(),
-            usage(Some(1_000_000), Some(1_000_000), None),
-        )
-        .with_cost(7.0, CostSource::ProviderReported);
-
-        assert_eq!(
-            resolve_usage_cost(Some("chatgpt_codex"), &usage),
-            (Some(7.0), Some(CostSource::ProviderReported))
-        );
-    }
-
-    #[test]
     fn chatgpt_codex_uses_openai_public_rates() {
-        assert_cost("chatgpt_codex", "gpt-5.6-sol", 24.0);
+        assert_combined_rates("chatgpt_codex", "gpt-5.6-sol", 24.0);
         let codex = resolve_pricing("chatgpt_codex", "gpt-5.6-sol").unwrap();
         let openai = resolve_pricing("openai", "gpt-5.6-sol").unwrap();
         assert_eq!(codex.input, openai.input);
@@ -245,28 +196,23 @@ mod tests {
 
     #[test]
     fn azure_foundry_estimates_representative_publisher_rates() {
-        assert_cost("azure_foundry", "gpt-5", 11.25);
-        assert_cost("azure_foundry", "claude-sonnet-4-6", 18.0);
-        assert_cost("azure_foundry", "deepseek-v3.2", 2.26);
-        assert_cost("azure_foundry", "mistral-large", 2.0);
+        assert_combined_rates("azure_foundry", "gpt-5", 11.25);
+        assert_combined_rates("azure_foundry", "claude-sonnet-4-6", 18.0);
+        assert_combined_rates("azure_foundry", "deepseek-v3.2", 2.26);
+        assert_combined_rates("azure_foundry", "mistral-large", 2.0);
     }
 
     #[test]
     fn azure_foundry_uses_host_rates_for_azure_and_open_weight_models() {
-        assert_cost("azure_foundry", "Phi-4", 0.625);
+        assert_combined_rates("azure_foundry", "Phi-4", 0.625);
 
         // The upstream Meta row describes free weights; Azure's host row prices inference.
-        assert_cost("azure_foundry", "llama-3.3-70b-instruct", 1.42);
+        assert_combined_rates("azure_foundry", "llama-3.3-70b-instruct", 1.42);
     }
 
     #[test]
     fn azure_foundry_unknown_model_has_no_estimate() {
-        assert!(estimate_model_cost(
-            "azure_foundry",
-            "private-deployment-without-metadata",
-            &usage(Some(1_000_000), Some(1_000_000), None),
-        )
-        .is_none());
+        assert!(resolve_pricing("azure_foundry", "private-deployment-without-metadata").is_none());
     }
 
     #[test]
@@ -316,11 +262,6 @@ mod tests {
 
     #[test]
     fn unpriced_everywhere_yields_none() {
-        assert!(estimate_model_cost(
-            "definitely-not-a-registry-provider",
-            "nope-xqzj-model",
-            &usage(Some(1), Some(1), None),
-        )
-        .is_none());
+        assert!(resolve_pricing("definitely-not-a-registry-provider", "nope-xqzj-model").is_none());
     }
 }

@@ -127,8 +127,6 @@ pub struct MessageUsageData {
 pub enum CostSourceData {
     /// Cost returned directly by the provider (e.g. OpenRouter `usage.cost`).
     ProviderReported,
-    /// Cost computed from the canonical pricing table.
-    Estimated,
 }
 
 /// Live UI/session status. This is not conversation transcript content, and
@@ -250,7 +248,7 @@ mod tests {
                     cache_read_tokens: Some(1000),
                     cache_write_tokens: None,
                     cost: Some(0.0123),
-                    cost_source: Some(CostSourceData::Estimated),
+                    cost_source: Some(CostSourceData::ProviderReported),
                     elapsed_ms: Some(4200),
                     time_to_first_token_ms: Some(840),
                     is_compaction: false,
@@ -273,7 +271,7 @@ mod tests {
                         "totalTokens": 1540,
                         "cacheReadTokens": 1000,
                         "cost": 0.0123,
-                        "costSource": "estimated",
+                        "costSource": "provider_reported",
                         "elapsedMs": 4200,
                         "timeToFirstTokenMs": 840,
                         "isCompaction": false

@@ -1,5 +1,8 @@
 use super::api_client::TlsConfig;
-use super::base::{ConfigKey, ModelInfo, Provider, ProviderDef, ProviderMetadata, ProviderType};
+use super::base::{
+    ConfigKey, ManagedRuntimeProvider, ModelInfo, Provider, ProviderDef, ProviderExecutionRoute,
+    ProviderMetadata, ProviderType,
+};
 use super::inventory::{InventoryIdentityInput, InventoryRegistration, InventoryResolvers};
 use crate::config::{DeclarativeProviderConfig, ExtensionConfig};
 use anyhow::Result;
@@ -35,7 +38,8 @@ pub struct ProviderEntry {
     tls_config: Option<TlsConfig>,
     toolshim: bool,
     session_bound: bool,
-    runs_own_tool_loop: bool,
+    execution_route: ProviderExecutionRoute,
+    managed_runtime: Option<ManagedRuntimeProvider>,
 }
 
 impl ProviderEntry {
@@ -51,8 +55,12 @@ impl ProviderEntry {
         self.session_bound
     }
 
-    pub fn runs_own_tool_loop(&self) -> bool {
-        self.runs_own_tool_loop
+    pub fn execution_route(&self) -> ProviderExecutionRoute {
+        self.execution_route
+    }
+
+    pub fn managed_runtime(&self) -> Option<ManagedRuntimeProvider> {
+        self.managed_runtime
     }
 
     pub fn supports_inventory_refresh(&self) -> bool {
@@ -176,7 +184,8 @@ impl ProviderRegistry {
                 tls_config: self.tls_config.clone(),
                 toolshim: false,
                 session_bound: F::SESSION_BOUND,
-                runs_own_tool_loop: F::RUNS_OWN_TOOL_LOOP,
+                execution_route: F::EXECUTION_ROUTE,
+                managed_runtime: F::MANAGED_RUNTIME,
             },
         );
     }
@@ -344,7 +353,8 @@ impl ProviderRegistry {
                 tls_config: self.tls_config.clone(),
                 toolshim: config.toolshim,
                 session_bound: false,
-                runs_own_tool_loop: false,
+                execution_route: ProviderExecutionRoute::NativeModel,
+                managed_runtime: None,
             },
         );
     }
