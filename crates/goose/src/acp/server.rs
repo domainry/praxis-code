@@ -151,7 +151,7 @@ pub type AcpProviderFactory =
 
 const ACP_VISIBLE_SESSION_TYPES: [SessionType; 3] =
     [SessionType::User, SessionType::Scheduled, SessionType::Acp];
-const DOMAINRY_MESSAGE_ID_META_KEY: &str = "praxis.message_id";
+const PRAXIS_MESSAGE_ID_META_KEY: &str = "praxis.message_id";
 const PRAXIS_ADMISSION_ARTIFACT_META_KEY: &str = "praxis.admission_artifact";
 
 fn praxis_event_message(message: &Message) -> Message {
@@ -2670,7 +2670,7 @@ impl AcpConnection {
         let mut user_message = Self::convert_acp_prompt_to_message(&args.prompt);
         let storage = self.services.session_manager.storage();
         let managed_command = if self.is_managed_runtime() {
-            let message_id = meta_string(args.meta.as_ref(), DOMAINRY_MESSAGE_ID_META_KEY)?
+            let message_id = meta_string(args.meta.as_ref(), PRAXIS_MESSAGE_ID_META_KEY)?
                 .ok_or_else(|| {
                     agent_client_protocol::Error::invalid_params()
                         .data("Praxis Runtime requires a stable praxis.message_id")
