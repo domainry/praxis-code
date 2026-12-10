@@ -25,6 +25,7 @@
 
 | 批次 | 开发范围 | 对应清单 | 批次完成条件（不含测试） |
 | --- | --- | --- | --- |
+| A0 仓库结构基线 | 先按 `domainry-builder-v1` 核对全部 Praxis Go 仓库的产品根、`frontend/`、`backend/`、单一 Go Module、入口、模型和 Source Owner 边界 | `X0-006`、`X0-012`、`CLEANUP-022` | 业务 Source Owner、纯后端数据面和基础设施服务都只保留一种明确目录形态；构建、部署、脚本与文档不再引用根目录 Go 工程或旧入口 |
 | A1 Coding 内核 | 先完成纯 Coding Core、Provider Session、Prompt/Steer/Stop、Tool/Git/Test Facts 和 Enterprise 依赖清除 | `L0 → L1`、相关 `CLEANUP` | Coding Core 源码依赖图中不再出现 Tenant、Console、Guard、Usage、Secret、Monitoring |
 | A2 Runtime 应用层 | Durable Session/Run、Event/SSE、Approval、幂等、恢复、HTTP DTO、单一 Runtime DB | `L2`、Runtime 部分 `DB0` | Runtime Application 能只通过稳定 Core Port 工作，企业策略不进入状态机 |
 | A3 执行基础设施 | 一用户一 Runtime、Workspace 目录、Protocol v9、Control Driver、Node、Relay、容器/网络/Volume 隔离 | `S0 → I1` | Control/Node/Relay/Runtime 的生产调用链和唯一协议源码全部接线，旧 Bootstrap/HMAC 路径删除 |
@@ -34,7 +35,7 @@
 | A7 管理产品与监控 | Source Owner 前端、Console 壳、三语言、统一 Edge、全服务 Monitoring Provider 与 `praxis-monitoring` | `UI → MON` | 页面/DTO 归各 Source Owner，Console 只保留壳；监控产品和所有 Owner Provider 均有真实实现 |
 | A8 全局收口 | 删除旧命名、旧配置、兼容路径、重复页面/BFF、静态凭据、重复监控资产和源码依赖 | `CLEANUP`、剩余 `DB0/S0` | 源码和部署中只剩唯一目标架构，不保留双轨或“暂时兼容” |
 
-只有 A1～A8 的所有开发项完成后，才进入阶段 B。不能因为某个模块已有测试通过记录，就提前开始局部验收或把整份 TODO 表述为完成。
+只有 A0～A8 的所有开发项完成后，才进入阶段 B。不能因为某个模块已有测试通过记录，就提前开始局部验收或把整份 TODO 表述为完成。
 
 ### 阶段 B：最终整体测试
 
@@ -51,12 +52,19 @@
 - [ ] X0-003 对 Prompt Injection、Indirect Prompt Injection、Tool Call 伪造、Tool Result 污染、Confused Deputy、SSRF、重放、跨租户 ID 篡改、重复/歧义 Header、错误 Audience/Purpose/Scope、并发竞争和恢复绕过建立明确防线与负向测试。
 - [ ] X0-004 LLM Provider Token、Secret Value、平台 Service Token、云厂商/Kubernetes 身份和长期凭据不得进入用户 Runtime、Bootstrap、环境变量、Volume、事件、SSE、Audit、Metrics、Trace、日志或错误响应；Provider Credential 只能由可信服务端按本次 Principal + Route + Purpose 精确使用，并在使用后清零或释放。
 - [ ] X0-005 所有跨服务访问都从已验证 Principal 派生 Tenant/User/Runtime 和 Data Scope，拒绝相信 Body、Query、Header 或模型输出自报的 `tenant_id`、`user_id`、`runtime_id`、`secret_id`、`route_id`、Role、Capability 或费用事实；授权默认拒绝并使用 Exact Audience、Action、Resource、Purpose、Revision 和短 TTL。
-- [ ] X0-006 Go 服务遵循 `domainry-builder-v1` 的架构约束：领域模型与 Handler 不依赖 HTTP、SQL、ORM 和 Driver；通过端口和组合根注入基础设施；保持单一严格 `backend/model.json`、代码拥有的行为注册和 Source-resolved Typed Module 集成；前后端按垂直切片交付，禁止 Mock Client、API 描述 JSON、后端 UI Metadata、Builder CLI 和生成项目交付。对不使用 Domainry Runtime 的纯基础设施服务，只采用适用的分层、类型和组合根约束，不伪造无意义的 Domainry 模型。
+- [ ] X0-006 Go 服务遵循 `domainry-builder-v1` 的架构约束：领域模型与 Handler 不依赖 HTTP、SQL、ORM 和 Driver；通过端口和组合根注入基础设施；真正使用 Domainry Runtime 的产品保持单一严格 `backend/model.json`、代码拥有的行为注册和 Source-resolved Typed Module 集成；前后端按垂直切片交付，禁止 Mock Client、API 描述 JSON、后端 UI Metadata、Builder CLI 和生成项目交付。对不使用 Domainry Runtime 的纯数据面或基础设施服务，只采用适用的分层、类型和组合根约束，禁止为了目录外观伪造无意义的 `model.json` 或 Runtime 启动链。
 - [ ] X0-007 Rust 代码使用 Rust 原生的对象边界：以私有字段的 `struct`、封闭状态的 `enum`、`trait` 端口、Newtype、所有权/借用和 RAII 表达职责与生命周期，通过组合和依赖倒置隔离实现；禁止照搬继承体系、全局可变状态、字符串状态机、巨型万能 Service 或绕过类型系统的权限判断。
 - [ ] X0-008 如无必要不修改任何 `domainry-*` 框架仓库；业务服务只通过已发布包依赖消费框架，不使用 `go.work`、本地 `replace`、Path Dependency、Vendor 或复制框架源码。若实现被框架真实缺口阻塞，必须先记录可复现证据、最小框架改动、影响面和独立验证，并且不得使用 `domainry-builder-v1` 反向开发 Domainry 框架本身。
 - [ ] X0-009 阶段 A 为每个交付项写齐与风险相称的 Unit、Integration、Contract 和负向 Security Test 源码，但统一推迟到阶段 B 执行；最终跨服务链路必须覆盖跨 Tenant、错误 Principal/Scope、重放、并发、崩溃恢复和敏感数据不落盘/不进入可观察面。
 - [ ] X0-010 阶段 B 的安全测试必须在断网、空环境、源码只读、仅依赖缓存和独立临时目录可写的受限环境中执行，并增加读取用户 SSH、云凭据、Kubernetes Token、其他用户数据和宿主敏感路径的反例；测试过程自身不得读取、打印或上传真实 Token、Secret、Prompt、代码和工具结果。
 - [ ] X0-011 开发记录必须区分“源码已实现”“生产 Adapter 已接线”“安全地不可用”和“尚未实现”；只有阶段 A 全部完成且阶段 B 的真实调用链、失败恢复、安全反例和文档验收全部通过，才允许宣布整份 TODO 完成。
+- [ ] X0-012 全部 Praxis Go 服务先通过仓库结构门禁再继续业务开发：有管理界面的 Source Owner 根目录只并列 `frontend/`、`backend/` 及部署/文档资产；纯后端服务也把唯一 Go Module、`cmd/runtime` 和 `internal` 收进 `backend/`。`backend/` 下目录只允许 `cmd/`、`internal/`，文件只允许模块、模型和必要工具配置；禁止根目录 `go.mod`、根目录 `cmd/internal`、嵌套 Module、`go.work`、`replace`、Vendor、源码复制和旧入口双轨。公共 Go SDK 必须是独立发布的包依赖，不得为了迁移 `backend/` 把 SDK 源码塞进业务服务或建立第二个 Module。
+
+  **阶段 A 源码进度（2026-12-10）：** `praxis-console`、`praxis-control`、`praxis-secret`、`praxis-llm-usage`、`praxis-llm-gateway`、`praxis-git-broker` 已迁移为唯一 `backend/go.mod`、`backend/cmd/runtime`、`backend/internal`，相应 Containerfile、数据库脚本、README 和 Console 构建脚本已改用新模块根；六仓结构门禁、`go list ./...`、`go build ./...` 和 `git diff --check` 已通过，未运行测试。Console 作为真实 Domainry Runtime 产品保留唯一 `backend/model.json`；Control、Secret、Usage、Gateway、Git Broker 不伪造模型文件。`praxis-identity` 仍开放：现有根模块同时发布 `runtimeidentity`、`serviceidentity`、`securefile` 公共包并被多仓消费，必须先确定并发布独立 Praxis Identity SDK，再删除服务仓公共包和迁移 backend；禁止以根模块、双 Module、`replace` 或源码复制规避该边界。
+
+  **Control Skill 收敛进度（2026-12-10）：** `praxis-control` 已删除 Handler 层的 `WorkspaceApplication`、`SnapshotApplication`、Runtime/Idle Reconciler 对象和通用 Repository 能力接口，Workspace Command/Reconcile、Runtime Reconcile、Idle Reconcile、Snapshot Request、Node Register 均改为函数式用例与动作级 capability；Handler 生产代码不再 import HTTP、SQL、ORM、composition 或 runtime binding。Node Enrollment HMAC 密钥及验证实现已收进 `composition/noderegistry`，Handler 只见 `NodeEnrollmentAuthority`。管理审计 HTTP Method 使用封闭 `ManagementMethod` 常量与边界解析，不以裸字符串替代 `net/http` 常量。Control 前端已从 `ControlClient/api.ts` 收敛为唯一函数式 `project-client.ts`，页面交互统一走共享 UI primitive，Vite/Manifest 制品只写入 `backend/internal/httpapi/frontendmodule/assets`。源码架构测试与即时门禁已写入；当前只执行 `go build ./...`、前端 typecheck/build、结构门禁和 diff 检查，未运行测试。
+
+  **Secret / Usage 前端 Skill 收敛进度（2026-12-10）：** `praxis-secret` 已删除持有 Host/Scope 的 `SecretClient`，将 Secret List/Create/Rotate/Revoke 与 Use Grant List/Issue/Revoke 收敛为唯一 `frontend/src/project-client.ts` 中的显式函数；`praxis-llm-usage` 已删除 `UsageClient` 与 `UsagePolicyClient`，将 Overview/Invocation/Ledger/Policy/Credit Adjustment 收敛到同一函数式项目客户端。两仓页面不再传递依赖型 Client 对象，原生 Button/Input/Select/Textarea/Checkbox 只允许存在于共享 UI Primitive，架构门禁拒绝 `api.ts`、Client Class 和页面绕过 Primitive；Vite/Manifest 制品只写入各自 `backend/internal/httpapi/frontendmodule/assets`。两仓当前已通过前端 typecheck/build、结构门禁、`go build ./...` 和 diff 检查，未运行测试。
 
 本轮整体完成标准：三层边界和跨服务协议已经实际接线，Coding 主链路可独立工作，Enterprise 治理按 Source Owner 接入；即使用户 Runtime、输入仓库或模型输出已经恶意，仍无法获得 LLM/平台/云长期凭据、绕过 Usage/Guard/Approval/Tool Policy、访问其他用户数据或伪造可信业务事实；所有适用仓库通过上述测试与静态检查，TODO 中不存在用“设计完成”替代“代码完成”的已勾选项。
 
@@ -2023,6 +2031,7 @@ Secret Source Owner：
 - [ ] CLEANUP-019 删除 Relay `Origin/Method/Header = Any` CORS、各服务 Origin 反射/通配符和 Internal/Runtime/Provider/Ops 接口的多余 CORS Header。
 - [ ] CLEANUP-020 删除 Secret/Gateway/Usage/Guard 的宽松 Bearer 解析、静态 Caller Operation 作为 Human 管理授权的路径和 Console 自定义 HMAC 管理入口，改为 Identity Principal + Exact Capability。
 - [ ] CLEANUP-021 禁止新增全局 XSS 正则、统一请求转义、静默删标签和 `X-XSS-Protection` 兼容逻辑；已有 RichText 只能保留经 Allowlist Sanitizer 验证的唯一实现。
+- [ ] CLEANUP-022 逐仓删除 Praxis Go 服务的根目录 `go.mod/go.sum/cmd/internal` 和旧命名入口；迁移至唯一 `backend/go.mod`、`backend/cmd/runtime`、`backend/internal`，同步修复 Containerfile、Compose、Helm、CI、脚本、测试夹具和文档的构建上下文与相对路径。`praxis-console` 同步把 `backend/cmd/console` 收敛为 `backend/cmd/runtime`；`praxis-identity` 必须先把跨服务公共验证/客户端包拆成独立已发布 SDK，再迁移自身 backend，禁止双 Module 或跨仓源码依赖。
 
 ## 7. 最终整体测试与验收
 
