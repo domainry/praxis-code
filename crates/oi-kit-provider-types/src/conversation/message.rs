@@ -25,33 +25,7 @@ fn deserialize_sanitized_content<'de, D>(
 where
     D: Deserializer<'de>,
 {
-    use serde::de::Error;
-
-    let raw: Vec<serde_json::Value> = Vec::deserialize(deserializer)?;
-
-    let mut migrated = Vec::with_capacity(raw.len());
-    for item in raw {
-        match item.get("type").and_then(|v| v.as_str()) {
-            // Filter out old "conversationCompacted" messages from pre-14.0
-            Some("conversationCompacted") => {}
-            // Migrate old "reasoning" content to "thinking". Invalid legacy reasoning
-            // blocks are dropped so they don't fail deserialization.
-            Some("reasoning") => {
-                if let Some(text) = item.get("text").and_then(|v| v.as_str()) {
-                    migrated.push(serde_json::json!({
-                        "type": "thinking",
-                        "thinking": text,
-                        "signature": ""
-                    }));
-                }
-            }
-            _ => migrated.push(item),
-        }
-    }
-
-    let mut content: Vec<MessageContentBlock> =
-        serde_json::from_value(serde_json::Value::Array(migrated))
-            .map_err(|e| Error::custom(format!("Failed to deserialize MessageContent: {}", e)))?;
+    let mut content: Vec<MessageContentBlock> = Vec::deserialize(deserializer)?;
 
     for message_content in &mut content {
         match message_content {
@@ -353,19 +327,17 @@ impl fmt::Display for MessageContentBlock {
         match self {
             MessageContentBlock::Text(t) => write!(f, "{}", t.text),
             MessageContentBlock::Image(i) => write!(f, "[Image: {}]", i.mime_type),
-            MessageContentBlock::Document(d) => match &d.name {
-                Some(name) => write!(f, "[Document: {} ({})]", name, d.mime_type),
-                None => write!(f, "[Document: {}]", d.mime_type),
+            MessageContentBlock::Document(d) => write!(f, "[Document: {}]", d.mime_type),
+            MessageContentBlock::ToolRequest(r) => match &r.tool_call {
+                Ok(call) => write!(f, "[ToolRequest: {}]", call.name),
+                Err(_) => write!(f, "[ToolRequest: invalid]"),
             },
-            MessageContentBlock::ToolRequest(r) => {
-                write!(f, "[ToolRequest: {}]", r.to_readable_string())
-            }
             MessageContentBlock::ToolResponse(r) => write!(
                 f,
                 "[ToolResponse: {}]",
                 match &r.tool_result {
                     Ok(result) => format!("{} content item(s)", result.content.len()),
-                    Err(e) => format!("Error: {e}"),
+                    Err(_) => "Error".to_string(),
                 }
             ),
             MessageContentBlock::ToolConfirmationRequest(r) => {
@@ -375,8 +347,8 @@ impl fmt::Display for MessageContentBlock {
                 ActionRequiredData::ToolConfirmation { tool_name, .. } => {
                     write!(f, "[ActionRequired: ToolConfirmation for {}]", tool_name)
                 }
-                ActionRequiredData::Elicitation { message, .. } => {
-                    write!(f, "[ActionRequired: Elicitation - {}]", message)
+                ActionRequiredData::Elicitation { .. } => {
+                    write!(f, "[ActionRequired: Elicitation]")
                 }
                 ActionRequiredData::ElicitationResponse { id, .. } => {
                     write!(f, "[ActionRequired: ElicitationResponse for {}]", id)
@@ -844,7 +816,7 @@ pub type OperationNotes =
 
 #[derive(Clone, PartialEq, Serialize, Deserialize, Debug)]
 /// Metadata for message visibility and model inference details
-#[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct MessageMetadata {
     /// Whether the message should be visible to the user in the UI
     pub user_visible: bool,
@@ -1327,40 +1299,30 @@ impl Message {
 
     pub fn from_provider_error(err: &crate::errors::ProviderError) -> Self {
         use crate::errors::ProviderError;
-        if let ProviderError::CreditsExhausted { top_up_url, .. } = err {
-            let message = if top_up_url.is_some() {
-                "Please add credits to your account, then resend your message to continue."
-            } else {
-                "Please check your account with your provider to add more credits, then resend your message to continue."
-            };
-            return Message::assistant().with_system_notification_with_data(
+        if matches!(err, ProviderError::CreditsExhausted { .. }) {
+            return Message::assistant().with_system_notification(
                 SystemNotificationType::CreditsExhausted,
-                message,
-                serde_json::json!({ "top_up_url": top_up_url }),
+                "Please check your provider account to add credits, then resend your message to continue.",
             );
         }
 
         let text = match err {
-            ProviderError::NetworkError(_) => {
-                format!("{err}\n\nPlease resend your message to try again.")
-            }
-            ProviderError::ContextLengthExceeded(_) => {
-                format!("{err}\n\nThe conversation is too long for the model's context window.")
-            }
-            ProviderError::Refusal { details, category } => {
-                let category = category
-                    .as_deref()
-                    .map(|category| format!("\n\nCategory: {category}"))
-                    .unwrap_or_default();
+            ProviderError::NetworkError(_) => format!(
+                "{}\n\nPlease resend your message to try again.",
+                err.safe_user_message()
+            ),
+            ProviderError::ContextLengthExceeded(_) => err.safe_user_message().to_string(),
+            ProviderError::Refusal { .. } => {
                 format!(
-                    "The provider refused this request.\n\n{details}{category}\n\n\
+                    "{}\n\n\
                      Please start a new session to continue — resending this conversation \
-                     is likely to be refused again."
+                     is likely to be refused again.",
+                    err.safe_user_message()
                 )
             }
             _ => format!(
-                "Ran into this error: {err}.\n\n\
-                 Please retry if you think this is a transient or recoverable error."
+                "{}\n\nPlease retry if this may be a transient or recoverable error.",
+                err.safe_user_message()
             ),
         };
         Message::assistant().with_error(MessageErrorKind::from(err), text)
@@ -1540,7 +1502,7 @@ mod tests {
     }
 
     #[test]
-    fn provider_credits_error_preserves_top_up_url_and_is_terminal() {
+    fn provider_credits_error_omits_untrusted_top_up_url_and_is_terminal() {
         let message = Message::from_provider_error(&ProviderError::CreditsExhausted {
             details: "credits exhausted".to_string(),
             top_up_url: Some("https://example.com/top-up".to_string()),
@@ -1555,10 +1517,7 @@ mod tests {
             notification.notification_type,
             SystemNotificationType::CreditsExhausted
         );
-        assert_eq!(
-            notification.data.as_ref().unwrap()["top_up_url"],
-            "https://example.com/top-up"
-        );
+        assert!(notification.data.is_none());
     }
 
     #[test]
@@ -1938,7 +1897,7 @@ mod tests {
     }
 
     #[test]
-    fn test_deserialization_migrates_reasoning_to_thinking() {
+    fn test_deserialization_rejects_reasoning_content() {
         let json = serde_json::json!({
             "role": "assistant",
             "created": 1740171566,
@@ -1949,14 +1908,7 @@ mod tests {
             "metadata": { "agentVisible": true, "userVisible": true }
         });
 
-        let message: Message = serde_json::from_value(json).unwrap();
-        assert_eq!(message.content.len(), 2);
-
-        let MessageContentBlock::Thinking(thinking) = &message.content[0] else {
-            panic!("Expected Thinking content");
-        };
-        assert_eq!(thinking.thinking, "step by step");
-        assert!(thinking.signature.is_empty());
+        assert!(serde_json::from_value::<Message>(json).is_err());
     }
 
     #[test]
@@ -2080,7 +2032,7 @@ mod tests {
     }
 
     #[test]
-    fn test_deserialization_drops_invalid_reasoning_blocks() {
+    fn test_deserialization_rejects_invalid_reasoning_content() {
         let json = serde_json::json!({
             "role": "assistant",
             "created": 1740171566,
@@ -2092,13 +2044,7 @@ mod tests {
             "metadata": { "agentVisible": true, "userVisible": true }
         });
 
-        let message: Message = serde_json::from_value(json).unwrap();
-        assert_eq!(message.content.len(), 1);
-
-        let MessageContentBlock::Text(text) = &message.content[0] else {
-            panic!("Expected Text content");
-        };
-        assert_eq!(text.text, "still here");
+        assert!(serde_json::from_value::<Message>(json).is_err());
     }
 
     #[test]
@@ -2438,7 +2384,7 @@ mod tests {
     }
 
     #[test]
-    fn test_legacy_tool_response_deserialization() {
+    fn test_tool_response_rejects_content_vector_value() {
         let legacy_json = r#"{
             "role": "user",
             "created": 1640995200,
@@ -2458,23 +2404,7 @@ mod tests {
             "metadata": { "agentVisible": true, "userVisible": true }
         }"#;
 
-        let message: Message = serde_json::from_str(legacy_json).unwrap();
-        assert_eq!(message.content.len(), 1);
-
-        if let MessageContentBlock::ToolResponse(response) = &message.content[0] {
-            assert_eq!(response.id, "tool123");
-            if let Ok(result) = &response.tool_result {
-                assert_eq!(result.content.len(), 1);
-                assert_eq!(
-                    result.content[0].as_text().unwrap().text,
-                    "Tool output text"
-                );
-            } else {
-                panic!("Expected successful tool result");
-            }
-        } else {
-            panic!("Expected ToolResponse content");
-        }
+        assert!(serde_json::from_str::<Message>(legacy_json).is_err());
     }
 
     #[test]
@@ -2521,42 +2451,12 @@ mod tests {
     }
 
     #[test]
-    fn test_tool_request_with_value_arguments_backward_compatibility() {
-        struct TestCase {
-            name: &'static str,
-            arguments_json: &'static str,
-            expected: Option<Value>,
-        }
-
-        let test_cases = [
-            TestCase {
-                name: "string",
-                arguments_json: r#""string_argument""#,
-                expected: Some(serde_json::json!({"value": "string_argument"})),
-            },
-            TestCase {
-                name: "array",
-                arguments_json: r#"["a", "b", "c"]"#,
-                expected: Some(serde_json::json!({"value": ["a", "b", "c"]})),
-            },
-            TestCase {
-                name: "number",
-                arguments_json: "42",
-                expected: Some(serde_json::json!({"value": 42})),
-            },
-            TestCase {
-                name: "null",
-                arguments_json: "null",
-                expected: None,
-            },
-            TestCase {
-                name: "object",
-                arguments_json: r#"{"key": "value", "number": 123}"#,
-                expected: Some(serde_json::json!({"key": "value", "number": 123})),
-            },
-        ];
-
-        for tc in test_cases {
+    fn test_tool_request_rejects_non_object_arguments() {
+        for (name, arguments_json) in [
+            ("string", r#""string_argument""#),
+            ("array", r#"["a", "b", "c"]"#),
+            ("number", "42"),
+        ] {
             let json = format!(
                 r#"{{
                     "role": "assistant",
@@ -2574,32 +2474,13 @@ mod tests {
                     }}],
                     "metadata": {{ "agentVisible": true, "userVisible": true }}
                 }}"#,
-                tc.arguments_json
+                arguments_json
             );
 
-            let message: Message = serde_json::from_str(&json)
-                .unwrap_or_else(|e| panic!("{}: parse failed: {}", tc.name, e));
-
-            let MessageContentBlock::ToolRequest(request) = &message.content[0] else {
-                panic!("{}: expected ToolRequest content", tc.name);
-            };
-
-            let Ok(tool_call) = &request.tool_call else {
-                panic!("{}: expected successful tool call", tc.name);
-            };
-
-            assert_eq!(tool_call.name, "test_tool", "{}: wrong tool name", tc.name);
-
-            match (&tool_call.arguments, &tc.expected) {
-                (None, None) => {}
-                (Some(args), Some(expected)) => {
-                    let args_value = serde_json::to_value(args).unwrap();
-                    assert_eq!(&args_value, expected, "{}: arguments mismatch", tc.name);
-                }
-                (actual, expected) => {
-                    panic!("{}: expected {:?}, got {:?}", tc.name, expected, actual);
-                }
-            }
+            assert!(
+                serde_json::from_str::<Message>(&json).is_err(),
+                "{name}: non-object arguments were accepted"
+            );
         }
     }
 }

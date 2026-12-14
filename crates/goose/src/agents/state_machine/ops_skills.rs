@@ -26,14 +26,14 @@ impl SkillSource<Session> for GooseSkillSource {
         skill: &SourceEntry,
         relative_path: &Path,
     ) -> Result<String> {
-        let skill_dir = Path::new(&skill.path).canonicalize()?;
+        let skill_dir = Path::new(&skill.path);
         let name = format!(
             "{}/{}",
             skill.name,
             relative_path.to_string_lossy().replace('\\', "/")
         );
         Ok(crate::skills::load_supporting_file(
-            &skill_dir,
+            skill_dir,
             relative_path,
             &name,
         )?)
@@ -78,7 +78,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn reads_supporting_file_under_symlinked_directory() {
+    async fn rejects_supporting_file_under_symlinked_directory() {
         let tempdir = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(tempdir.path()).unwrap();
         let references = root.join("real-skills/test-skill/references");
@@ -87,7 +87,7 @@ mod tests {
         std::os::unix::fs::symlink(root.join("real-skills"), root.join("linked-skills")).unwrap();
         let linked_skill_dir = root.join("linked-skills/test-skill");
 
-        let content = GooseSkillSource
+        let result = GooseSkillSource
             .read_supporting_file(
                 &skill_at(
                     &linked_skill_dir,
@@ -95,9 +95,8 @@ mod tests {
                 ),
                 Path::new("references/guide.md"),
             )
-            .await
-            .unwrap();
+            .await;
 
-        assert!(content.contains("Symlinked guidance."));
+        assert!(result.is_err());
     }
 }

@@ -581,17 +581,10 @@ fn test_update_session_project_rejects_unknown_persisted_session_type() {
             )
             .await
             .unwrap();
-        let db_path = data_root
-            .path()
-            .join(goose::session::session_manager::SESSIONS_FOLDER)
-            .join(goose::session::session_manager::DB_NAME);
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(db_path))
-            .await
-            .unwrap();
-        sqlx::query("UPDATE sessions SET session_type = 'future_type' WHERE id = ?")
+        let pool = session_manager.storage().pool().await.unwrap();
+        sqlx::query("UPDATE sessions SET session_type = 'future_type' WHERE id = $1")
             .bind(&session.id)
-            .execute(&pool)
+            .execute(pool)
             .await
             .unwrap();
 
@@ -616,12 +609,13 @@ fn test_update_session_project_rejects_unknown_persisted_session_type() {
             .unwrap_err();
         assert_eq!(error.code, ErrorCode::ResourceNotFound);
 
-        let project_id =
-            sqlx::query_scalar::<_, Option<String>>("SELECT project_id FROM sessions WHERE id = ?")
-                .bind(&session.id)
-                .fetch_one(&pool)
-                .await
-                .unwrap();
+        let project_id = sqlx::query_scalar::<_, Option<String>>(
+            "SELECT project_id FROM sessions WHERE id = $1",
+        )
+        .bind(&session.id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
         assert_eq!(project_id, None);
     });
 }

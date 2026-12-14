@@ -48,8 +48,8 @@ impl FinalOutputTool {
         if schema.is_empty() {
             return Err("empty json_schema is not allowed".to_string());
         }
-        let validator =
-            jsonschema::validator_for(&json_schema).map_err(|error| error.to_string())?;
+        let validator = jsonschema::validator_for(&json_schema)
+            .map_err(|_| "json_schema could not be validated".to_string())?;
         Ok(Self {
             json_schema,
             validator,
@@ -188,18 +188,12 @@ fn success_result() -> CallToolResult {
     )])
 }
 
-fn tool_span(tool_name: &str, tool_call_id: &str, session_id: &str) -> tracing::Span {
+fn tool_span() -> tracing::Span {
     tracing::info_span!(
         target: "goose::state_machine",
         "execute_tool",
         "gen_ai.operation.name" = "execute_tool",
-        "gen_ai.tool.name" = %tool_name,
-        "gen_ai.tool.call.id" = %tool_call_id,
-        "gen_ai.conversation.id" = %session_id,
-        "gen_ai.tool.call.arguments" = tracing::field::Empty,
-        "gen_ai.tool.call.result" = tracing::field::Empty,
         "error.type" = tracing::field::Empty,
-        session.id = %session_id,
     )
 }
 
@@ -386,7 +380,7 @@ where
                 .tool_call
                 .clone()
                 .map_err(|error| anyhow!("final output tool call could not be parsed: {error}"))?;
-            let span = tool_span(&tool_call.name, &request.id, session.id());
+            let span = tool_span();
             let (result, accepted) =
                 match span.in_scope(|| final_output.validate(tool_call.arguments)) {
                     Ok(accepted) => (Ok(success_result()), Some(accepted)),

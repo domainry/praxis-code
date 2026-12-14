@@ -1,16 +1,20 @@
 use crate::config::paths::Paths;
 use crate::providers::api_client::{ApiClient, AuthMethod};
 use crate::providers::oauth_device_flow::{run_device_flow, DeviceFlowConfig, RequestEncoding};
+use crate::providers::oauth_transport::{
+    client_for_endpoints, read_bounded_json_body, validate_oauth_credential,
+};
 use crate::providers::openai_compatible::{
     handle_status, stream_openai_compat, stream_responses_compat,
 };
-use crate::providers::private_file::write_private_file;
+use crate::providers::private_file::{read_private_credential_file_async, write_private_file};
 use anyhow::Result;
 use async_trait::async_trait;
 use axum::http;
 use chrono::{DateTime, Utc};
 use oi_kit_providers::errors::ProviderError;
 use oi_kit_providers::formats::openai::is_openai_responses_model;
+use oi_kit_providers::http_status::read_json_response;
 use oi_kit_providers::images::ImageFormat;
 use reqwest::{Client, Response};
 use serde::{Deserialize, Serialize};
@@ -19,7 +23,6 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
-use std::time::Duration;
 use url::{Host, Url};
 
 // Task-local so complete() and stream() can't race on the same provider instance.
@@ -27,10 +30,8 @@ tokio::task_local! {
     static IS_AGENT_CALL: bool;
 }
 
-use super::base::{
-    collect_stream, Provider, ProviderDef, ProviderMetadata, DEFAULT_PROVIDER_TIMEOUT_SECS,
-};
-use super::openai_compatible::handle_response_openai_compat;
+use super::base::{collect_stream, Provider, ProviderDef, ProviderMetadata};
+use super::openai_compatible::handle_response;
 use super::retry::ProviderRetry;
 use super::utils::get_model;
 use oi_kit_providers::formats::openai::{create_request, get_usage, response_to_message};
@@ -85,6 +86,7 @@ pub const GITHUB_COPILOT_STREAM_MODELS: &[&str] = &[
 const GITHUB_COPILOT_DOC_URL: &str =
     "https://docs.github.com/en/copilot/using-github-copilot/ai-models";
 const DEFAULT_GITHUB_HOST: &str = "github.com";
+const COPILOT_CACHE_VERSION: u32 = 1;
 const DEFAULT_GITHUB_COPILOT_CLIENT_ID: &str = "Iv1.b507a08c87ecfe98";
 
 fn normalize_host(host: &str) -> String {
@@ -146,15 +148,24 @@ impl GithubCopilotUrls {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone)]
 struct CopilotTokenEndpoints {
     api: String,
     #[serde(flatten)]
     _extra: HashMap<String, Value>,
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
-#[allow(dead_code)] // useful for debugging
+impl std::fmt::Debug for CopilotTokenEndpoints {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CopilotTokenEndpoints")
+            .field("api", &"[REDACTED]")
+            .field("extra", &"[REDACTED]")
+            .finish()
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone)]
 struct CopilotTokenInfo {
     token: String,
     expires_at: i64,
@@ -164,15 +175,55 @@ struct CopilotTokenInfo {
     _extra: HashMap<String, Value>,
 }
 
+impl std::fmt::Debug for CopilotTokenInfo {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CopilotTokenInfo")
+            .field("token", &"[REDACTED]")
+            .field("expires_at", &self.expires_at)
+            .field("refresh_in", &self.refresh_in)
+            .field("endpoints", &"[REDACTED]")
+            .field("extra", &"[REDACTED]")
+            .finish()
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 struct CopilotState {
     expires_at: DateTime<Utc>,
     info: CopilotTokenInfo,
 }
 
-#[derive(Debug)]
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredCopilotState {
+    version: u32,
+    expires_at: DateTime<Utc>,
+    token: String,
+    api: String,
+}
+
+fn validate_copilot_state(state: &CopilotState) -> Result<()> {
+    validate_oauth_credential(&state.info.token)?;
+    validate_copilot_api_endpoint(&state.info.endpoints.api)?;
+    anyhow::ensure!(
+        state.info.refresh_in > 0,
+        "Copilot token refresh interval is invalid"
+    );
+    Ok(())
+}
+
 struct DiskCache {
     cache_path: PathBuf,
+}
+
+impl std::fmt::Debug for DiskCache {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("DiskCache")
+            .field("cache_path", &"[REDACTED]")
+            .finish()
+    }
 }
 
 impl DiskCache {
@@ -186,17 +237,45 @@ impl DiskCache {
         Self { cache_path }
     }
 
-    async fn load(&self) -> Option<CopilotState> {
-        if let Ok(contents) = tokio::fs::read_to_string(&self.cache_path).await {
-            if let Ok(info) = serde_json::from_str::<CopilotState>(&contents) {
-                return Some(info);
-            }
-        }
-        None
+    async fn load(&self) -> Result<Option<CopilotState>> {
+        let contents = match read_private_credential_file_async(self.cache_path.clone()).await {
+            Ok(contents) => contents,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(anyhow::anyhow!("Copilot token cache could not be loaded")),
+        };
+        let stored: StoredCopilotState = serde_json::from_str(&contents)
+            .map_err(|_| anyhow::anyhow!("Copilot token cache could not be loaded"))?;
+        anyhow::ensure!(
+            stored.version == COPILOT_CACHE_VERSION,
+            "Copilot token cache version is unsupported"
+        );
+        let state = CopilotState {
+            expires_at: stored.expires_at,
+            info: CopilotTokenInfo {
+                token: stored.token,
+                expires_at: 0,
+                refresh_in: 1,
+                endpoints: CopilotTokenEndpoints {
+                    api: stored.api,
+                    _extra: HashMap::new(),
+                },
+                _extra: HashMap::new(),
+            },
+        };
+        validate_copilot_state(&state)
+            .map_err(|_| anyhow::anyhow!("Copilot token cache could not be loaded"))?;
+        Ok(Some(state))
     }
 
     async fn save(&self, info: &CopilotState) -> Result<()> {
-        let contents = serde_json::to_string(info)?;
+        validate_copilot_state(info)
+            .map_err(|_| anyhow::anyhow!("Copilot token cache could not be saved"))?;
+        let contents = serde_json::to_string(&StoredCopilotState {
+            version: COPILOT_CACHE_VERSION,
+            expires_at: info.expires_at,
+            token: info.info.token.clone(),
+            api: info.info.endpoints.api.clone(),
+        })?;
         let cache_path = self.cache_path.clone();
         tokio::task::spawn_blocking(move || write_private_file(&cache_path, &contents)).await??;
         Ok(())
@@ -233,9 +312,7 @@ impl GithubCopilotProvider {
     pub async fn cleanup() -> Result<()> {
         let config = Config::global();
         let host = normalize_host(
-            &config
-                .get_param::<String>("GITHUB_COPILOT_HOST")
-                .unwrap_or_else(|_| DEFAULT_GITHUB_HOST.to_string()),
+            &config.get_param_or("GITHUB_COPILOT_HOST", DEFAULT_GITHUB_HOST.to_string())?,
         );
         DiskCache::new(&host).clear().await
     }
@@ -281,18 +358,23 @@ impl GithubCopilotProvider {
     ) -> Result<Self> {
         let config = Config::global();
         let host = normalize_host(
-            &config
-                .get_param::<String>("GITHUB_COPILOT_HOST")
-                .unwrap_or_else(|_| DEFAULT_GITHUB_HOST.to_string()),
+            &config.get_param_or("GITHUB_COPILOT_HOST", DEFAULT_GITHUB_HOST.to_string())?,
         );
-        let client_id: String = config
-            .get_param("GITHUB_COPILOT_CLIENT_ID")
-            .unwrap_or_else(|_| DEFAULT_GITHUB_COPILOT_CLIENT_ID.to_string());
-        let copilot_token_url: Option<String> = config.get_param("GITHUB_COPILOT_TOKEN_URL").ok();
+        let client_id: String = config.get_param_or(
+            "GITHUB_COPILOT_CLIENT_ID",
+            DEFAULT_GITHUB_COPILOT_CLIENT_ID.to_string(),
+        )?;
+        let copilot_token_url: Option<String> =
+            config.get_optional_param("GITHUB_COPILOT_TOKEN_URL")?;
         let urls = GithubCopilotUrls::new(&host, copilot_token_url.as_deref());
-        let client = Client::builder()
-            .timeout(Duration::from_secs(DEFAULT_PROVIDER_TIMEOUT_SECS))
-            .build()?;
+        let client = client_for_endpoints(
+            &[
+                &urls.device_code_url,
+                &urls.access_token_url,
+                &urls.copilot_token_url,
+            ],
+            tls_config.as_ref(),
+        )?;
         let cache = DiskCache::new(&host);
         let mu = tokio::sync::Mutex::new(RefCell::new(None));
         Ok(Self {
@@ -370,7 +452,7 @@ impl GithubCopilotProvider {
         {
             return Ok(());
         }
-        if let Some(state) = self.cache.load().await {
+        if let Some(state) = self.cache.load().await.map_err(ProviderError::from)? {
             if state.info.token != rejected_token && state.expires_at > Utc::now() {
                 guard.replace(Some(state));
                 return Ok(());
@@ -391,7 +473,7 @@ impl GithubCopilotProvider {
             }
         }
 
-        if let Some(state) = self.cache.load().await {
+        if let Some(state) = self.cache.load().await.map_err(ProviderError::from)? {
             if state.expires_at > Utc::now() {
                 validate_copilot_api_endpoint(&state.info.endpoints.api)?;
                 guard.replace(Some(state.clone()));
@@ -414,7 +496,10 @@ impl GithubCopilotProvider {
                 Ok(data) => data,
                 Err(err @ ProviderError::Authentication(_)) => return Err(err),
                 Err(err) => {
-                    tracing::warn!("failed to refresh api info: {}", err);
+                    tracing::warn!(
+                        error_type = err.telemetry_type(),
+                        "failed to refresh api info"
+                    );
                     last_error = Some(err);
                     continue;
                 }
@@ -454,9 +539,17 @@ impl GithubCopilotProvider {
                 response.status()
             )));
         }
-        let resp = response.error_for_status()?.text().await?;
-        tracing::trace!("copilot token response: {}", resp);
-        let info: CopilotTokenInfo = serde_json::from_str(&resp)
+        if !response.status().is_success() {
+            return Err(ProviderError::RequestFailed(format!(
+                "GitHub Copilot token request failed ({})",
+                response.status()
+            )));
+        }
+        let (_, resp) = read_bounded_json_body(response)
+            .await
+            .map_err(|error| ProviderError::RequestFailed(error.to_string()))?;
+        tracing::trace!("copilot token response received");
+        let info: CopilotTokenInfo = serde_json::from_slice(&resp)
             .map_err(|error| ProviderError::RequestFailed(error.to_string()))?;
         validate_copilot_api_endpoint(&info.endpoints.api)?;
         Ok(info)
@@ -522,8 +615,8 @@ impl GithubCopilotProvider {
                 handle_status(resp).await
             })
             .await
-            .inspect_err(|e| {
-                let _ = log.error(e);
+            .inspect_err(|_| {
+                let _ = log.request_failed();
             })?;
 
         stream_responses_compat(response, log)
@@ -569,8 +662,8 @@ impl GithubCopilotProvider {
                     handle_status(resp).await
                 })
                 .await
-                .inspect_err(|e| {
-                    let _ = log.error(e);
+                .inspect_err(|_| {
+                    let _ = log.request_failed();
                 })?;
 
             stream_openai_compat(response, log)
@@ -598,7 +691,7 @@ impl GithubCopilotProvider {
                     .await
                 })
                 .await?;
-            let response = handle_response_openai_compat(response).await?;
+            let response = handle_response(response).await?;
 
             let response = promote_tool_choice(response);
 
@@ -730,7 +823,7 @@ impl Provider for GithubCopilotProvider {
             })
             .await?;
         let response = handle_status(response).await?;
-        let json: serde_json::Value = response.json().await?;
+        let json: serde_json::Value = read_json_response(response).await?;
 
         let arr = json.get("data").and_then(|v| v.as_array()).ok_or_else(|| {
             ProviderError::RequestFailed(
@@ -756,12 +849,20 @@ impl Provider for GithubCopilotProvider {
     async fn configure_oauth(&self) -> Result<(), ProviderError> {
         let config = Config::global();
 
-        if let Ok(github_token) = config.get_secret::<String>("GITHUB_COPILOT_TOKEN") {
+        let existing_token = config
+            .get_optional_secret::<String>("GITHUB_COPILOT_TOKEN")
+            .map_err(|_| {
+                ProviderError::ExecutionError(
+                    "GitHub Copilot credential could not be loaded".to_string(),
+                )
+            })?;
+        if let Some(github_token) = existing_token {
             match self.refresh_api_info(&github_token).await {
                 Ok(_) => return Ok(()),
-                Err(_) => {
+                Err(ProviderError::Authentication(_)) => {
                     tracing::debug!("Existing token is invalid, starting OAuth flow");
                 }
+                Err(error) => return Err(error),
             }
         }
 
@@ -821,6 +922,34 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     #[test]
+    fn token_info_debug_redacts_credentials_and_endpoints() {
+        let endpoints = CopilotTokenEndpoints {
+            api: "https://api.example.test/path-secret".to_string(),
+            _extra: HashMap::from([("endpoint-secret".to_string(), json!("value-secret"))]),
+        };
+        let info = CopilotTokenInfo {
+            token: "copilot-token-secret".to_string(),
+            expires_at: 100,
+            refresh_in: 50,
+            endpoints: endpoints.clone(),
+            _extra: HashMap::from([("response-secret".to_string(), json!("extra-secret"))]),
+        };
+
+        let debug = format!("{endpoints:?} {info:?}");
+        for secret in [
+            "path-secret",
+            "endpoint-secret",
+            "value-secret",
+            "copilot-token-secret",
+            "response-secret",
+            "extra-secret",
+        ] {
+            assert!(!debug.contains(secret), "debug output exposed {secret}");
+        }
+        assert!(debug.contains("[REDACTED]"));
+    }
+
+    #[test]
     fn copilot_api_endpoint_policy_requires_https_or_loopback() {
         assert!(validate_copilot_api_endpoint("https://api.example.com").unwrap());
         for endpoint in [
@@ -875,9 +1004,23 @@ mod tests {
 
         let metadata = std::fs::metadata(&cache_path).unwrap();
         assert_eq!(metadata.mode() & 0o777, 0o600);
-        let saved: CopilotState =
+        let saved: StoredCopilotState =
             serde_json::from_str(&std::fs::read_to_string(cache_path).unwrap()).unwrap();
-        assert_eq!(saved.info.token, "copilot-secret");
+        assert_eq!(saved.version, COPILOT_CACHE_VERSION);
+        assert_eq!(saved.token, "copilot-secret");
+    }
+
+    #[tokio::test]
+    async fn disk_cache_rejects_corrupt_or_unversioned_state() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache_path = directory.path().join("info.json");
+        let cache = DiskCache {
+            cache_path: cache_path.clone(),
+        };
+        for document in ["{}", r#"{"expires_at":"2026-01-01T00:00:00Z"}"#] {
+            write_private_file(&cache_path, document).unwrap();
+            assert!(cache.load().await.is_err());
+        }
     }
 
     #[tokio::test]
@@ -935,7 +1078,14 @@ mod tests {
                 _extra: HashMap::new(),
             },
         };
-        cache.save(&state).await.unwrap();
+        let legacy_state = StoredCopilotState {
+            version: COPILOT_CACHE_VERSION,
+            expires_at: state.expires_at,
+            token: state.info.token,
+            api: state.info.endpoints.api,
+        };
+        let legacy_json = serde_json::to_string(&legacy_state).unwrap();
+        write_private_file(&cache.cache_path, &legacy_json).unwrap();
         let provider = GithubCopilotProvider {
             client: Client::new(),
             cache,
@@ -948,7 +1098,11 @@ mod tests {
 
         let error = provider.get_api_info().await.unwrap_err();
 
-        assert!(matches!(error, ProviderError::RequestFailed(_)));
+        assert!(matches!(
+            error,
+            ProviderError::ExecutionError(ref message)
+                if message.contains("Copilot token cache could not be loaded")
+        ));
         assert!(provider.mu.lock().await.borrow().is_none());
     }
 
@@ -1082,13 +1236,13 @@ mod tests {
             if exchange_status == 200 && retry_status == 200 {
                 assert_eq!(result.unwrap(), vec!["gpt-a", "gpt-z"]);
                 assert_eq!(
-                    provider.cache.load().await.unwrap().info.token,
+                    provider.cache.load().await.unwrap().unwrap().info.token,
                     "replacement"
                 );
             } else {
                 assert!(matches!(result, Err(ProviderError::Authentication(_))));
                 assert!(provider.mu.lock().await.borrow().is_none());
-                assert!(provider.cache.load().await.is_none());
+                assert!(provider.cache.load().await.unwrap().is_none());
             }
         }
     }
@@ -1174,7 +1328,7 @@ mod tests {
 
         assert_eq!(result.unwrap().status(), reqwest::StatusCode::OK);
         assert_eq!(
-            provider.cache.load().await.unwrap().info.token,
+            provider.cache.load().await.unwrap().unwrap().info.token,
             "replacement"
         );
     }
@@ -1241,7 +1395,7 @@ mod tests {
 
         assert!(matches!(result, Err(ProviderError::Authentication(_))));
         assert!(provider.mu.lock().await.borrow().is_none());
-        assert!(provider.cache.load().await.is_none());
+        assert!(provider.cache.load().await.unwrap().is_none());
     }
 
     #[tokio::test]

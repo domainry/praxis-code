@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type")]
+#[serde(tag = "type", deny_unknown_fields)]
 pub enum SamplingConfig {
     Greedy,
     Temperature {
@@ -40,9 +40,8 @@ pub enum ToolCallingMode {
 }
 
 #[derive(Debug, Clone, Default, Hash, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ChatTemplate {
-    #[serde(alias = "auto")]
     #[default]
     Embedded,
     Builtin {
@@ -54,6 +53,7 @@ pub enum ChatTemplate {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ModelSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend_id: Option<String>,

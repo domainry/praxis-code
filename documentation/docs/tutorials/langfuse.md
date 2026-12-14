@@ -17,30 +17,25 @@ This tutorial covers how to integrate goose with Langfuse to monitor your goose 
 
 ## Configure goose to Connect to Langfuse
 
-Set the environment variables so that goose (written in Rust) can connect to the Langfuse server.
+Langfuse export is disabled unless it is explicitly enabled. Configure the canonical keys below; the secret key should be supplied through the normal goose secret configuration path rather than committed to a project file.
 
 ```bash
-export LANGFUSE_INIT_PROJECT_PUBLIC_KEY=pk-lf-...
-export LANGFUSE_INIT_PROJECT_SECRET_KEY=sk-lf-...
+export LANGFUSE_ENABLED=true
+export LANGFUSE_PUBLIC_KEY=pk-lf-...
+export LANGFUSE_SECRET_KEY=sk-lf-...
 export LANGFUSE_URL=https://cloud.langfuse.com # EU data region 🇪🇺
 
 # https://us.cloud.langfuse.com if you're using the US region 🇺🇸
-# https://localhost:3000 if you're self-hosting
+# http://localhost:3000 is also allowed for loopback-only local development
 ```
 
-By default, traces exclude model messages and tool arguments and results. To include that content, explicitly enable content capture:
-
-```bash
-export OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=true
-```
-
-Only enable content capture when your telemetry storage is appropriate for potentially sensitive content.
+The Langfuse observer exports only a closed set of low-sensitivity operation names, request settings, and token counters. Prompts, model responses, tool names, tool arguments, tool results, model identifiers, session identifiers, arbitrary log fields, and remote error bodies are never accepted by this observer. The OpenTelemetry content-capture setting does not widen the Langfuse allowlist.
 
 ## Run goose with Langfuse Integration
 
 Now, you can run goose and monitor your AI requests and actions through Langfuse.
 
-With goose running and the environment variables set, Langfuse will start capturing traces of your goose activities.
+With goose running and all four canonical values set, Langfuse will start capturing low-sensitivity performance traces. Managed Praxis Runtime processes never install this observer.
 
 _[Example trace (public) in Langfuse](https://cloud.langfuse.com/project/cloramnkj0002jz088vzn1ja4/traces/cea4ed38-0c44-4b0a-8c20-4b0b6b9e8d73?timestamp=2025-01-31T15%3A52%3A30.362Z&observation=7c8e5807-3c29-4c28-9c6f-7d7427be401f)_
 

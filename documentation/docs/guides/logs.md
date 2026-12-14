@@ -9,9 +9,9 @@ goose uses a unified storage system for conversations and interactions. All conv
 
 | **Type**            | **Unix-like (macOS, Linux)**              | **Windows**                              |
 |---------------------|----------------------------------------|---------------------------------------------|
-| **Command History** | `~/.config/goose/history.txt`          | `%APPDATA%\Block\goose\data\history.txt`    |
-| **Session Records** | `~/.local/share/goose/sessions/sessions.db` | `%APPDATA%\Block\goose\data\sessions\sessions.db` |
-| **System Logs**     | `~/.local/state/goose/logs/`           | `%APPDATA%\Block\goose\data\logs\`          |
+| **Command History** | `~/.config/praxis-code/history.txt`          | `%APPDATA%\Domainry\Praxis Code\data\history.txt`    |
+| **Session Records** | `~/.local/share/praxis-code/sessions/praxis-code.db` | `%APPDATA%\Domainry\Praxis Code\data\sessions\praxis-code.db` |
+| **System Logs**     | `~/.local/state/praxis-code/logs/`           | `%APPDATA%\Domainry\Praxis Code\data\logs\`          |
 
 :::info Privacy
 goose is a local application and all goose log files are stored locally. These logs are never sent to external servers or third parties, ensuring that all goose data remains private and under your control.
@@ -24,20 +24,15 @@ goose stores command history persistently across chat sessions, allowing goose t
 
 Command history logs are stored in:
 
-* Unix-like: ` ~/.config/goose/history.txt`
-* Windows: `%APPDATA%\Block\goose\data\history.txt`
+* Unix-like: `~/.config/praxis-code/history.txt`
+* Windows: `%APPDATA%\Domainry\Praxis Code\data\history.txt`
 
 ## Session Records
 
 goose maintains session records that track the conversation history and interactions for each session. 
 Sessions are stored in an SQLite database at:
-- **Unix-like**: `~/.local/share/goose/sessions/sessions.db`
-- **Windows**: `%APPDATA%\Block\goose\data\sessions\sessions.db`
-
-:::info Session Storage Migration
-Prior to version 1.10.0, goose stored session records in individual `.jsonl` files under  `~/.local/share/goose/sessions/`.
-When you upgrade to v1.10.0 or later, your existing sessions are automatically imported into the database. Legacy `.jsonl` files remain on disk but are no longer managed by goose.
-:::
+- **Unix-like**: `~/.local/share/praxis-code/sessions/praxis-code.db`
+- **Windows**: `%APPDATA%\Domainry\Praxis Code\data\sessions\praxis-code.db`
 
 This database contains all saved session data including:
 - Session metadata (ID, name, working directory, timestamps)

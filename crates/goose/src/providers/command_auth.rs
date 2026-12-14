@@ -1,16 +1,21 @@
 use anyhow::Result;
 use async_trait::async_trait;
 use oi_kit_providers::declarative::AuthConfig;
+use reqwest::header;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::io::AsyncReadExt;
 use tokio::sync::RwLock;
 
 use super::api_client::AuthProvider;
-use crate::subprocess::configure_subprocess;
+use crate::config::Config;
+use crate::subprocess::{configure_subprocess, SubprocessExt};
 
 const DEFAULT_AUTH_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
-const MAX_STDERR_BYTES: usize = 500;
+const AUTH_COMMAND_STDOUT_TIMEOUT: Duration = Duration::from_secs(1);
+const MAX_AUTH_TOKEN_BYTES: usize = 16 * 1024;
 
 struct CachedCredential {
     token: String,
@@ -40,7 +45,12 @@ impl CommandAuthProvider {
         auth_config: &AuthConfig,
         header_name: impl Into<String>,
         header_value_prefix: impl Into<String>,
-    ) -> Self {
+    ) -> Result<Self> {
+        auth_config.validate()?;
+        anyhow::ensure!(
+            !Config::global().has_runtime_overrides(),
+            "Provider auth commands are disabled in managed Runtime"
+        );
         // Made absolute up front: `cwd` doubles as both `current_dir` for the
         // spawned process and the join base in `resolve_program`, and a
         // relative value would otherwise be applied twice (once by us, once
@@ -51,16 +61,20 @@ impl CommandAuthProvider {
             .as_ref()
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."));
-        let cwd = std::env::current_dir()
-            .map(|base| {
-                if cwd.is_absolute() {
-                    cwd.clone()
-                } else {
-                    base.join(&cwd)
-                }
-            })
-            .unwrap_or(cwd);
-        Self {
+        let cwd = if cwd.is_absolute() {
+            cwd
+        } else {
+            std::env::current_dir()
+                .map_err(|_| anyhow::anyhow!("Provider auth working directory is unavailable"))?
+                .join(cwd)
+        };
+        let header_name = header_name.into();
+        let header_value_prefix = header_value_prefix.into();
+        header::HeaderName::from_bytes(header_name.as_bytes())
+            .map_err(|_| anyhow::anyhow!("Provider auth header name is invalid"))?;
+        header::HeaderValue::from_str(&header_value_prefix)
+            .map_err(|_| anyhow::anyhow!("Provider auth header prefix is invalid"))?;
+        Ok(Self {
             command: auth_config.command.clone(),
             args: auth_config.args.clone(),
             refresh_interval: Duration::from_secs(auth_config.refresh_interval),
@@ -69,16 +83,13 @@ impl CommandAuthProvider {
                 .map(Duration::from_secs)
                 .unwrap_or(DEFAULT_AUTH_COMMAND_TIMEOUT),
             cwd,
-            header_name: header_name.into(),
-            header_value_prefix: header_value_prefix.into(),
+            header_name,
+            header_value_prefix,
             cached: Arc::new(RwLock::new(None)),
-        }
+        })
     }
 
     async fn fetch_token(&self) -> Result<String> {
-        // Spawned directly, never through a shell, so `args` is never
-        // shell-interpolated. Inherits goose's full environment, since the
-        // same user configures goose and writes the script.
         let program = resolve_program(&self.command, &self.cwd);
         let mut command = tokio::process::Command::new(&program);
         command
@@ -91,66 +102,52 @@ impl CommandAuthProvider {
             // child alone wouldn't take a shell pipeline's descendants with
             // it, since `configure_subprocess` puts the child in its own
             // new process group.
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true);
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .scrub_inherited_sensitive_environment();
         configure_subprocess(&mut command);
 
-        let child = command
+        let mut child = command
             .spawn()
-            .map_err(|e| anyhow::anyhow!("failed to run auth command '{}': {}", self.command, e))?;
-        #[cfg(unix)]
+            .map_err(|_| anyhow::anyhow!("Provider auth command could not be started"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("Provider auth command output is unavailable"))?;
+        let mut stdout_task = tokio::spawn(read_auth_command_stdout(stdout));
         let pid = child.id();
-
-        let output = match tokio::time::timeout(self.timeout, child.wait_with_output()).await {
-            Ok(result) => result.map_err(|e| {
-                anyhow::anyhow!("failed to run auth command '{}': {}", self.command, e)
-            })?,
+        let status = match tokio::time::timeout(self.timeout, child.wait()).await {
+            Ok(Ok(status)) => status,
+            Ok(Err(_)) => {
+                terminate_auth_command_process_group(pid);
+                let _ = child.kill().await;
+                stdout_task.abort();
+                anyhow::bail!("Provider auth command failed");
+            }
             Err(_) => {
-                #[cfg(unix)]
-                if let Some(pid) = pid {
-                    // SAFETY: signals only the process group `configure_subprocess`
-                    // put this child in (negative pid), never an unrelated group.
-                    unsafe {
-                        libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
-                    }
-                }
-                anyhow::bail!(
-                    "auth command '{}' timed out after {:?}",
-                    self.command,
-                    self.timeout
-                );
+                terminate_auth_command_process_group(pid);
+                let _ = child.kill().await;
+                stdout_task.abort();
+                anyhow::bail!("Provider auth command timed out");
             }
         };
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            anyhow::bail!(
-                "auth command '{}' exited with {}: {}",
-                self.command,
-                output.status,
-                truncate(&stderr, MAX_STDERR_BYTES)
-            );
-        }
-
-        let token = String::from_utf8(output.stdout)
-            .map_err(|_| {
-                anyhow::anyhow!(
-                    "auth command '{}' wrote non-UTF-8 data to stdout",
-                    self.command
-                )
-            })?
-            .trim()
-            .to_string();
-        if token.is_empty() {
-            anyhow::bail!(
-                "auth command '{}' produced an empty credential",
-                self.command
-            );
-        }
-
-        Ok(token)
+        let stdout = match tokio::time::timeout(AUTH_COMMAND_STDOUT_TIMEOUT, &mut stdout_task).await
+        {
+            Ok(Ok(result)) => result?,
+            Ok(Err(_)) => {
+                terminate_auth_command_process_group(pid);
+                anyhow::bail!("Provider auth command output task failed");
+            }
+            Err(_) => {
+                terminate_auth_command_process_group(pid);
+                stdout_task.abort();
+                anyhow::bail!("Provider auth command output timed out");
+            }
+        };
+        anyhow::ensure!(status.success(), "Provider auth command failed");
+        parse_auth_command_token(stdout, &self.header_value_prefix)
     }
 
     /// `refresh_interval: 0` means "never expire proactively" — matching
@@ -161,6 +158,48 @@ impl CommandAuthProvider {
         self.refresh_interval.is_zero() || cached.fetched_at.elapsed() < self.refresh_interval
     }
 }
+
+async fn read_auth_command_stdout(stdout: tokio::process::ChildStdout) -> Result<Vec<u8>> {
+    let mut stdout = stdout.take((MAX_AUTH_TOKEN_BYTES + 1) as u64);
+    let mut bytes = Vec::new();
+    stdout
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|_| anyhow::anyhow!("Provider auth command output could not be read"))?;
+    anyhow::ensure!(
+        bytes.len() <= MAX_AUTH_TOKEN_BYTES,
+        "Provider auth command returned too much data"
+    );
+    Ok(bytes)
+}
+
+fn parse_auth_command_token(bytes: Vec<u8>, header_value_prefix: &str) -> Result<String> {
+    let output = String::from_utf8(bytes)
+        .map_err(|_| anyhow::anyhow!("Provider auth command returned invalid data"))?;
+    let token = output
+        .strip_suffix("\r\n")
+        .or_else(|| output.strip_suffix('\n'))
+        .unwrap_or(&output);
+    anyhow::ensure!(
+        !token.is_empty() && token.trim() == token,
+        "Provider auth command returned invalid data"
+    );
+    header::HeaderValue::from_str(&format!("{header_value_prefix}{token}"))
+        .map_err(|_| anyhow::anyhow!("Provider auth command returned invalid data"))?;
+    Ok(token.to_string())
+}
+
+#[cfg(unix)]
+fn terminate_auth_command_process_group(pid: Option<u32>) {
+    if let Some(pid) = pid {
+        unsafe {
+            libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn terminate_auth_command_process_group(_pid: Option<u32>) {}
 
 /// A bare command name (no path separator) is left alone for `PATH` lookup;
 /// an absolute path is used as-is; a relative path is resolved against `cwd`.
@@ -173,17 +212,6 @@ fn resolve_program(command: &str, cwd: &Path) -> PathBuf {
         return cwd.join(path);
     }
     PathBuf::from(command)
-}
-
-fn truncate(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut end = max_bytes;
-    while !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    s.get(..end).unwrap_or(s)
 }
 
 #[async_trait]
@@ -300,6 +328,21 @@ mod tests {
         )
     }
 
+    #[cfg(unix)]
+    fn fail_after_stderr_command(text: &str) -> (&'static str, Vec<String>) {
+        (
+            "sh",
+            vec!["-c".to_string(), format!("echo {text} >&2; exit 1")],
+        )
+    }
+    #[cfg(windows)]
+    fn fail_after_stderr_command(text: &str) -> (&'static str, Vec<String>) {
+        (
+            "cmd",
+            vec!["/C".to_string(), format!("echo {text} 1>&2 & exit 1")],
+        )
+    }
+
     #[tokio::test]
     async fn caches_token_within_refresh_interval() {
         // A fresh value on every invocation, so two equal results back-to-back
@@ -309,7 +352,8 @@ mod tests {
             &auth_config(command, args, 3600),
             "Authorization",
             "Bearer ",
-        );
+        )
+        .unwrap();
 
         let (header, first) = provider.get_auth_header().await.unwrap();
         assert_eq!(header, "Authorization");
@@ -322,7 +366,8 @@ mod tests {
     async fn refetches_after_ttl_expires() {
         let (command, args) = distinct_value_command();
         let provider =
-            CommandAuthProvider::new(&auth_config(command, args, 1), "Authorization", "Bearer ");
+            CommandAuthProvider::new(&auth_config(command, args, 1), "Authorization", "Bearer ")
+                .unwrap();
 
         let (_, first) = provider.get_auth_header().await.unwrap();
         tokio::time::sleep(Duration::from_millis(1100)).await;
@@ -338,7 +383,8 @@ mod tests {
         // reactive, on-401 path) invalidates it.
         let (command, args) = distinct_value_command();
         let provider =
-            CommandAuthProvider::new(&auth_config(command, args, 0), "Authorization", "Bearer ");
+            CommandAuthProvider::new(&auth_config(command, args, 0), "Authorization", "Bearer ")
+                .unwrap();
 
         let (_, first) = provider.get_auth_header().await.unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -357,7 +403,8 @@ mod tests {
             &auth_config(command, args, 3600),
             "Authorization",
             "Bearer ",
-        );
+        )
+        .unwrap();
 
         let (_, first) = provider.get_auth_header().await.unwrap();
         provider.refresh_credentials().await.unwrap();
@@ -371,7 +418,7 @@ mod tests {
         let (command, args) = sleep_seconds_command(5);
         let mut config = auth_config(command, args, 3600);
         config.timeout_seconds = Some(1);
-        let provider = CommandAuthProvider::new(&config, "Authorization", "Bearer ");
+        let provider = CommandAuthProvider::new(&config, "Authorization", "Bearer ").unwrap();
 
         let start = Instant::now();
         let result = provider.get_auth_header().await;
@@ -386,7 +433,8 @@ mod tests {
             &auth_config(command, args, 3600),
             "Authorization",
             "Bearer ",
-        );
+        )
+        .unwrap();
         // Seed a valid cached credential, then invalidate it the same way a
         // 401 response does, so the next fetch attempt hits the failing
         // command instead of returning the still-fresh cached value.
@@ -407,10 +455,49 @@ mod tests {
             &auth_config(command, args, 3600),
             "Authorization",
             "Bearer ",
-        );
+        )
+        .unwrap();
 
         let err = provider.get_auth_header().await.unwrap_err();
         assert!(!err.to_string().contains("super-secret-token"));
+    }
+
+    #[tokio::test]
+    async fn error_message_does_not_leak_stderr_or_command_path() {
+        let (command, args) = fail_after_stderr_command("super-secret-token");
+        let mut config = auth_config(command, args, 3600);
+        config.cwd = Some(
+            std::env::current_dir()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+        );
+        let provider = CommandAuthProvider::new(&config, "Authorization", "Bearer ").unwrap();
+
+        let error = provider.get_auth_header().await.unwrap_err().to_string();
+        assert!(!error.contains("super-secret-token"));
+        assert!(!error.contains(&config.cwd.unwrap()));
+    }
+
+    #[test]
+    fn token_output_requires_one_safe_bounded_header_value() {
+        assert_eq!(
+            parse_auth_command_token(b"token\n".to_vec(), "Bearer ").unwrap(),
+            "token"
+        );
+        assert_eq!(
+            parse_auth_command_token(b"token\r\n".to_vec(), "Bearer ").unwrap(),
+            "token"
+        );
+        for output in [
+            b"".as_slice(),
+            b" token\n".as_slice(),
+            b"token\nsecond\n".as_slice(),
+            b"token\nInjected: value".as_slice(),
+            &[0xff, 0xfe],
+        ] {
+            assert!(parse_auth_command_token(output.to_vec(), "Bearer ").is_err());
+        }
     }
 
     #[test]
@@ -442,7 +529,7 @@ mod tests {
         // `current_dir`-ed child process.
         let mut config = auth_config("./get-token", Vec::<&str>::new(), 3600);
         config.cwd = Some("some/relative/dir".to_string());
-        let provider = CommandAuthProvider::new(&config, "Authorization", "Bearer ");
+        let provider = CommandAuthProvider::new(&config, "Authorization", "Bearer ").unwrap();
 
         assert!(provider.cwd.is_absolute());
         assert_eq!(

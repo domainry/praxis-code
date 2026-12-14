@@ -66,10 +66,9 @@ impl<'de> Deserialize<'de> for ModelConfig {
         D: Deserializer<'de>,
     {
         #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
         struct RawModelConfig {
             model_name: String,
-            #[serde(rename = "context_limit")]
-            _context_limit: Option<usize>,
             temperature: Option<f32>,
             max_tokens: Option<i32>,
             toolshim: bool,

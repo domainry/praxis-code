@@ -275,8 +275,8 @@ impl AcpConnection {
         }
 
         let acp_session_id = SessionId::new(session_id.to_string());
-        if let Err(error) = Self::send_active_run_update(cx, &acp_session_id, Some(&run_id)) {
-            warn!(session_id, ?error, "Failed to announce resumed active run");
+        if Self::send_active_run_update(cx, &acp_session_id, Some(&run_id)).is_err() {
+            warn!("Failed to announce resumed active run");
         }
 
         let session_config = SessionConfig {
@@ -297,10 +297,10 @@ impl AcpConnection {
                 Self::send_active_run_update(cx, &acp_session_id, None)?;
                 return Ok(());
             }
-            Err(error) => {
+            Err(_) => {
                 let durable_error = DurableRunError {
                     code: "resume_start_failed".to_string(),
-                    message: error.to_string(),
+                    message: "Coding Agent failed to resume the Run".to_string(),
                     retryable: false,
                 };
                 let _ = self
@@ -308,9 +308,8 @@ impl AcpConnection {
                     .await;
                 self.clear_active_run(session_id, &run_id).await;
                 let _ = Self::send_active_run_update(cx, &acp_session_id, None);
-                return Err(agent_client_protocol::Error::internal_error().data(format!(
-                    "Failed to resume pending tool confirmation: {error}"
-                )));
+                return Err(agent_client_protocol::Error::internal_error()
+                    .data("Failed to resume pending tool confirmation"));
             }
         };
 
@@ -340,26 +339,23 @@ impl AcpConnection {
             let (terminal_status, durable_error) = match &result {
                 Ok(outcome) if outcome.was_cancelled => (DurableRunStatus::Cancelled, None),
                 Ok(_) => (DurableRunStatus::Completed, None),
-                Err(error) => (
+                Err(_) => (
                     DurableRunStatus::Failed,
                     Some(DurableRunError {
                         code: "resumed_agent_stream_failed".to_string(),
-                        message: error.to_string(),
+                        message: "Resumed Coding Agent stream failed".to_string(),
                         retryable: false,
                     }),
                 ),
             };
-            if let Err(error) = server
+            if server
                 .finish_durable_run(&task_run_id, terminal_status, durable_error.as_ref())
                 .await
+                .is_err()
             {
-                warn!(
-                    session_id = task_session_id,
-                    ?error,
-                    "Failed to persist resumed run"
-                );
+                warn!("Failed to persist resumed run");
             }
-            if let Err(error) = server
+            if server
                 .send_session_usage_updates(
                     &task_cx,
                     &task_acp_session_id,
@@ -367,29 +363,18 @@ impl AcpConnection {
                     &mut None,
                 )
                 .await
+                .is_err()
             {
-                warn!(
-                    session_id = task_session_id,
-                    ?error,
-                    "Failed to update usage after resumed ACP turn"
-                );
+                warn!("Failed to update usage after resumed ACP turn");
             }
             server
                 .clear_active_run(&task_session_id, &task_run_id)
                 .await;
-            if let Err(error) = Self::send_active_run_update(&task_cx, &task_acp_session_id, None) {
-                warn!(
-                    session_id = task_session_id,
-                    ?error,
-                    "Failed to clear resumed ACP run status"
-                );
+            if Self::send_active_run_update(&task_cx, &task_acp_session_id, None).is_err() {
+                warn!("Failed to clear resumed ACP run status");
             }
-            if let Err(error) = result {
-                warn!(
-                    session_id = task_session_id,
-                    ?error,
-                    "Resumed ACP state-machine turn failed"
-                );
+            if result.is_err() {
+                warn!("Resumed ACP state-machine turn failed");
             }
         });
 
@@ -420,7 +405,7 @@ impl AcpConnection {
         cx: &ConnectionTo<Client>,
         args: LoadSessionRequest,
     ) -> Result<LoadSessionResponse, agent_client_protocol::Error> {
-        debug!(?args, "load session request");
+        debug!("load session request");
 
         let session_id_str = args.session_id.0.to_string();
 
@@ -429,10 +414,7 @@ impl AcpConnection {
             .session_manager
             .get_session(&session_id_str, true)
             .await
-            .map_err(|_| {
-                agent_client_protocol::Error::resource_not_found(Some(session_id_str.clone()))
-                    .data(format!("Session not found: {}", session_id_str))
-            })?;
+            .map_err(|_| super::session_not_found_error())?;
 
         let cwd = effective_session_cwd(self.session_cwd.as_deref(), &args.cwd);
         validate_absolute_cwd(&cwd)?;

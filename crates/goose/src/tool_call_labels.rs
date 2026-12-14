@@ -46,16 +46,15 @@ pub(crate) async fn generate_tool_title(
         tool_request,
     )
     .await?;
-    let request_id = &tool_request.id;
-
     let patch = json!({
         (TOOL_META_TITLE_KEY): &title,
     });
-    if let Err(error) = session_manager
-        .update_tool_request_meta(session_id, request_id, patch)
+    if session_manager
+        .update_tool_request_meta(session_id, &tool_request.id, patch)
         .await
+        .is_err()
     {
-        warn!("tool call title: persist failed for {request_id}: {error}");
+        warn!("Tool call title persistence failed");
     }
 
     Some(title)
@@ -92,13 +91,12 @@ pub(crate) async fn generate_tool_chain_summary(
     let patch = json!({
         (TOOL_META_CHAIN_SUMMARY_KEY): &chain_summary,
     });
-    if let Err(error) = session_manager
+    if session_manager
         .update_tool_request_meta(session_id, first_tool_call_id, patch)
         .await
+        .is_err()
     {
-        warn!(
-            "tool chain summary: persist failed for chain anchored at {first_tool_call_id}: {error}",
-        );
+        warn!("Tool chain summary persistence failed");
     }
 
     Some(chain_summary)
@@ -209,8 +207,19 @@ async fn complete_label(
                 .iter()
                 .filter_map(MessageContent::as_text)
                 .collect::<String>()
-                .trim()
-                .to_string();
+                .chars()
+                .map(|character| {
+                    if character.is_ascii_alphanumeric() || matches!(character, ' ' | '-' | '_') {
+                        character.to_ascii_lowercase()
+                    } else {
+                        ' '
+                    }
+                })
+                .collect::<String>()
+                .split_whitespace()
+                .take(8)
+                .collect::<Vec<_>>()
+                .join(" ");
             if !label.is_empty() {
                 return Some(label);
             }
@@ -286,7 +295,7 @@ mod tests {
     #[async_trait]
     impl Provider for MockProvider {
         fn get_name(&self) -> &str {
-            "tool-title-test"
+            "openai"
         }
 
         async fn stream(

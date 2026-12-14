@@ -26,6 +26,7 @@ fn test_acp_router(dir: &tempfile::TempDir) -> Router {
         session_cwd: None,
         enable_scheduler: false,
         message_admission: None,
+        provider_creation_context: Default::default(),
     }));
     create_acp_router(server)
 }
@@ -39,6 +40,7 @@ fn test_authenticated_acp_router(dir: &tempfile::TempDir) -> Router {
         session_cwd: None,
         enable_scheduler: false,
         message_admission: None,
+        provider_creation_context: Default::default(),
     }));
     create_router(server, SECRET.to_string(), true, Vec::new())
 }
@@ -56,6 +58,7 @@ fn test_router_with_origins(
         session_cwd: None,
         enable_scheduler: false,
         message_admission: None,
+        provider_creation_context: Default::default(),
     }));
     create_router(
         server,
@@ -216,8 +219,9 @@ async fn authenticated_acp_router_allows_packaged_desktop_null_websocket_origin(
     let status = send(
         &router,
         Method::GET,
-        &format!("/acp?token={SECRET}"),
+        "/acp",
         &[
+            ("x-secret-key", SECRET),
             ("origin", "null"),
             ("connection", "upgrade"),
             ("upgrade", "websocket"),
@@ -238,8 +242,9 @@ async fn authenticated_acp_router_allows_packaged_desktop_file_websocket_origin(
     let status = send(
         &router,
         Method::GET,
-        &format!("/acp?token={SECRET}"),
+        "/acp",
         &[
+            ("x-secret-key", SECRET),
             ("origin", "file://"),
             ("connection", "upgrade"),
             ("upgrade", "websocket"),
@@ -260,8 +265,9 @@ async fn authenticated_serve_router_allows_null_websocket_origin_by_default() {
     let status = send(
         &router,
         Method::GET,
-        &format!("/acp?token={SECRET}"),
+        "/acp",
         &[
+            ("x-secret-key", SECRET),
             ("origin", "null"),
             ("connection", "upgrade"),
             ("upgrade", "websocket"),
@@ -282,8 +288,9 @@ async fn authenticated_serve_router_allows_file_websocket_origin_by_default() {
     let status = send(
         &router,
         Method::GET,
-        &format!("/acp?token={SECRET}"),
+        "/acp",
         &[
+            ("x-secret-key", SECRET),
             ("origin", "file://"),
             ("connection", "upgrade"),
             ("upgrade", "websocket"),
@@ -475,13 +482,13 @@ async fn header_token_is_accepted() {
 }
 
 #[tokio::test]
-async fn query_token_is_accepted() {
+async fn query_token_is_rejected() {
     let dir = tempfile::tempdir().unwrap();
     let router = test_router(true, &dir);
 
     let uri = format!("/acp?token={SECRET}");
     let status = send(&router, Method::GET, &uri, &[]).await;
-    assert_eq!(status, StatusCode::NOT_ACCEPTABLE);
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]

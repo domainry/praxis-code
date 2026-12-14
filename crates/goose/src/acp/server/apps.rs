@@ -39,18 +39,14 @@ impl AcpConnection {
                 .collect::<std::collections::HashSet<_>>();
 
             for extension_name in active_extensions {
-                if let Err(error) = cache.delete_extension_apps(&extension_name) {
-                    warn!(
-                        extension_name,
-                        %error,
-                        "Failed to clean MCP app cache for extension"
-                    );
+                if cache.delete_extension_apps(&extension_name).is_err() {
+                    warn!("Failed to clean MCP app cache for extension");
                 }
             }
 
             for app in &apps {
-                if let Err(error) = cache.store_app(app) {
-                    warn!(app = %app.resource.name, %error, "Failed to cache MCP app");
+                if cache.store_app(app).is_err() {
+                    warn!("Failed to cache MCP app");
                 }
             }
         }
@@ -73,13 +69,12 @@ impl AcpConnection {
             .into_iter()
             .find(|app| app.resource.name == req.name)
             .ok_or_else(|| {
-                agent_client_protocol::Error::resource_not_found(Some(req.name.clone()))
-                    .data(format!("App '{}' not found", req.name))
+                agent_client_protocol::Error::resource_not_found(None).data("App was not found")
             })?;
 
-        let html = app
-            .to_html()
-            .map_err(|error| agent_client_protocol::Error::internal_error().data(error))?;
+        let html = app.to_html().map_err(|_| {
+            agent_client_protocol::Error::internal_error().data("App could not be exported")
+        })?;
         Ok(AppsExportResponse { html })
     }
 
@@ -88,8 +83,9 @@ impl AcpConnection {
         req: AppsImportRequest,
     ) -> Result<AppsImportResponse, agent_client_protocol::Error> {
         let cache = McpAppCache::new().internal_err_ctx("Failed to access app cache")?;
-        let mut app = GooseApp::from_html(&req.html)
-            .map_err(|error| agent_client_protocol::Error::invalid_params().data(error))?;
+        let mut app = GooseApp::from_html(&req.html).map_err(|_| {
+            agent_client_protocol::Error::invalid_params().data("App document is invalid")
+        })?;
 
         let original_name = app.resource.name.clone();
         let mut counter = 1;
@@ -109,7 +105,7 @@ impl AcpConnection {
 
         Ok(AppsImportResponse {
             name: name.clone(),
-            message: format!("App '{}' imported successfully", name),
+            message: "App was imported".to_string(),
         })
     }
 
@@ -127,15 +123,12 @@ impl AcpConnection {
                     && app.mcp_servers.contains(&APPS_EXTENSION_NAME.to_string())
             })
             .ok_or_else(|| {
-                agent_client_protocol::Error::resource_not_found(Some(req.name.clone()))
-                    .data(format!("App '{}' not found", req.name))
+                agent_client_protocol::Error::resource_not_found(None).data("App was not found")
             })?;
 
         if McpAppCache::is_bundled_default_uri(&app.resource.uri) {
-            return Err(agent_client_protocol::Error::invalid_params().data(format!(
-                "Cannot delete bundled default app '{}'",
-                app.resource.name
-            )));
+            return Err(agent_client_protocol::Error::invalid_params()
+                .data("Bundled default apps cannot be deleted"));
         }
 
         for extension_name in &app.mcp_servers {
@@ -148,7 +141,7 @@ impl AcpConnection {
 
         Ok(AppsDeleteResponse {
             name: app.resource.name.clone(),
-            message: format!("App '{}' deleted successfully", app.resource.name),
+            message: "App was deleted".to_string(),
         })
     }
 }
@@ -172,14 +165,18 @@ fn existing_app_names(
 
 fn list_filesystem_app_names() -> Result<Vec<String>, agent_client_protocol::Error> {
     let apps_dir = Paths::in_data_dir(APPS_EXTENSION_NAME);
-    if !apps_dir.exists() {
-        return Ok(Vec::new());
-    }
-
     let mut names = Vec::new();
-    for entry in std::fs::read_dir(&apps_dir).internal_err()? {
-        let entry = entry.internal_err()?;
-        let path = entry.path();
+    let file_names = match crate::providers::private_file::list_private_file_names(&apps_dir, 4096)
+    {
+        Ok(file_names) => file_names,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(names),
+        Err(_) => {
+            return Err(agent_client_protocol::Error::internal_error()
+                .data("App directory could not be read"))
+        }
+    };
+    for file_name in file_names {
+        let path = std::path::Path::new(&file_name);
         if path.extension().and_then(|s| s.to_str()) == Some("html") {
             if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
                 names.push(normalized_app_name(stem));
@@ -217,14 +214,17 @@ fn exact_app_html_file_path(
         return Ok(None);
     };
     let apps_dir = Paths::in_data_dir(APPS_EXTENSION_NAME);
-    if !apps_dir.exists() {
-        return Ok(None);
-    }
-
-    for entry in std::fs::read_dir(&apps_dir).internal_err()? {
-        let path = entry.internal_err()?.path();
-        if path.file_name() == Some(file_name) {
-            return Ok(Some(path));
+    let names = match crate::providers::private_file::list_private_file_names(&apps_dir, 4096) {
+        Ok(names) => names,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => {
+            return Err(agent_client_protocol::Error::internal_error()
+                .data("App directory could not be read"))
+        }
+    };
+    for name in names {
+        if name == file_name {
+            return Ok(Some(apps_dir.join(name)));
         }
     }
 
@@ -233,7 +233,9 @@ fn exact_app_html_file_path(
 
 fn delete_app_html_file(app_name: &str) -> Result<(), agent_client_protocol::Error> {
     if let Some(html_path) = exact_app_html_file_path(app_name)? {
-        std::fs::remove_file(html_path).internal_err()?;
+        crate::providers::private_file::remove_private_file(&html_path).map_err(|_| {
+            agent_client_protocol::Error::internal_error().data("App could not be deleted")
+        })?;
     }
 
     Ok(())
@@ -259,9 +261,22 @@ mod tests {
         F: FnOnce(),
     {
         let root = TempDir::new().unwrap();
-        std::env::set_var("GOOSE_PATH_ROOT", root.path());
+        let canonical = root.path().canonicalize().unwrap();
+        let _guard = env_lock::lock_env([("GOOSE_PATH_ROOT", canonical.to_str())]);
         test();
-        std::env::remove_var("GOOSE_PATH_ROOT");
+    }
+
+    #[cfg(unix)]
+    fn create_private_dir(path: &std::path::Path) {
+        use std::os::unix::fs::PermissionsExt;
+
+        std::fs::create_dir_all(path).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[cfg(not(unix))]
+    fn create_private_dir(path: &std::path::Path) {
+        std::fs::create_dir_all(path).unwrap();
     }
 
     #[test]
@@ -270,7 +285,7 @@ mod tests {
         with_temp_root(|| {
             let cache = McpAppCache::new().unwrap();
             let apps_dir = Paths::in_data_dir(APPS_EXTENSION_NAME);
-            std::fs::create_dir_all(&apps_dir).unwrap();
+            create_private_dir(&apps_dir);
             std::fs::write(apps_dir.join("Clock.html"), "<html></html>").unwrap();
 
             let names = existing_app_names(&cache).unwrap();
@@ -284,7 +299,7 @@ mod tests {
     fn delete_app_html_file_requires_exact_file_name_match() {
         with_temp_root(|| {
             let apps_dir = Paths::in_data_dir(APPS_EXTENSION_NAME);
-            std::fs::create_dir_all(&apps_dir).unwrap();
+            create_private_dir(&apps_dir);
             let clock_path = apps_dir.join("clock.html");
             std::fs::write(&clock_path, "<html></html>").unwrap();
 

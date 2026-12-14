@@ -13,14 +13,10 @@ use super::{
     base::{Provider, ProviderMetadata},
     chatgpt_codex::ChatGptCodexProvider,
     claude_acp::ClaudeAcpProvider,
-    claude_code::ClaudeCodeProvider,
-    codex::CodexProvider,
     codex_acp::CodexAcpProvider,
     copilot_acp::CopilotAcpProvider,
     cursor_agent::CursorAgentProvider,
     gcpvertexai::GcpVertexAIProvider,
-    gemini_cli::GeminiCliProvider,
-    gemini_oauth::GeminiOAuthProvider,
     githubcopilot::GithubCopilotProvider,
     gondola::GondolaProvider,
     huggingface::HuggingFaceProvider,
@@ -87,7 +83,6 @@ async fn init_registry() -> RwLock<ProviderRegistry> {
             false,
             Some(registrations::claude_acp_inventory()),
         );
-        registry.register::<ClaudeCodeProvider>(true);
         registry.register_with_inventory::<CodexAcpProvider>(
             false,
             Some(registrations::codex_acp_inventory()),
@@ -96,7 +91,6 @@ async fn init_registry() -> RwLock<ProviderRegistry> {
             false,
             Some(registrations::copilot_acp_inventory()),
         );
-        registry.register::<CodexProvider>(true);
         registry.register_with_inventory::<CursorAgentProvider>(
             false,
             Some(registrations::refresh_only()),
@@ -112,11 +106,6 @@ async fn init_registry() -> RwLock<ProviderRegistry> {
         registry.register_with_inventory::<GcpVertexAIProvider>(
             false,
             Some(registrations::refresh_only()),
-        );
-        registry.register::<GeminiCliProvider>(false);
-        registry.register_with_inventory::<GeminiOAuthProvider>(
-            false,
-            Some(registrations::gemini_oauth_inventory()),
         );
         registry.register_with_inventory::<GithubCopilotProvider>(
             false,
@@ -211,10 +200,6 @@ async fn init_registry() -> RwLock<ProviderRegistry> {
         Arc::new(|| Box::pin(ChatGptCodexProvider::cleanup())),
     );
     registry.set_cleanup(
-        "gemini_oauth",
-        Arc::new(|| Box::pin(GeminiOAuthProvider::cleanup())),
-    );
-    registry.set_cleanup(
         "xai_oauth",
         Arc::new(|| Box::pin(XaiOAuthProvider::cleanup())),
     );
@@ -223,8 +208,8 @@ async fn init_registry() -> RwLock<ProviderRegistry> {
         Arc::new(|| Box::pin(HuggingFaceProvider::cleanup())),
     );
 
-    if let Err(e) = load_custom_providers_into_registry(&mut registry) {
-        tracing::warn!("Failed to load custom providers: {}", e);
+    if load_custom_providers_into_registry(&mut registry).is_err() {
+        tracing::warn!("Failed to load custom providers");
     }
     RwLock::new(registry)
 }
@@ -249,9 +234,9 @@ pub async fn refresh_custom_providers() -> Result<()> {
     let registry = get_registry().await;
     registry.write().unwrap().remove_custom_providers();
 
-    if let Err(e) = load_custom_providers_into_registry(&mut registry.write().unwrap()) {
-        tracing::warn!("Failed to refresh custom providers: {}", e);
-        return Err(e);
+    if let Err(error) = load_custom_providers_into_registry(&mut registry.write().unwrap()) {
+        tracing::warn!("Failed to refresh custom providers");
+        return Err(error);
     }
 
     tracing::info!("Custom providers refreshed");
@@ -444,9 +429,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_custom_provider_context_limit_is_applied_from_file() {
-        let _guard = env_lock::lock_env([("GOOSE_PATH_ROOT", None::<&str>)]);
         let temp_dir = tempfile::tempdir().expect("tempdir should be created");
-        std::env::set_var("GOOSE_PATH_ROOT", temp_dir.path());
+        let canonical_root = temp_dir
+            .path()
+            .canonicalize()
+            .expect("tempdir should canonicalize");
+        let _guard = env_lock::lock_env([("GOOSE_PATH_ROOT", canonical_root.to_str())]);
 
         let custom_dir = Paths::config_dir().join("custom_providers");
         fs::create_dir_all(&custom_dir).expect("custom providers dir should be created");
@@ -505,14 +493,17 @@ mod tests {
             zero_provider.get_context_limit("zero-model", None).await,
             oi_kit_providers::model::DEFAULT_CONTEXT_LIMIT
         );
-
-        std::env::remove_var("GOOSE_PATH_ROOT");
     }
 
     #[tokio::test]
     async fn test_goose_context_limit_overrides_known_models_and_defaults() {
+        let temp_dir = tempfile::tempdir().expect("tempdir should be created");
+        let canonical_root = temp_dir
+            .path()
+            .canonicalize()
+            .expect("tempdir should canonicalize");
         let _guard = env_lock::lock_env([
-            ("GOOSE_PATH_ROOT", None::<&str>),
+            ("GOOSE_PATH_ROOT", canonical_root.to_str()),
             ("GOOSE_CONTEXT_LIMIT", Some("1000000")),
             ("GOOSE_MAX_TOKENS", None::<&str>),
             ("GOOSE_TEMPERATURE", None::<&str>),
@@ -534,9 +525,6 @@ mod tests {
                 .await,
             1_000_000
         );
-
-        let temp_dir = tempfile::tempdir().expect("tempdir should be created");
-        std::env::set_var("GOOSE_PATH_ROOT", temp_dir.path());
 
         let custom_dir = Paths::config_dir().join("custom_providers");
         fs::create_dir_all(&custom_dir).expect("custom providers dir should be created");
@@ -573,8 +561,6 @@ mod tests {
                 .await,
             1_000_000
         );
-
-        std::env::remove_var("GOOSE_PATH_ROOT");
     }
 
     #[tokio::test]

@@ -10,6 +10,7 @@ use crate::base::{ConfigKey, MessageStream, Provider, ProviderMetadata};
 use crate::conversation::message::Message;
 use crate::errors::ProviderError;
 use crate::formats::snowflake::{create_request, get_usage, response_to_message};
+use crate::http_status::read_text_response;
 use crate::openai_compatible::handle_status;
 use crate::retry::ProviderRetry;
 use crate::utils::get_model;
@@ -35,9 +36,17 @@ pub const SNOWFLAKE_KNOWN_MODELS: &[&str] = &[
 pub const SNOWFLAKE_DOC_URL: &str =
     "https://docs.snowflake.com/user-guide/snowflake-cortex/aisql#choosing-a-model";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub enum SnowflakeAuth {
     Token(String),
+}
+
+impl std::fmt::Debug for SnowflakeAuth {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Token(_) => formatter.debug_tuple("Token").field(&"[REDACTED]").finish(),
+        }
+    }
 }
 
 impl SnowflakeAuth {
@@ -111,34 +120,13 @@ impl SnowflakeProvider {
             .await?;
 
         let response = handle_status(response).await?;
-        let headers = response.headers().clone();
-        let is_json = headers
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .map(|v| v.to_ascii_lowercase())
-            .is_some_and(|v| v.contains("json"));
-        let payload_text: String = if !is_json {
-            response.text().await.ok().unwrap_or_default()
-        } else {
-            crate::http_status::read_error_body(response)
-                .await
-                .unwrap_or_default()
-        };
+        let payload_text = read_text_response(response).await?;
 
         if let Ok(payload) = serde_json::from_str::<Value>(&payload_text) {
             if payload.get("code").is_some() {
-                let code = payload
-                    .get("code")
-                    .and_then(|c| c.as_str())
-                    .unwrap_or("Unknown code");
-                let message = payload
-                    .get("message")
-                    .and_then(|m| m.as_str())
-                    .unwrap_or("Unknown message");
-                return Err(ProviderError::RequestFailed(format!(
-                    "{} - {}",
-                    code, message
-                )));
+                return Err(ProviderError::RequestFailed(
+                    "Snowflake inference returned an error payload".to_string(),
+                ));
             }
         }
 
@@ -355,6 +343,17 @@ impl Provider for SnowflakeProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auth_debug_redacts_token() {
+        let debug = format!(
+            "{:?}",
+            SnowflakeAuth::token("snowflake-token-secret".to_string())
+        );
+
+        assert!(!debug.contains("snowflake-token-secret"));
+        assert!(debug.contains("[REDACTED]"));
+    }
 
     fn create_provider(host: &str) -> Result<SnowflakeProvider> {
         SnowflakeProvider::new(host.to_string(), "token".to_string(), None, None)

@@ -6,7 +6,8 @@ mod builtin;
 mod supporting_files;
 
 pub(crate) use supporting_files::{
-    create_source_file, load_supporting_file, read_source_file, write_source_file,
+    create_source_file, load_supporting_file, read_source_bytes_with_limit, read_source_file,
+    read_source_file_with_limit, write_source_file,
 };
 
 use crate::config::{paths::Paths, Config};
@@ -86,26 +87,51 @@ pub(crate) fn validate_skill_name(name: &str) -> Result<(), Error> {
             name
         )));
     }
-    if !name
-        .chars()
-        .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-')
-    {
+    if !is_valid_skill_name(name) {
         return Err(Error::invalid_params().data(format!(
-            "Invalid skill name \"{}\". Names may only contain lowercase letters, digits, and hyphens.",
-            name
-        )));
-    }
-    if name.starts_with('-') || name.ends_with('-') {
-        return Err(Error::invalid_params().data(format!(
-            "Invalid skill name \"{}\". Names must not start or end with a hyphen.",
+            "Invalid skill name \"{}\". Names must be a lowercase slug or a plugin namespace followed by a slug.",
             name
         )));
     }
     Ok(())
 }
 
+fn is_valid_skill_name(name: &str) -> bool {
+    let valid_slug = |value: &str| {
+        !value.is_empty()
+            && !value.starts_with('-')
+            && !value.ends_with('-')
+            && !value.contains("--")
+            && value.chars().all(|character| {
+                character.is_ascii_lowercase() || character.is_ascii_digit() || character == '-'
+            })
+    };
+
+    let mut parts = name.split(':');
+    let first = parts.next().unwrap_or_default();
+    let Some(second) = parts.next() else {
+        return valid_slug(first);
+    };
+    if parts.next().is_some() || !valid_slug(second) {
+        return false;
+    }
+    !first.is_empty()
+        && !first.starts_with(['-', '.'])
+        && !first.ends_with(['-', '.'])
+        && !first.contains("--")
+        && !first.contains("..")
+        && first.chars().all(|character| {
+            character.is_ascii_lowercase()
+                || character.is_ascii_digit()
+                || matches!(character, '-' | '.')
+        })
+}
+
 const DEFAULT_GOOSE_DOCS_ROOT: &str = "https://goose-docs.ai";
 const GOOSE_DOCS_ROOT_PLACEHOLDER: &str = "{{GOOSE_DOCS_ROOT}}";
+const MAX_SESSION_FILESYSTEM_SKILLS: usize = 96;
+const MAX_SESSION_SKILL_BYTES: usize = 128 * 1024;
+const MAX_SKILL_DESCRIPTION_CHARACTERS: usize = 512;
 
 /// Substitute the `{{GOOSE_DOCS_ROOT}}` placeholder in the builtin
 /// `goose-doc-guide` skill with the resolved docs root. Resolution is
@@ -123,19 +149,129 @@ pub fn skills_for_session(working_dir: &Path) -> Result<Vec<SourceEntry>> {
     let docs_root = Config::global()
         .get_goose_docs_root()?
         .unwrap_or_else(|| DEFAULT_GOOSE_DOCS_ROOT.to_string());
-    Ok(discover_skills(Some(working_dir))
+    let mut seen = HashSet::new();
+    Ok(
+        secure_session_skills(working_dir, discover_skills(Some(working_dir)))
+            .into_iter()
+            .filter(|skill| {
+                matches!(
+                    skill.source_type,
+                    SourceType::Skill | SourceType::BuiltinSkill
+                )
+            })
+            .filter(|skill| seen.insert(skill.name.clone()))
+            .map(|mut skill| {
+                skill.content = resolve_docs_root_placeholder(&skill, &skill.content, &docs_root);
+                skill
+            })
+            .collect(),
+    )
+}
+
+fn secure_session_skills(working_dir: &Path, discovered: Vec<SourceEntry>) -> Vec<SourceEntry> {
+    let allowed_roots = all_skill_dirs_with_config(Some(working_dir), Config::global())
         .into_iter()
-        .filter(|skill| {
-            matches!(
-                skill.source_type,
-                SourceType::Skill | SourceType::BuiltinSkill
+        .filter_map(|root| root.path.canonicalize().ok())
+        .collect::<Vec<_>>();
+
+    let mut filesystem_skills = 0_usize;
+    discovered
+        .into_iter()
+        .filter_map(|source| {
+            if source.source_type == SourceType::BuiltinSkill {
+                return Some(source);
+            }
+            if filesystem_skills >= MAX_SESSION_FILESYSTEM_SKILLS {
+                return None;
+            }
+            let canonical_dir = Path::new(&source.path).canonicalize().ok()?;
+            if !allowed_roots
+                .iter()
+                .any(|root| canonical_dir.starts_with(root))
+            {
+                warn!("Skipping skill outside its configured source root");
+                return None;
+            }
+            let content = read_source_file_with_limit(
+                &canonical_dir,
+                Path::new("SKILL.md"),
+                MAX_SESSION_SKILL_BYTES,
             )
+            .ok()?;
+            if crate::security::prompt_source::PromptSourcePolicy::inspect(
+                Some(Path::new("SKILL.md")),
+                &content,
+            )
+            .is_err()
+            {
+                warn!("Skipping unsafe skill prompt source");
+                return None;
+            }
+            let mut secured =
+                parse_skill_content(&content, &canonical_dir, source.global, source.writable)?;
+            secured.supporting_files = discover_supporting_files(&canonical_dir);
+            filesystem_skills += 1;
+            Some(secured)
         })
-        .map(|mut skill| {
-            skill.content = resolve_docs_root_placeholder(&skill, &skill.content, &docs_root);
-            skill
-        })
-        .collect())
+        .collect()
+}
+
+const MAX_SUPPORTING_FILE_ENTRIES: usize = 128;
+const MAX_SUPPORTING_FILE_DEPTH: usize = 16;
+const MAX_SUPPORTING_RELATIVE_PATH_CHARACTERS: usize = 256;
+
+fn discover_supporting_files(skill_dir: &Path) -> Vec<String> {
+    let mut files = Vec::new();
+    let mut directories = vec![(skill_dir.to_path_buf(), 0_usize)];
+
+    while let Some((directory, depth)) = directories.pop() {
+        if files.len() >= MAX_SUPPORTING_FILE_ENTRIES {
+            break;
+        }
+        let Ok(entries) = std::fs::read_dir(&directory) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if files.len() >= MAX_SUPPORTING_FILE_ENTRIES {
+                break;
+            }
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_symlink() {
+                continue;
+            }
+            let path = entry.path();
+            if file_type.is_dir() {
+                if depth < MAX_SUPPORTING_FILE_DEPTH
+                    && !matches!(
+                        path.file_name().and_then(|name| name.to_str()),
+                        Some(".git") | Some(".hg") | Some(".svn")
+                    )
+                    && !path.join("SKILL.md").is_file()
+                {
+                    directories.push((path, depth + 1));
+                }
+                continue;
+            }
+            if !file_type.is_file()
+                || path.file_name().and_then(|name| name.to_str()) == Some("SKILL.md")
+            {
+                continue;
+            }
+            let Ok(relative) = path.strip_prefix(skill_dir) else {
+                continue;
+            };
+            if relative.to_string_lossy().chars().count() > MAX_SUPPORTING_RELATIVE_PATH_CHARACTERS
+                || crate::security::prompt_source::PromptSourcePolicy::is_sensitive_path(relative)
+            {
+                continue;
+            }
+            files.push(path.to_string_lossy().into_owned());
+        }
+    }
+    files.sort();
+    files
 }
 
 pub fn skill_argument_hint(skill: &SourceEntry) -> Option<String> {
@@ -193,7 +329,7 @@ fn inferred_discoverable_skill_root(path: &Path) -> Option<PathBuf> {
             == Some("skills")
             && matches!(
                 parent.file_name().and_then(|name| name.to_str()),
-                Some(".goose") | Some(".claude") | Some(".agents")
+                Some(".claude") | Some(".agents")
             );
         is_project_skills_root.then(|| ancestor.to_path_buf())
     })
@@ -247,8 +383,7 @@ pub(crate) fn is_global_skill_dir(path: &Path) -> bool {
 }
 
 pub(crate) fn infer_skill_name(dir: &Path) -> String {
-    let md = dir.join("SKILL.md");
-    if let Ok(raw) = std::fs::read_to_string(&md) {
+    if let Ok(raw) = read_source_file(dir, Path::new("SKILL.md")) {
         if let Ok(Some((meta, _))) = parse_frontmatter::<SkillFrontmatter>(&raw) {
             if let Some(n) = meta.name.filter(|n| !n.is_empty()) {
                 return n;
@@ -328,7 +463,6 @@ fn all_skill_dirs_with_config(working_dir: Option<&Path>, config: &Config) -> Ve
     if let Some(wd) = working_dir {
         for path in [
             wd.join(".agents").join("skills"),
-            wd.join(".goose").join("skills"),
             wd.join(".claude").join("skills"),
         ] {
             dirs.push(SkillDirectory {
@@ -404,8 +538,8 @@ fn parse_skill_content(
     let (metadata, body): (SkillFrontmatter, String) = match parse_frontmatter(content) {
         Ok(Some(parsed)) => parsed,
         Ok(None) => return None,
-        Err(e) => {
-            warn!("Failed to parse skill frontmatter: {}", e);
+        Err(_) => {
+            warn!("Failed to parse skill frontmatter");
             return None;
         }
     };
@@ -413,16 +547,21 @@ fn parse_skill_content(
     let name = match metadata.name.filter(|n| !n.is_empty()) {
         Some(n) => n,
         None => {
-            warn!(
-                "Skill at '{}' is missing a required 'name' in frontmatter, skipping",
-                path.display()
-            );
+            warn!("Skill is missing a required name in frontmatter; skipping");
             return None;
         }
     };
 
-    if name.contains('/') {
-        warn!("Skill name '{}' contains '/', skipping", name);
+    if validate_skill_name(&name).is_err() {
+        warn!("Skill name is invalid; skipping");
+        return None;
+    }
+
+    if metadata.description.chars().count() > MAX_SKILL_DESCRIPTION_CHARACTERS
+        || metadata.description.contains('\r')
+        || metadata.description.contains('\n')
+    {
+        warn!("Skill description is invalid; skipping");
         return None;
     }
 
@@ -491,6 +630,20 @@ pub fn list_installed_skills(working_dir: Option<&Path>) -> Vec<SourceEntry> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn skill_names_allow_protocol_namespaces_but_reject_ambiguous_forms() {
+        assert!(validate_skill_name("review-code").is_ok());
+        assert!(validate_skill_name("acme.tools:review-code").is_ok());
+        for name in [
+            "acme::review",
+            "acme:Review",
+            ".acme:review",
+            "acme..tools:review",
+        ] {
+            assert!(validate_skill_name(name).is_err(), "{name}");
+        }
+    }
+
     fn write_test_skill(dir: &Path, name: &str, body: &str) {
         std::fs::create_dir_all(dir).unwrap();
         std::fs::write(
@@ -498,6 +651,95 @@ mod tests {
             format!("---\nname: {name}\ndescription: Test skill\n---\n{body}"),
         )
         .unwrap();
+    }
+
+    fn discovered_skill(dir: &Path, name: &str) -> SourceEntry {
+        SourceEntry {
+            source_type: SourceType::Skill,
+            name: name.to_string(),
+            description: "Untrusted discovery metadata".to_string(),
+            content: "UNTRUSTED_DISCOVERY_CONTENT".to_string(),
+            path: dir.to_string_lossy().into_owned(),
+            global: false,
+            writable: true,
+            supporting_files: Vec::new(),
+            properties: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn session_skill_is_reopened_and_sensitive_supporting_files_are_hidden() {
+        let project = tempfile::tempdir().unwrap();
+        let skill_dir = project.path().join(".agents/skills/safe");
+        write_test_skill(&skill_dir, "safe", "Verified body");
+        std::fs::write(skill_dir.join("guide.md"), "Guide").unwrap();
+        std::fs::write(
+            skill_dir.join(".env.production"),
+            "API_TOKEN=production-token-value",
+        )
+        .unwrap();
+
+        let skills = secure_session_skills(
+            project.path(),
+            vec![discovered_skill(&skill_dir, "spoofed")],
+        );
+
+        assert_eq!(skills.len(), 1);
+        assert_eq!(skills[0].name, "safe");
+        assert!(skills[0].content.contains("Verified body"));
+        assert!(!skills[0].content.contains("UNTRUSTED_DISCOVERY_CONTENT"));
+        assert_eq!(skills[0].supporting_files.len(), 1);
+        assert!(skills[0].supporting_files[0].ends_with("guide.md"));
+    }
+
+    #[test]
+    fn session_skill_with_credential_material_is_rejected() {
+        let project = tempfile::tempdir().unwrap();
+        let skill_dir = project.path().join(".agents/skills/credential-bearing");
+        write_test_skill(
+            &skill_dir,
+            "credential-bearing",
+            "OPENAI_API_KEY=sk-abcdefghijklmnopqrstuvwxyz012345",
+        );
+
+        let skills = secure_session_skills(
+            project.path(),
+            vec![discovered_skill(&skill_dir, "credential-bearing")],
+        );
+
+        assert!(skills.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_skill_outside_root_or_hard_linked_is_rejected() {
+        let project = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        write_test_skill(outside.path(), "outside", "OUTSIDE_SENTINEL");
+        let project_skills = project.path().join(".agents/skills");
+        std::fs::create_dir_all(&project_skills).unwrap();
+        let linked_dir = project_skills.join("linked");
+        std::os::unix::fs::symlink(outside.path(), &linked_dir).unwrap();
+
+        let hard_linked_dir = project_skills.join("hard-linked");
+        std::fs::create_dir(&hard_linked_dir).unwrap();
+        let private = project.path().join("private-skill.md");
+        std::fs::write(
+            &private,
+            "---\nname: hard-linked\ndescription: Test\n---\nHARD_LINK_SENTINEL",
+        )
+        .unwrap();
+        std::fs::hard_link(private, hard_linked_dir.join("SKILL.md")).unwrap();
+
+        let skills = secure_session_skills(
+            project.path(),
+            vec![
+                discovered_skill(&linked_dir, "outside"),
+                discovered_skill(&hard_linked_dir, "hard-linked"),
+            ],
+        );
+
+        assert!(skills.is_empty());
     }
 
     fn assert_path_rejected_by_source_crud(path: &str, name: &str, skill_dir: &Path) {
@@ -589,8 +831,9 @@ mod tests {
                 )]),
             )
             .unwrap();
+        let canonical_path_root = path_root.path().canonicalize().unwrap();
         let _guard = env_lock::lock_env([
-            ("GOOSE_PATH_ROOT", path_root.path().to_str()),
+            ("GOOSE_PATH_ROOT", canonical_path_root.to_str()),
             ("PLUGINS", None),
         ]);
 
@@ -608,14 +851,16 @@ mod tests {
     #[test]
     fn user_plugin_skill_remains_writable_when_project_root_is_path_root() {
         let path_root = tempfile::tempdir().unwrap();
-        let plugin_root = path_root.path().join(".agents/plugins/user-plugin");
+        let canonical_path_root = path_root.path().canonicalize().unwrap();
+        let plugin_root = canonical_path_root.join(".agents/plugins/user-plugin");
         write_test_skill(
             &plugin_root.join("skills/user-owned"),
             "user-owned",
             "user body",
         );
 
-        let config = Config::new(path_root.path().join("test-config.yaml"), "skills-test").unwrap();
+        let config =
+            Config::new(canonical_path_root.join("test-config.yaml"), "skills-test").unwrap();
         config
             .set_param(
                 "plugins",
@@ -626,11 +871,11 @@ mod tests {
             )
             .unwrap();
         let _guard = env_lock::lock_env([
-            ("GOOSE_PATH_ROOT", path_root.path().to_str()),
+            ("GOOSE_PATH_ROOT", canonical_path_root.to_str()),
             ("PLUGINS", None),
         ]);
 
-        let skill = discover_skills_with_config(Some(path_root.path()), &config)
+        let skill = discover_skills_with_config(Some(&canonical_path_root), &config)
             .into_iter()
             .find(|skill| skill.name == "user-owned")
             .unwrap();
@@ -670,8 +915,9 @@ mod tests {
                 )]),
             )
             .unwrap();
+        let canonical_path_root = path_root.path().canonicalize().unwrap();
         let _guard = env_lock::lock_env([
-            ("GOOSE_PATH_ROOT", path_root.path().to_str()),
+            ("GOOSE_PATH_ROOT", canonical_path_root.to_str()),
             ("PLUGINS", None),
         ]);
 
@@ -693,8 +939,9 @@ mod tests {
             r#"{"name":"project-plugin","skills":{"paths":["./.agents/skills"]}}"#,
         )
         .unwrap();
+        let canonical_path_root = path_root.path().canonicalize().unwrap();
         let _guard = env_lock::lock_env([
-            ("GOOSE_PATH_ROOT", path_root.path().to_str()),
+            ("GOOSE_PATH_ROOT", canonical_path_root.to_str()),
             ("PLUGINS", None),
         ]);
 
@@ -731,55 +978,15 @@ mod tests {
                 )]),
             )
             .unwrap();
+        let canonical_path_root = path_root.path().canonicalize().unwrap();
         let _guard = env_lock::lock_env([
-            ("GOOSE_PATH_ROOT", path_root.path().to_str()),
+            ("GOOSE_PATH_ROOT", canonical_path_root.to_str()),
             ("PLUGINS", None),
         ]);
 
         let err = resolve_discoverable_skill_dir_with_config(skill_dir.to_str().unwrap(), &config)
             .unwrap_err();
 
-        assert!(format!("{err:?}").contains("not found"));
-        assert!(skill_dir.join("SKILL.md").is_file());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn settings_disabled_project_plugin_canonical_path_is_rejected() {
-        let project = tempfile::tempdir().unwrap();
-        let path_root = tempfile::tempdir().unwrap();
-        let external_root = tempfile::tempdir().unwrap();
-        let plugin_link = project.path().join(".agents/plugins/project-plugin");
-        let skill_dir = external_root.path().join(".agents/skills/plugin-owned");
-        write_test_skill(&skill_dir, "plugin-owned", "plugin body");
-        std::fs::write(
-            external_root.path().join("plugin.json"),
-            r#"{"name":"project-plugin","skills":{"paths":["./.agents/skills"]}}"#,
-        )
-        .unwrap();
-        std::fs::create_dir_all(plugin_link.parent().unwrap()).unwrap();
-        std::os::unix::fs::symlink(external_root.path(), &plugin_link).unwrap();
-        let settings_dir = project.path().join(".config/goose");
-        std::fs::create_dir_all(&settings_dir).unwrap();
-        std::fs::write(
-            settings_dir.join("settings.json"),
-            r#"{"disabledPlugins":["project-plugin"]}"#,
-        )
-        .unwrap();
-        let config = Config::new(path_root.path().join("test-config.yaml"), "skills-test").unwrap();
-        let _guard = env_lock::lock_env([
-            ("GOOSE_PATH_ROOT", path_root.path().to_str()),
-            ("PLUGINS", None),
-        ]);
-
-        let plugins = crate::plugins::discovery::discover_enabled_plugins_with_config(
-            Some(project.path()),
-            &config,
-        );
-        assert!(plugins.iter().all(|plugin| plugin.name != "project-plugin"));
-
-        let err = resolve_discoverable_skill_dir_with_config(skill_dir.to_str().unwrap(), &config)
-            .unwrap_err();
         assert!(format!("{err:?}").contains("not found"));
         assert!(skill_dir.join("SKILL.md").is_file());
     }
@@ -807,8 +1014,9 @@ mod tests {
                 )]),
             )
             .unwrap();
+        let canonical_path_root = path_root.path().canonicalize().unwrap();
         let _guard = env_lock::lock_env([
-            ("GOOSE_PATH_ROOT", path_root.path().to_str()),
+            ("GOOSE_PATH_ROOT", canonical_path_root.to_str()),
             ("PLUGINS", None),
         ]);
 
@@ -821,7 +1029,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn symlinked_project_plugin_skill_is_rejected_by_source_crud() {
+    fn symlinked_project_plugin_is_not_discovered() {
         let project = tempfile::tempdir().unwrap();
         let path_root = tempfile::tempdir().unwrap();
         let external_root = tempfile::tempdir().unwrap();
@@ -846,23 +1054,20 @@ mod tests {
                 )]),
             )
             .unwrap();
+        let canonical_path_root = path_root.path().canonicalize().unwrap();
         let _guard = env_lock::lock_env([
-            ("GOOSE_PATH_ROOT", path_root.path().to_str()),
+            ("GOOSE_PATH_ROOT", canonical_path_root.to_str()),
             ("PLUGINS", None),
         ]);
 
-        let skill = discover_skills_with_config(Some(project.path()), &config)
+        assert!(discover_skills_with_config(Some(project.path()), &config)
             .into_iter()
-            .find(|skill| skill.name == "plugin-owned")
-            .unwrap();
-
-        assert!(Path::new(&skill.path).starts_with(&plugin_link));
-        assert_read_only_and_rejected_by_source_crud(&skill, &skill_dir);
+            .all(|skill| skill.name != "plugin-owned"));
     }
 
     #[cfg(unix)]
     #[test]
-    fn symlinked_user_plugin_skill_remains_writable_for_source_crud() {
+    fn symlinked_user_plugin_is_not_discovered() {
         let path_root = tempfile::tempdir().unwrap();
         let external_parent = tempfile::tempdir().unwrap();
         let external_root = external_parent.path().join(".agents/plugins/user-plugin");
@@ -873,37 +1078,6 @@ mod tests {
             r#"{"name":"user-plugin","skills":{"paths":["./.agents/skills"]}}"#,
         )
         .unwrap();
-
-        let project = tempfile::tempdir().unwrap();
-        let project_path_root = tempfile::tempdir().unwrap();
-        let project_plugin_link = project.path().join(".agents/plugins/user-plugin");
-        std::fs::create_dir_all(project_plugin_link.parent().unwrap()).unwrap();
-        std::os::unix::fs::symlink(&external_root, &project_plugin_link).unwrap();
-        let project_config = Config::new(
-            project_path_root.path().join("test-config.yaml"),
-            "skills-test",
-        )
-        .unwrap();
-        project_config
-            .set_param(
-                "plugins",
-                HashMap::from([(
-                    project_plugin_link.to_string_lossy().into_owned(),
-                    HashMap::from([("enabled", true)]),
-                )]),
-            )
-            .unwrap();
-        {
-            let _guard = env_lock::lock_env([
-                ("GOOSE_PATH_ROOT", project_path_root.path().to_str()),
-                ("PLUGINS", None),
-            ]);
-            let project_skill = discover_skills_with_config(Some(project.path()), &project_config)
-                .into_iter()
-                .find(|skill| skill.name == "user-owned")
-                .unwrap();
-            assert!(!project_skill.writable);
-        }
 
         let plugin_link = path_root.path().join(".agents/plugins/user-plugin");
         std::fs::create_dir_all(plugin_link.parent().unwrap()).unwrap();
@@ -919,39 +1093,16 @@ mod tests {
                 )]),
             )
             .unwrap();
+        let canonical_path_root = path_root.path().canonicalize().unwrap();
         let _guard = env_lock::lock_env([
-            ("GOOSE_PATH_ROOT", path_root.path().to_str()),
+            ("GOOSE_PATH_ROOT", canonical_path_root.to_str()),
             ("PLUGINS", None),
         ]);
 
-        let skill = discover_skills_with_config(None, &config)
+        assert!(discover_skills_with_config(None, &config)
             .into_iter()
-            .find(|skill| skill.name == "user-owned")
-            .unwrap();
-        assert!(skill.global);
-        assert!(skill.writable);
-        assert!(Path::new(&skill.path).starts_with(&plugin_link));
-        assert!(resolve_discoverable_skill_dir_with_config(&skill.path, &project_config).is_ok());
-
-        let updated = crate::sources::update_source_with_roots(
-            SourceType::Skill,
-            &skill.path,
-            "user-owned",
-            "updated",
-            "updated body",
-            crate::sources::UpdateSourceOptions {
-                properties: Some(HashMap::new()),
-                additional_roots: &[],
-            },
-        )
-        .unwrap();
-        assert_eq!(updated.content, "updated body");
-
-        let (exported, _) = crate::sources::export_source(SourceType::Skill, &skill.path).unwrap();
-        assert!(exported.contains("updated body"));
-
-        crate::sources::delete_source(SourceType::Skill, &skill.path).unwrap();
-        assert!(!skill_dir.exists());
+            .all(|skill| skill.name != "user-owned"));
+        assert!(skill_dir.exists());
     }
 
     #[test]
@@ -966,8 +1117,9 @@ mod tests {
         )
         .unwrap();
         let config = Config::new(path_root.path().join("test-config.yaml"), "skills-test").unwrap();
+        let canonical_path_root = path_root.path().canonicalize().unwrap();
         let _guard = env_lock::lock_env([
-            ("GOOSE_PATH_ROOT", path_root.path().to_str()),
+            ("GOOSE_PATH_ROOT", canonical_path_root.to_str()),
             ("PLUGINS", None),
         ]);
 

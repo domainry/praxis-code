@@ -29,13 +29,13 @@ The following mechanisms are defined in `oi-kit-providers::api_client`:
 | `AuthMethod::ApiKey`      | A credential sent under a specified header name.                                     |
 | `AuthMethod::Custom`      | An `AuthProvider` that supplies a header name and value at request time.             |
 
-For example, an application can pass a key directly rather than rely on the
-goose CLI configuration:
+For example, an application can accept a key from its own secret boundary and
+pass it directly rather than rely on the goose CLI configuration:
 
 ```rust
 let client = ApiClient::new_with_tls(
     "https://api.openai.com".into(),
-    AuthMethod::BearerToken(std::env::var("OPENAI_API_KEY")?),
+    AuthMethod::BearerToken(api_key),
     None,
 )?;
 ```
@@ -53,11 +53,11 @@ obtaining tokens; oi-kit does not assume every host has the same browser login o
 credential storage.
 
 [Declarative providers](/docs/oi-kit/concepts/providers#declarative-providers) can
-name an API-key variable and resolve it through `KeyResolver`. The supplied
-`EnvKeyResolver` uses the process environment. A definition can alternatively
-configure a command that obtains a credential, with caching and refresh
-settings. Those commands are executable configuration, so only load definitions
-you trust.
+name an API-key variable and resolve it through `KeyResolver`. `MapKeyResolver`
+accepts values explicitly from the host application; a host can implement
+`KeyResolver` for its own secret service. A definition can alternatively configure
+a command that obtains a credential, with caching and refresh settings. Those
+commands are executable configuration, so only load definitions you trust.
 
 ## Supplying your own authentication
 

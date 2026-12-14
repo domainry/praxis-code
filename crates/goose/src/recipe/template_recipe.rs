@@ -183,21 +183,20 @@ fn load_template_from_recipe_dir(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(template_loader_error(error)),
     };
-    let path = match std::fs::canonicalize(recipe_dir.join(name)) {
-        Ok(path) => path,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(template_loader_error(error)),
-    };
-
-    if !path.starts_with(&recipe_dir) {
-        return Err(minijinja::Error::new(
-            minijinja::ErrorKind::InvalidOperation,
-            "template path must stay within the recipe directory",
-        ));
-    }
-
-    match std::fs::read_to_string(path) {
-        Ok(content) => Ok(Some(content)),
+    match crate::skills::read_source_file(&recipe_dir, Path::new(name)) {
+        Ok(content) => {
+            crate::security::prompt_source::PromptSourcePolicy::inspect(
+                Some(Path::new(name)),
+                &content,
+            )
+            .map_err(|_| {
+                minijinja::Error::new(
+                    minijinja::ErrorKind::InvalidOperation,
+                    "template is not safe for model context",
+                )
+            })?;
+            Ok(Some(content))
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(template_loader_error(error)),
     }
@@ -230,7 +229,7 @@ fn get_env_with_template_variables(
     Ok((env, template_variables))
 }
 
-fn uses_template_inheritance(content: &str) -> bool {
+pub(crate) fn uses_template_inheritance(content: &str) -> bool {
     let re = Regex::new(r"\{%-?\s*(extends|include)").unwrap();
     re.is_match(content)
 }
@@ -417,6 +416,41 @@ instructions: "Return:
             let rendered = render(r#"{% include "nested/partial.txt" %}"#, &recipe_dir).unwrap();
 
             assert_eq!(rendered, "nested content");
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn rejects_linked_template_sources() {
+            let temp_dir = tempfile::tempdir().unwrap();
+            let recipe_dir = temp_dir.path().join("recipe");
+            fs::create_dir(&recipe_dir).unwrap();
+            let private = recipe_dir.join("private.txt");
+            fs::write(&private, "PRIVATE_TEMPLATE_SENTINEL").unwrap();
+            fs::hard_link(&private, recipe_dir.join("hard.txt")).unwrap();
+            std::os::unix::fs::symlink(&private, recipe_dir.join("symbolic.txt")).unwrap();
+
+            assert!(render(r#"{% include "hard.txt" %}"#, &recipe_dir).is_err());
+            assert!(render(r#"{% include "symbolic.txt" %}"#, &recipe_dir).is_err());
+        }
+
+        #[test]
+        fn rejects_sensitive_template_sources() {
+            let temp_dir = tempfile::tempdir().unwrap();
+            let recipe_dir = temp_dir.path().join("recipe");
+            fs::create_dir(&recipe_dir).unwrap();
+            fs::write(
+                recipe_dir.join(".env.production"),
+                "API_TOKEN=production-token-value",
+            )
+            .unwrap();
+            fs::write(
+                recipe_dir.join("notes.txt"),
+                "OPENAI_API_KEY=sk-abcdefghijklmnopqrstuvwxyz012345",
+            )
+            .unwrap();
+
+            assert!(render(r#"{% include ".env.production" %}"#, &recipe_dir).is_err());
+            assert!(render(r#"{% include "notes.txt" %}"#, &recipe_dir).is_err());
         }
     }
 

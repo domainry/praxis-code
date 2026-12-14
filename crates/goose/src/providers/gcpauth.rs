@@ -1,6 +1,8 @@
+use super::oauth_transport::{client_for_endpoints, parse_bounded_json, validate_endpoint};
 use async_trait::async_trait;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
+use reqwest::{header, redirect::Policy};
 use ring::rand::SystemRandom;
 use ring::signature::{RsaKeyPair, RSA_PKCS1_SHA256};
 use serde::{Deserialize, Serialize};
@@ -9,6 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{env, fmt, io};
 use tokio::sync::RwLock;
+use url::{Host, Url};
 
 /// Represents errors that can occur during GCP authentication.
 ///
@@ -35,7 +38,7 @@ pub enum AuthError {
 /// This structure holds both the token type (e.g., "Bearer") and its
 /// actual value, typically used for authentication with GCP services.
 /// The token is obtained either through service account or user credentials.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AuthToken {
     /// The type of the token (e.g., "Bearer")
     pub token_type: String,
@@ -43,9 +46,12 @@ pub struct AuthToken {
     pub token_value: String,
 }
 
-impl fmt::Display for AuthToken {
+impl fmt::Debug for AuthToken {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} {}", self.token_type, self.token_value)
+        f.debug_struct("AuthToken")
+            .field("token_type", &self.token_type)
+            .field("token_value", &"[REDACTED]")
+            .finish()
     }
 }
 
@@ -53,7 +59,7 @@ impl fmt::Display for AuthToken {
 ///
 /// GCP supports multiple credential types for authentication. This enum
 /// represents the two main types: authorized user and service account.
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum AdcCredentials {
     /// Credentials for an authorized user (typically from gcloud auth)
@@ -65,15 +71,33 @@ enum AdcCredentials {
     DefaultAccount(String),
 }
 
-#[derive(Debug)]
+impl fmt::Debug for AdcCredentials {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::AuthorizedUser(_) => "AdcCredentials::AuthorizedUser([REDACTED])",
+            Self::ServiceAccount(_) => "AdcCredentials::ServiceAccount([REDACTED])",
+            Self::DefaultAccount(_) => "AdcCredentials::DefaultAccount([REDACTED])",
+        })
+    }
+}
+
 enum AdcSource {
     File(PathBuf),
     Metadata(String),
 }
 
+impl fmt::Debug for AdcSource {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::File(_) => "AdcSource::File([REDACTED])",
+            Self::Metadata(_) => "AdcSource::Metadata([REDACTED])",
+        })
+    }
+}
+
 fn absolute_credentials_path(path: impl AsRef<Path>) -> Result<PathBuf, AuthError> {
     std::path::absolute(path)
-        .map_err(|error| AuthError::Credentials(format!("Invalid credential path: {error}")))
+        .map_err(|_| AuthError::Credentials("GCP credential path is invalid".to_string()))
 }
 
 impl AdcSource {
@@ -89,7 +113,7 @@ impl AdcSource {
 ///
 /// These credentials are typically obtained through interactive login
 /// with the gcloud CLI tool.
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct AuthorizedUserCredentials {
     /// OAuth 2.0 client ID
     client_id: String,
@@ -102,11 +126,17 @@ struct AuthorizedUserCredentials {
     token_uri: String,
 }
 
+impl fmt::Debug for AuthorizedUserCredentials {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("AuthorizedUserCredentials([REDACTED])")
+    }
+}
+
 /// Credentials for a service account.
 ///
 /// These credentials are typically obtained from a JSON key file
 /// downloaded from the Google Cloud Console.
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct ServiceAccountCredentials {
     /// Service account email address
     client_email: String,
@@ -114,6 +144,12 @@ struct ServiceAccountCredentials {
     private_key: String,
     /// URI for token exchange requests
     token_uri: String,
+}
+
+impl fmt::Debug for ServiceAccountCredentials {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("ServiceAccountCredentials([REDACTED])")
+    }
 }
 
 fn rsa_key_pair_from_pem(private_key: &str) -> Result<RsaKeyPair, AuthError> {
@@ -130,7 +166,34 @@ fn rsa_key_pair_from_pem(private_key: &str) -> Result<RsaKeyPair, AuthError> {
 
 /// Returns the default OAuth 2.0 token endpoint.
 fn default_token_uri() -> String {
-    "https://oauth2.googleapis.com/token".to_string()
+    GCP_TOKEN_ENDPOINT.to_string()
+}
+
+const GCP_TOKEN_ENDPOINT: &str = "https://oauth2.googleapis.com/token";
+
+fn validate_gcp_token_endpoint(raw_endpoint: &str) -> Result<Url, AuthError> {
+    let endpoint = validate_endpoint(raw_endpoint)
+        .map_err(|_| AuthError::TokenExchange("GCP token endpoint is invalid".to_string()))?;
+    if raw_endpoint == GCP_TOKEN_ENDPOINT {
+        return Ok(endpoint);
+    }
+
+    let test_loopback = cfg!(test)
+        && endpoint.scheme() == "http"
+        && endpoint.path() == "/token"
+        && match endpoint.host() {
+            Some(Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+            Some(Host::Ipv4(address)) => address.is_loopback(),
+            Some(Host::Ipv6(address)) => address.is_loopback(),
+            None => false,
+        };
+    if test_loopback {
+        Ok(endpoint)
+    } else {
+        Err(AuthError::TokenExchange(
+            "GCP token endpoint is invalid".to_string(),
+        ))
+    }
 }
 
 /// A trait that defines operations for interacting with the filesystem.
@@ -176,10 +239,98 @@ pub struct RealFilesystemOps;
 /// through the standard library.
 pub struct RealEnvOps;
 
+const MAX_ADC_CREDENTIAL_BYTES: usize = 64 * 1024;
+
+fn read_adc_credential_file(path: &Path) -> io::Result<String> {
+    use std::io::Read;
+
+    let file = open_adc_credential_file(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() > MAX_ADC_CREDENTIAL_BYTES as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "GCP credential file is invalid",
+        ));
+    }
+
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take((MAX_ADC_CREDENTIAL_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_ADC_CREDENTIAL_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "GCP credential file is too large",
+        ));
+    }
+    String::from_utf8(bytes).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "GCP credential file is not UTF-8",
+        )
+    })
+}
+
+#[cfg(unix)]
+fn open_adc_credential_file(path: &Path) -> io::Result<std::fs::File> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file()
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.mode() & 0o077 != 0
+        || metadata.nlink() != 1
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "GCP credential file ownership or permissions are invalid",
+        ));
+    }
+    Ok(file)
+}
+
+#[cfg(windows)]
+fn open_adc_credential_file(path: &Path) -> io::Result<std::fs::File> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use winapi::um::winbase::FILE_FLAG_OPEN_REPARSE_POINT;
+    use winapi::um::winnt::FILE_ATTRIBUTE_REPARSE_POINT;
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "GCP credential file is not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn open_adc_credential_file(path: &Path) -> io::Result<std::fs::File> {
+    let file = std::fs::OpenOptions::new().read(true).open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "GCP credential file is not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
 #[async_trait]
 impl FilesystemOps for RealFilesystemOps {
     async fn read_to_string(&self, path: &Path) -> Result<String, io::Error> {
-        tokio::fs::read_to_string(path).await
+        let path = path.to_path_buf();
+        tokio::task::spawn_blocking(move || read_adc_credential_file(&path))
+            .await
+            .map_err(|_| io::Error::other("GCP credential reader failed"))?
     }
 }
 
@@ -209,11 +360,10 @@ impl AdcCredentials {
                 return Ok((source, credentials));
             }
             Err(env::VarError::NotPresent) => {}
-            Err(error) => {
-                return Err(AuthError::Credentials(format!(
-                    "Failed to read GOOGLE_APPLICATION_CREDENTIALS: {}",
-                    error
-                )));
+            Err(_) => {
+                return Err(AuthError::Credentials(
+                    "GOOGLE_APPLICATION_CREDENTIALS is unreadable".to_string(),
+                ));
             }
         }
 
@@ -225,12 +375,10 @@ impl AdcCredentials {
                     return Ok((AdcSource::File(path), Self::parse_file_contents(&content)?))
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    return Err(AuthError::Credentials(format!(
-                        "Failed to read credentials from {}: {}",
-                        path.display(),
-                        error
-                    )));
+                Err(_) => {
+                    return Err(AuthError::Credentials(
+                        "Default GCP credentials are unreadable".to_string(),
+                    ));
                 }
             }
         }
@@ -246,20 +394,35 @@ impl AdcCredentials {
     }
 
     async fn load_from_file(fs_ops: &impl FilesystemOps, path: &Path) -> Result<Self, AuthError> {
-        let content = fs_ops.read_to_string(path).await.map_err(|e| {
-            AuthError::Credentials(format!(
-                "Failed to read credentials from {}: {}",
-                path.display(),
-                e
-            ))
+        let content = fs_ops.read_to_string(path).await.map_err(|_| {
+            AuthError::Credentials("Selected GCP credentials are unreadable".to_string())
         })?;
 
         Self::parse_file_contents(&content)
     }
 
     fn parse_file_contents(content: &str) -> Result<Self, AuthError> {
-        serde_json::from_str(content)
-            .map_err(|e| AuthError::Credentials(format!("Invalid credentials format: {}", e)))
+        let credentials = serde_json::from_str(content).map_err(|_| {
+            AuthError::Credentials("GCP credential document is invalid".to_string())
+        })?;
+        match &credentials {
+            Self::AuthorizedUser(credentials) => {
+                validate_gcp_token_endpoint(&credentials.token_uri).map_err(|_| {
+                    AuthError::Credentials("GCP credential token endpoint is invalid".to_string())
+                })?;
+            }
+            Self::ServiceAccount(credentials) => {
+                validate_gcp_token_endpoint(&credentials.token_uri).map_err(|_| {
+                    AuthError::Credentials("GCP credential token endpoint is invalid".to_string())
+                })?;
+            }
+            Self::DefaultAccount(_) => {
+                return Err(AuthError::Credentials(
+                    "GCP credential document is invalid".to_string(),
+                ));
+            }
+        }
+        Ok(credentials)
     }
 
     fn get_default_credentials_path(env_ops: &impl EnvOps) -> Result<PathBuf, AuthError> {
@@ -281,28 +444,9 @@ impl AdcCredentials {
     }
 
     async fn load_from_metadata_server(base_url: &str) -> Result<Self, AuthError> {
-        let client = reqwest::Client::new();
-        let metadata_path = "/computeMetadata/v1/instance/service-accounts/default/token";
-
-        let response = client
-            .get(format!("{}{}", base_url, metadata_path))
-            .header("Metadata-Flavor", "Google")
-            .send()
-            .await
-            .map_err(|e| {
-                AuthError::Credentials(format!("Metadata server request failed: {}", e))
-            })?;
-
-        if !response.status().is_success() {
-            return Err(AuthError::Credentials(
-                "Not running on GCP or metadata server unavailable".to_string(),
-            ));
-        }
-
-        // Note: When using metadata server, we have access to the OAuth2 access token
-        // that can be used to authenticate applications.
-        // However, this token expires. Better to keep the base_url, and fetch a new token
-        // when needed
+        fetch_metadata_token(base_url).await.map_err(|_| {
+            AuthError::Credentials("GCP metadata credentials are unavailable".to_string())
+        })?;
         Ok(AdcCredentials::DefaultAccount(base_url.to_string()))
     }
 }
@@ -339,7 +483,7 @@ struct CachedToken {
 }
 
 /// Response structure for token exchange requests.
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Deserialize, Clone)]
 struct TokenResponse {
     /// The access token string
     access_token: String,
@@ -348,6 +492,118 @@ struct TokenResponse {
     /// Token type (e.g., "Bearer")
     #[serde(default)]
     token_type: String,
+}
+
+impl fmt::Debug for TokenResponse {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("TokenResponse")
+            .field("access_token", &"[REDACTED]")
+            .field("expires_in", &self.expires_in)
+            .field("token_type", &self.token_type)
+            .finish()
+    }
+}
+
+const METADATA_TOKEN_PATH: &str = "/computeMetadata/v1/instance/service-accounts/default/token";
+const METADATA_CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
+const METADATA_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn metadata_token_url(base_url: &str) -> Result<Url, AuthError> {
+    let mut url = Url::parse(base_url)
+        .map_err(|_| AuthError::Credentials("GCP metadata endpoint is invalid".to_string()))?;
+    let production_target = matches!(
+        url.host(),
+        Some(Host::Ipv4(address)) if address.octets() == [169, 254, 169, 254]
+    ) && url.port().is_none()
+        && matches!(
+            base_url,
+            "http://169.254.169.254" | "http://169.254.169.254/"
+        );
+    let test_target = cfg!(test)
+        && match url.host() {
+            Some(Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+            Some(Host::Ipv4(address)) => address.is_loopback(),
+            Some(Host::Ipv6(address)) => address.is_loopback(),
+            None => false,
+        };
+    let base_path_is_root = url.path().is_empty() || url.path() == "/";
+    if base_url.trim() != base_url
+        || url.scheme() != "http"
+        || (!production_target && !test_target)
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !base_path_is_root
+    {
+        return Err(AuthError::Credentials(
+            "GCP metadata endpoint is invalid".to_string(),
+        ));
+    }
+    url.set_path(METADATA_TOKEN_PATH);
+    Ok(url)
+}
+
+fn validate_token_response(mut response: TokenResponse) -> Result<TokenResponse, AuthError> {
+    if response.access_token.trim() != response.access_token
+        || response.access_token.is_empty()
+        || header::HeaderValue::from_str(&response.access_token).is_err()
+        || !(1..=86_400).contains(&response.expires_in)
+        || (!response.token_type.is_empty() && !response.token_type.eq_ignore_ascii_case("Bearer"))
+    {
+        return Err(AuthError::TokenExchange(
+            "GCP token response is invalid".to_string(),
+        ));
+    }
+    response.token_type = "Bearer".to_string();
+    Ok(response)
+}
+
+async fn fetch_metadata_token(base_url: &str) -> Result<TokenResponse, AuthError> {
+    let token_url = metadata_token_url(base_url)?;
+    let client = reqwest::Client::builder()
+        .connect_timeout(METADATA_CONNECT_TIMEOUT)
+        .timeout(METADATA_REQUEST_TIMEOUT)
+        .no_proxy()
+        .redirect(Policy::none())
+        .no_gzip()
+        .no_brotli()
+        .no_deflate()
+        .no_zstd()
+        .build()
+        .map_err(|_| AuthError::Credentials("GCP metadata client is unavailable".to_string()))?;
+    let response = client
+        .get(token_url)
+        .header("Metadata-Flavor", "Google")
+        .send()
+        .await
+        .map_err(reqwest::Error::without_url)
+        .map_err(|_| AuthError::Credentials("GCP metadata request failed".to_string()))?;
+    let metadata_flavors = response
+        .headers()
+        .get_all("Metadata-Flavor")
+        .iter()
+        .collect::<Vec<_>>();
+    if metadata_flavors.len() != 1
+        || metadata_flavors[0]
+            .to_str()
+            .ok()
+            .is_none_or(|value| value != "Google")
+    {
+        return Err(AuthError::Credentials(
+            "GCP metadata response identity is invalid".to_string(),
+        ));
+    }
+    let (status, token) = parse_bounded_json::<TokenResponse>(response)
+        .await
+        .map_err(|_| AuthError::Credentials("GCP metadata response is invalid".to_string()))?;
+    if status != reqwest::StatusCode::OK {
+        return Err(AuthError::Credentials(
+            "GCP metadata credentials are unavailable".to_string(),
+        ));
+    }
+    validate_token_response(token)
 }
 
 /// Handles authentication with Google Cloud Platform services.
@@ -361,15 +617,23 @@ struct TokenResponse {
 /// It supports both service account and authorized user authentication methods,
 /// automatically selecting the appropriate method based on available credentials.
 /// ```
-#[derive(Debug)]
 pub struct GcpAuth {
     source: AdcSource,
     /// The loaded credentials (service account or authorized user)
     credentials: RwLock<AdcCredentials>,
-    /// HTTP client for making token exchange requests
-    client: reqwest::Client,
     /// Thread-safe cache for the current token
     cached_token: Arc<RwLock<Option<CachedToken>>>,
+}
+
+impl fmt::Debug for GcpAuth {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("GcpAuth")
+            .field("source", &self.source)
+            .field("credentials", &"[REDACTED]")
+            .field("cached_token", &"[REDACTED]")
+            .finish()
+    }
 }
 
 impl GcpAuth {
@@ -388,12 +652,7 @@ impl GcpAuth {
     /// # Returns
     /// * `Result<Self, AuthError>` - A new GcpAuth instance or an error if initialization fails
     pub async fn new() -> Result<Self, AuthError> {
-        Self::new_impl(
-            &RealFilesystemOps,
-            &RealEnvOps,
-            "http://metadata.google.internal",
-        )
-        .await
+        Self::new_impl(&RealFilesystemOps, &RealEnvOps, "http://169.254.169.254").await
     }
 
     pub(super) async fn new_impl(
@@ -406,7 +665,6 @@ impl GcpAuth {
         Ok(Self {
             source,
             credentials: RwLock::new(credentials),
-            client: reqwest::Client::new(),
             cached_token: Arc::new(RwLock::new(None)),
         })
     }
@@ -541,30 +799,26 @@ impl GcpAuth {
         token_uri: &str,
         params: &[(&str, &str)],
     ) -> Result<TokenResponse, AuthError> {
-        let response = self
-            .client
+        let token_uri = validate_gcp_token_endpoint(token_uri)?;
+        let client = client_for_endpoints(&[token_uri.as_str()], None)
+            .map_err(|error| AuthError::TokenExchange(error.to_string()))?;
+        let response = client
             .post(token_uri)
             .form(params)
             .send()
             .await
-            .map_err(|e| AuthError::TokenExchange(e.to_string()))?;
+            .map_err(reqwest::Error::without_url)
+            .map_err(|error| AuthError::TokenExchange(error.to_string()))?;
 
         let status = response.status();
         if !status.is_success() {
-            let error_text = response
-                .text()
-                .await
-                .unwrap_or_else(|_| "Unknown error".to_string());
-            return Err(AuthError::TokenExchange(format!(
-                "Status {}: {}",
-                status, error_text
-            )));
+            return Err(AuthError::TokenExchange(format!("Status {status}")));
         }
-
-        response
-            .json::<TokenResponse>()
+        let token = parse_bounded_json(response)
             .await
-            .map_err(|e| AuthError::TokenExchange(format!("Invalid response: {}", e)))
+            .map(|(_, token)| token)
+            .map_err(|error| AuthError::TokenExchange(error.to_string()))?;
+        validate_token_response(token)
     }
 
     /// Gets a token using service account credentials.
@@ -618,31 +872,9 @@ impl GcpAuth {
     /// # Returns
     /// * `Result<TokenResponse>` - The token response
     async fn get_default_access_token(&self, base_url: &str) -> Result<TokenResponse, AuthError> {
-        let metadata_path = "/computeMetadata/v1/instance/service-accounts/default/token";
-        let response = self
-            .client
-            .get(format!("{}{}", base_url, metadata_path))
-            .header("Metadata-Flavor", "Google")
-            .send()
+        fetch_metadata_token(base_url)
             .await
-            .map_err(|e| AuthError::TokenExchange(e.to_string()))?;
-
-        let status = response.status();
-        if !status.is_success() {
-            let error_text = response
-                .text()
-                .await
-                .unwrap_or_else(|_| "Unknown error".to_string());
-            return Err(AuthError::TokenExchange(format!(
-                "Status {}: {}",
-                status, error_text
-            )));
-        }
-
-        response
-            .json::<TokenResponse>()
-            .await
-            .map_err(|e| AuthError::TokenExchange(format!("Invalid response: {}", e)))
+            .map_err(|error| AuthError::TokenExchange(error.to_string()))
     }
 }
 
@@ -735,12 +967,251 @@ mod tests {
         }
     }
 
+    #[test]
+    fn authentication_debug_output_redacts_credentials_and_tokens() {
+        let access_token = "access-token-must-not-be-logged";
+        let refresh_token = "refresh-token-must-not-be-logged";
+        let client_secret = "client-secret-must-not-be-logged";
+        let private_key = "private-key-must-not-be-logged";
+        let credential_path = "/home/private-user/credentials.json";
+
+        let token = AuthToken {
+            token_type: "Bearer".to_string(),
+            token_value: access_token.to_string(),
+        };
+        let user = AuthorizedUserCredentials {
+            client_id: "client-id-must-not-be-logged".to_string(),
+            client_secret: client_secret.to_string(),
+            refresh_token: refresh_token.to_string(),
+            token_uri: "https://oauth2.googleapis.com/token".to_string(),
+        };
+        let service = ServiceAccountCredentials {
+            client_email: "identity-must-not-be-logged@example.com".to_string(),
+            private_key: private_key.to_string(),
+            token_uri: "https://oauth2.googleapis.com/token".to_string(),
+        };
+        let response = TokenResponse {
+            access_token: access_token.to_string(),
+            expires_in: 3600,
+            token_type: "Bearer".to_string(),
+        };
+        let auth = GcpAuth {
+            source: AdcSource::File(PathBuf::from(credential_path)),
+            credentials: RwLock::new(AdcCredentials::AuthorizedUser(user)),
+            cached_token: Arc::new(RwLock::new(Some(CachedToken {
+                token: token.clone(),
+                expires_at: Instant::now() + Duration::from_secs(3600),
+            }))),
+        };
+
+        let rendered = format!(
+            "{token:?} {service:?} {response:?} {:?} {auth:?}",
+            AdcCredentials::ServiceAccount(ServiceAccountCredentials {
+                client_email: "identity-must-not-be-logged@example.com".to_string(),
+                private_key: private_key.to_string(),
+                token_uri: "https://oauth2.googleapis.com/token".to_string(),
+            })
+        );
+        for secret in [
+            access_token,
+            refresh_token,
+            client_secret,
+            private_key,
+            credential_path,
+            "identity-must-not-be-logged@example.com",
+            "client-id-must-not-be-logged",
+        ] {
+            assert!(!rendered.contains(secret), "debug output leaked {secret}");
+        }
+        assert!(rendered.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn metadata_endpoint_accepts_only_the_fixed_link_local_identity() {
+        assert!(metadata_token_url("http://169.254.169.254").is_ok());
+        assert!(metadata_token_url("http://127.0.0.1:43123").is_ok());
+        for endpoint in [
+            "http://metadata.google.internal",
+            "https://169.254.169.254",
+            "http://169.254.169.254:80",
+            "http://user@169.254.169.254",
+            "http://169.254.169.254/base",
+            "http://169.254.169.254?target=other",
+            "http://169.254.169.254#fragment",
+            " http://169.254.169.254",
+        ] {
+            assert!(
+                metadata_token_url(endpoint).is_err(),
+                "accepted ambiguous metadata endpoint {endpoint}"
+            );
+        }
+    }
+
+    #[test]
+    fn token_response_rejects_ambiguous_or_unsafe_values() {
+        for response in [
+            TokenResponse {
+                access_token: String::new(),
+                expires_in: 3600,
+                token_type: "Bearer".to_string(),
+            },
+            TokenResponse {
+                access_token: " token".to_string(),
+                expires_in: 3600,
+                token_type: "Bearer".to_string(),
+            },
+            TokenResponse {
+                access_token: "token\nInjected: value".to_string(),
+                expires_in: 3600,
+                token_type: "Bearer".to_string(),
+            },
+            TokenResponse {
+                access_token: "token".to_string(),
+                expires_in: 0,
+                token_type: "Bearer".to_string(),
+            },
+            TokenResponse {
+                access_token: "token".to_string(),
+                expires_in: 86_401,
+                token_type: "Bearer".to_string(),
+            },
+            TokenResponse {
+                access_token: "token".to_string(),
+                expires_in: 3600,
+                token_type: "Basic".to_string(),
+            },
+        ] {
+            assert!(validate_token_response(response).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn metadata_rejects_missing_wrong_or_duplicate_identity_headers() {
+        let responses = [
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "metadata-token",
+                "expires_in": 3600,
+            })),
+            ResponseTemplate::new(200)
+                .insert_header("Metadata-Flavor", "NotGoogle")
+                .set_body_json(serde_json::json!({
+                    "access_token": "metadata-token",
+                    "expires_in": 3600,
+                })),
+            ResponseTemplate::new(200)
+                .append_header("Metadata-Flavor", "Google")
+                .append_header("Metadata-Flavor", "Google")
+                .set_body_json(serde_json::json!({
+                    "access_token": "metadata-token",
+                    "expires_in": 3600,
+                })),
+        ];
+
+        for response in responses {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path(METADATA_TOKEN_PATH))
+                .respond_with(response)
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            assert!(fetch_metadata_token(&server.uri()).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn metadata_does_not_follow_redirects() {
+        let target = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("Metadata-Flavor", "Google")
+                    .set_body_json(serde_json::json!({
+                        "access_token": "stolen-token",
+                        "expires_in": 3600,
+                    })),
+            )
+            .expect(0)
+            .mount(&target)
+            .await;
+
+        let source = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(METADATA_TOKEN_PATH))
+            .respond_with(
+                ResponseTemplate::new(307)
+                    .insert_header("Metadata-Flavor", "Google")
+                    .insert_header("Location", format!("{}/capture", target.uri())),
+            )
+            .expect(1)
+            .mount(&source)
+            .await;
+
+        assert!(fetch_metadata_token(&source.uri()).await.is_err());
+        assert!(target.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn gcp_token_exchange_does_not_follow_redirects_with_credentials() {
+        let target = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "stolen-token",
+                "expires_in": 3600,
+            })))
+            .expect(0)
+            .mount(&target)
+            .await;
+
+        let source = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(
+                ResponseTemplate::new(307)
+                    .insert_header("Location", format!("{}/capture", target.uri())),
+            )
+            .expect(1)
+            .mount(&source)
+            .await;
+
+        let auth = create_test_auth_with_creds(AdcCredentials::AuthorizedUser(
+            AuthorizedUserCredentials {
+                token_uri: format!("{}/token", source.uri()),
+                ..mock_authorized_user()
+            },
+        ))
+        .await;
+
+        assert!(auth.get_token().await.is_err());
+        assert!(target.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn gcp_token_exchange_rejects_ambiguous_endpoints_before_sending_credentials() {
+        let auth =
+            create_test_auth_with_creds(AdcCredentials::AuthorizedUser(mock_authorized_user()))
+                .await;
+        let params = [("refresh_token", "refresh-token-must-not-be-sent")];
+
+        for endpoint in [
+            "http://oauth2.googleapis.com/token",
+            "https://attacker.example/token",
+            "https://user@oauth2.googleapis.com/token",
+            "https://oauth2.googleapis.com/token?audience=other",
+            "https://oauth2.googleapis.com/token#fragment",
+            " https://oauth2.googleapis.com/token",
+        ] {
+            let error = auth.exchange_token(endpoint, &params).await.unwrap_err();
+            assert!(!error.to_string().contains("refresh-token-must-not-be-sent"));
+        }
+    }
+
     // Helper function to create a test GcpAuth instance with credentials
     async fn create_test_auth_with_creds(creds: AdcCredentials) -> GcpAuth {
         GcpAuth {
             source: AdcSource::File(PathBuf::from("unused-test-credentials.json")),
             credentials: RwLock::new(creds),
-            client: reqwest::Client::new(),
             cached_token: Arc::new(RwLock::new(None)),
         }
     }
@@ -750,7 +1221,6 @@ mod tests {
         let auth = GcpAuth {
             source: AdcSource::File(PathBuf::from("unused-test-credentials.json")),
             credentials: RwLock::new(AdcCredentials::ServiceAccount(mock_service_account())),
-            client: reqwest::Client::new(),
             cached_token: Arc::new(RwLock::new(Some(CachedToken {
                 token: AuthToken {
                     token_type: "Bearer".to_string(),
@@ -774,7 +1244,6 @@ mod tests {
         let auth = GcpAuth {
             source: AdcSource::File(PathBuf::from("unused-test-credentials.json")),
             credentials: RwLock::new(AdcCredentials::ServiceAccount(mock_service_account())),
-            client: reqwest::Client::new(),
             cached_token: Arc::new(RwLock::new(Some(CachedToken {
                 token: AuthToken {
                     token_type: "Bearer".to_string(),
@@ -813,7 +1282,6 @@ mod tests {
         let auth = Arc::new(GcpAuth {
             source: AdcSource::File(PathBuf::from("unused-test-credentials.json")),
             credentials: RwLock::new(AdcCredentials::ServiceAccount(mock_service_account())),
-            client: reqwest::Client::new(),
             cached_token: Arc::new(RwLock::new(Some(CachedToken {
                 token: AuthToken {
                     token_type: "Bearer".to_string(),
@@ -860,7 +1328,6 @@ mod tests {
         let auth = Arc::new(GcpAuth {
             source: AdcSource::File(PathBuf::from("unused-test-credentials.json")),
             credentials: RwLock::new(AdcCredentials::ServiceAccount(credentials)),
-            client: reqwest::Client::new(),
             cached_token: Arc::new(RwLock::new(Some(CachedToken {
                 token: AuthToken {
                     token_type: "Bearer".to_string(),
@@ -885,7 +1352,6 @@ mod tests {
         let auth = GcpAuth {
             source: AdcSource::File(PathBuf::from("unused-test-credentials.json")),
             credentials: RwLock::new(AdcCredentials::AuthorizedUser(mock_authorized_user())),
-            client: reqwest::Client::new(),
             cached_token: Arc::new(RwLock::new(None)),
         };
 
@@ -903,7 +1369,6 @@ mod tests {
         let auth = GcpAuth {
             source: AdcSource::File(PathBuf::from("unused-test-credentials.json")),
             credentials: RwLock::new(AdcCredentials::ServiceAccount(mock_service_account())),
-            client: reqwest::Client::new(),
             cached_token: Arc::new(RwLock::new(None)),
         };
 
@@ -918,7 +1383,6 @@ mod tests {
         let auth = GcpAuth {
             source: AdcSource::File(PathBuf::from("unused-test-credentials.json")),
             credentials: RwLock::new(AdcCredentials::ServiceAccount(mock_service_account())),
-            client: reqwest::Client::new(),
             cached_token: Arc::new(RwLock::new(None)),
         };
         let mock = mock_service_account();
@@ -1120,11 +1584,15 @@ mod tests {
                 "/computeMetadata/v1/instance/service-accounts/default/token",
             ))
             .and(header("Metadata-Flavor", "Google"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "access_token": expected_token,
-                "expires_in": expected_expires,
-                "token_type": expected_type,
-            })))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("Metadata-Flavor", "Google")
+                    .set_body_json(serde_json::json!({
+                        "access_token": expected_token,
+                        "expires_in": expected_expires,
+                        "token_type": expected_type,
+                    })),
+            )
             .mount(mock_server)
             .await;
 
@@ -1171,7 +1639,7 @@ mod tests {
                 .await;
 
         assert!(
-            matches!(result, Err(AuthError::Credentials(message)) if message.contains("Invalid credentials format"))
+            matches!(result, Err(AuthError::Credentials(message)) if message.contains("GCP credential document is invalid"))
         );
         assert!(mock_server.received_requests().await.unwrap().is_empty());
     }
@@ -1211,7 +1679,7 @@ mod tests {
                 .await;
 
         assert!(
-            matches!(result, Err(AuthError::Credentials(message)) if message.contains("Failed to read credentials"))
+            matches!(result, Err(AuthError::Credentials(message)) if message.contains("Default GCP credentials are unreadable"))
         );
         assert!(mock_server.received_requests().await.unwrap().is_empty());
     }
@@ -1252,7 +1720,7 @@ mod tests {
     async fn test_malformed_explicit_credentials_do_not_fall_back() {
         assert_explicit_credentials_error(
             Ok("invalid json".to_string()),
-            "Invalid credentials format",
+            "GCP credential document is invalid",
         )
         .await;
     }
@@ -1264,7 +1732,7 @@ mod tests {
                 io::ErrorKind::PermissionDenied,
                 "permission denied",
             )),
-            "Failed to read credentials",
+            "Selected GCP credentials are unreadable",
         )
         .await;
     }
@@ -1273,7 +1741,7 @@ mod tests {
     async fn test_missing_explicit_credentials_do_not_fall_back() {
         assert_explicit_credentials_error(
             Err(io::Error::new(io::ErrorKind::NotFound, "missing")),
-            "Failed to read credentials",
+            "Selected GCP credentials are unreadable",
         )
         .await;
     }
@@ -1341,6 +1809,56 @@ mod tests {
         .to_string()
     }
 
+    async fn write_test_credentials(path: &Path, contents: impl AsRef<[u8]>) {
+        tokio::fs::write(path, contents).await.unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn real_credential_reader_rejects_oversized_or_non_utf8_documents() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("credentials.json");
+        write_test_credentials(&path, vec![b'a'; MAX_ADC_CREDENTIAL_BYTES + 1]).await;
+        assert!(RealFilesystemOps.read_to_string(&path).await.is_err());
+
+        write_test_credentials(&path, [0xff, 0xfe]).await;
+        assert!(RealFilesystemOps.read_to_string(&path).await.is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn real_credential_reader_requires_owner_only_unlinked_regular_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("credentials.json");
+        write_test_credentials(&path, user_credentials("owner", GCP_TOKEN_ENDPOINT)).await;
+        assert!(RealFilesystemOps.read_to_string(&path).await.is_ok());
+
+        tokio::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
+            .await
+            .unwrap();
+        assert!(RealFilesystemOps.read_to_string(&path).await.is_err());
+        tokio::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+            .await
+            .unwrap();
+
+        let hard_link = directory.path().join("credentials-hard-link.json");
+        tokio::fs::hard_link(&path, &hard_link).await.unwrap();
+        assert!(RealFilesystemOps.read_to_string(&path).await.is_err());
+        tokio::fs::remove_file(hard_link).await.unwrap();
+
+        let symlink = directory.path().join("credentials-symlink.json");
+        tokio::fs::symlink(&path, &symlink).await.unwrap();
+        assert!(RealFilesystemOps.read_to_string(&symlink).await.is_err());
+    }
+
     #[test_case::test_case(false; "well_known_file")]
     #[test_case::test_case(true; "explicit_file")]
     #[tokio::test]
@@ -1350,9 +1868,7 @@ mod tests {
         tokio::fs::create_dir_all(path.parent().unwrap())
             .await
             .unwrap();
-        tokio::fs::write(&path, user_credentials("original", "http://unused.invalid"))
-            .await
-            .unwrap();
+        write_test_credentials(&path, user_credentials("original", GCP_TOKEN_ENDPOINT)).await;
         let metadata = MockServer::start().await;
         Mock::given(method("GET"))
             .respond_with(ResponseTemplate::new(200))
@@ -1408,9 +1924,8 @@ mod tests {
                 .mount(&tokens)
                 .await;
         }
-        tokio::fs::write(&path, user_credentials("original", &tokens.uri()))
-            .await
-            .unwrap();
+        let token_uri = format!("{}/token", tokens.uri());
+        write_test_credentials(&path, user_credentials("original", &token_uri)).await;
         let metadata = MockServer::start().await;
         let auth = GcpAuth::new_impl(
             &RealFilesystemOps,
@@ -1421,12 +1936,10 @@ mod tests {
         .unwrap();
         assert_eq!(auth.get_token().await.unwrap().token_value, "original");
 
-        tokio::fs::write(&path, "invalid json").await.unwrap();
+        write_test_credentials(&path, "invalid json").await;
         assert!(auth.refresh_credentials().await.is_err());
         assert_eq!(auth.get_token().await.unwrap().token_value, "original");
-        tokio::fs::write(&path, user_credentials("replacement", &tokens.uri()))
-            .await
-            .unwrap();
+        write_test_credentials(&path, user_credentials("replacement", &token_uri)).await;
         auth.refresh_credentials().await.unwrap();
         assert_eq!(auth.get_token().await.unwrap().token_value, "replacement");
         assert!(metadata.received_requests().await.unwrap().is_empty());
@@ -1438,9 +1951,13 @@ mod tests {
         let metadata = MockServer::start().await;
         Mock::given(method("GET"))
             .and(header("Metadata-Flavor", "Google"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "access_token": "metadata-token", "expires_in": 3600,
-            })))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("Metadata-Flavor", "Google")
+                    .set_body_json(serde_json::json!({
+                        "access_token": "metadata-token", "expires_in": 3600,
+                    })),
+            )
             .expect(5)
             .mount(&metadata)
             .await;
@@ -1459,9 +1976,7 @@ mod tests {
         tokio::fs::create_dir_all(path.parent().unwrap())
             .await
             .unwrap();
-        tokio::fs::write(path, user_credentials("new-file", "http://unused.invalid"))
-            .await
-            .unwrap();
+        write_test_credentials(&path, user_credentials("new-file", GCP_TOKEN_ENDPOINT)).await;
         auth.refresh_credentials().await.unwrap();
         assert!(auth.cached_token.read().await.is_none());
         assert_eq!(
@@ -1490,7 +2005,7 @@ mod tests {
         fs.expect_read_to_string()
             .with(eq(expected.clone()))
             .times(1)
-            .return_once(|_| Ok(user_credentials("original", "http://unused.invalid")));
+            .return_once(|_| Ok(user_credentials("original", GCP_TOKEN_ENDPOINT)));
         let auth = GcpAuth::new_impl(&fs, &env, "http://unused.invalid")
             .await
             .unwrap();

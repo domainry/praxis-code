@@ -22,7 +22,7 @@ impl Operation<Session, GooseEffect> for SubdirectoryHintOperation {
         session: &Session,
         conversation: &Conversation,
     ) -> Result<Vec<(String, String)>> {
-        let mut hints = SubdirectoryHintTracker::new();
+        let mut hints = SubdirectoryHintTracker::new()?;
         for message in conversation
             .messages()
             .iter()

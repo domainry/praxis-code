@@ -1,4 +1,5 @@
-use std::io::{Cursor, Read};
+use std::io::Cursor;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -8,8 +9,6 @@ use rmcp::model::{Annotations, CallToolResult, ContentBlock, TextContent};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-
-use super::edit::resolve_path;
 
 const MAX_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
 
@@ -21,7 +20,7 @@ fn visible_text(text: impl Into<String>) -> ContentBlock {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ImageReadParams {
-    /// Local file path or http(s) URL of the image to load.
+    /// Local file path or public HTTPS URL of the image to load.
     pub source: String,
     /// Optional crop rectangle in pixels. Coordinates are measured from the top-left corner.
     /// use to zoom in and get more details.
@@ -173,16 +172,17 @@ async fn load_image_bytes(source: &str, working_dir: Option<&Path>) -> Result<Ve
                 let path = url
                     .to_file_path()
                     .map_err(|_| "invalid file URL".to_string())?;
-                load_file_bytes(path)
+                load_file_bytes(path, working_dir)
             }
-            _ => load_file_bytes(resolve_path(source, working_dir)),
+            _ => load_file_bytes(PathBuf::from(source), working_dir),
         }
     } else {
-        load_file_bytes(resolve_path(source, working_dir))
+        load_file_bytes(PathBuf::from(source), working_dir)
     }
 }
 
 async fn load_url_bytes(url: url::Url) -> Result<Vec<u8>, String> {
+    let (host, destination) = validate_public_image_url(&url).await?;
     let client = reqwest::Client::builder()
         .user_agent(concat!(
             "goose/",
@@ -190,18 +190,100 @@ async fn load_url_bytes(url: url::Url) -> Result<Vec<u8>, String> {
             " (+https://github.com/aaif-goose/goose)"
         ))
         .timeout(Duration::from_secs(30))
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .no_gzip()
+        .no_brotli()
+        .no_deflate()
+        .no_zstd()
+        .resolve(&host, destination)
         .build()
-        .map_err(|error| format!("failed to create HTTP client: {error}"))?;
+        .map_err(|_| "failed to create secure image client".to_string())?;
 
     let response = client
         .get(url)
         .send()
         .await
-        .map_err(|error| format!("failed to download image: {error}"))?
+        .map_err(|_| "failed to download image".to_string())?
         .error_for_status()
-        .map_err(|error| format!("failed to download image: {error}"))?;
+        .map_err(|_| "image server returned an error".to_string())?;
 
     collect_response_bytes(response, MAX_IMAGE_BYTES).await
+}
+
+async fn validate_public_image_url(url: &url::Url) -> Result<(String, SocketAddr), String> {
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(
+            "remote images require an HTTPS URL without credentials or fragments".to_string(),
+        );
+    }
+    let host = url
+        .host_str()
+        .filter(|host| !host.is_empty())
+        .ok_or_else(|| "remote image URL has no host".to_string())?
+        .to_string();
+    let port = url
+        .port_or_known_default()
+        .ok_or_else(|| "remote image URL has no valid port".to_string())?;
+    let destinations = if let Ok(address) = host.parse::<IpAddr>() {
+        vec![SocketAddr::new(address, port)]
+    } else {
+        tokio::net::lookup_host((host.as_str(), port))
+            .await
+            .map_err(|_| "remote image host could not be resolved".to_string())?
+            .collect::<Vec<_>>()
+    };
+    if destinations.is_empty()
+        || destinations
+            .iter()
+            .any(|destination| !is_public_image_address(destination.ip()))
+    {
+        return Err("remote image host must resolve only to public addresses".to_string());
+    }
+    Ok((host, destinations[0]))
+}
+
+fn is_public_image_address(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(address) => is_public_ipv4(address),
+        IpAddr::V6(address) => is_public_ipv6(address),
+    }
+}
+
+fn is_public_ipv4(address: Ipv4Addr) -> bool {
+    let [a, b, c, _] = address.octets();
+    !(address.is_private()
+        || address.is_loopback()
+        || address.is_link_local()
+        || address.is_multicast()
+        || address.is_broadcast()
+        || address.is_unspecified()
+        || a == 0
+        || a >= 240
+        || (a == 100 && (64..=127).contains(&b))
+        || (a == 192 && b == 0 && c == 0)
+        || (a == 192 && b == 0 && c == 2)
+        || (a == 198 && (b == 18 || b == 19))
+        || (a == 198 && b == 51 && c == 100)
+        || (a == 203 && b == 0 && c == 113))
+}
+
+fn is_public_ipv6(address: Ipv6Addr) -> bool {
+    if let Some(mapped) = address.to_ipv4_mapped() {
+        return is_public_ipv4(mapped);
+    }
+    let segments = address.segments();
+    !(address.is_loopback()
+        || address.is_unspecified()
+        || address.is_multicast()
+        || segments[0] & 0xfe00 == 0xfc00
+        || segments[0] & 0xffc0 == 0xfe80
+        || (segments[0] == 0x2001 && segments[1] == 0x0db8))
 }
 
 async fn collect_response_bytes(
@@ -229,25 +311,22 @@ async fn collect_response_bytes(
     Ok(bytes)
 }
 
-fn load_file_bytes(path: PathBuf) -> Result<Vec<u8>, String> {
-    let file =
-        std::fs::File::open(path).map_err(|error| format!("failed to read image file: {error}"))?;
-    let file_size = file
-        .metadata()
-        .map_err(|error| format!("failed to read image file: {error}"))?
-        .len();
-    ensure_image_size(file_size)?;
-
-    let bytes = read_bounded(file, MAX_IMAGE_BYTES)
-        .map_err(|error| format!("failed to read image file: {error}"))?;
-    ensure_image_size(bytes.len() as u64)?;
-    Ok(bytes)
-}
-
-fn read_bounded(reader: impl Read, max_bytes: u64) -> std::io::Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    reader.take(max_bytes + 1).read_to_end(&mut bytes)?;
-    Ok(bytes)
+fn load_file_bytes(path: PathBuf, working_dir: Option<&Path>) -> Result<Vec<u8>, String> {
+    let working_dir =
+        working_dir.ok_or_else(|| "working_dir is required for local image reads".to_string())?;
+    let root = working_dir
+        .canonicalize()
+        .map_err(|_| "working directory is unavailable".to_string())?;
+    let relative = if path.is_absolute() {
+        path.strip_prefix(&root)
+            .or_else(|_| path.strip_prefix(working_dir))
+            .map(Path::to_path_buf)
+            .map_err(|_| "local image path escapes the working directory".to_string())?
+    } else {
+        path
+    };
+    crate::skills::read_source_bytes_with_limit(&root, &relative, MAX_IMAGE_BYTES as usize)
+        .map_err(|_| "failed to read image through the workspace boundary".to_string())
 }
 
 fn validate_crop(crop: &CropParams, image_width: u32, image_height: u32) -> Result<(), String> {
@@ -308,17 +387,6 @@ mod local_file_tests {
     const SMALL_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
 
     #[test]
-    fn bounded_reader_accepts_limit_and_detects_extra_byte() {
-        assert_eq!(read_bounded(&b"12345678"[..], 8).unwrap(), b"12345678");
-        assert_eq!(read_bounded(&b"123456789"[..], 8).unwrap(), b"123456789");
-    }
-
-    #[test]
-    fn bounded_reader_stops_productive_infinite_source() {
-        assert_eq!(read_bounded(std::io::repeat(0), 8).unwrap().len(), 9);
-    }
-
-    #[test]
     fn oversized_sparse_local_file_is_rejected() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("oversized.png");
@@ -327,15 +395,9 @@ mod local_file_tests {
             .set_len(MAX_IMAGE_BYTES + 1)
             .unwrap();
 
-        let error = load_file_bytes(path).unwrap_err();
+        let error = load_file_bytes(path, Some(temp.path())).unwrap_err();
 
-        assert_eq!(
-            error,
-            format!(
-                "image is too large: {} bytes exceeds {MAX_IMAGE_BYTES} byte limit",
-                MAX_IMAGE_BYTES + 1
-            )
-        );
+        assert_eq!(error, "failed to read image through the workspace boundary");
     }
 
     #[tokio::test]
@@ -347,7 +409,7 @@ mod local_file_tests {
         let file_url = url::Url::from_file_path(&path).unwrap().to_string();
 
         for source in [path.to_string_lossy().into_owned(), file_url] {
-            let loaded = load_image(&ImageReadParams { source, crop: None }, None)
+            let loaded = load_image(&ImageReadParams { source, crop: None }, Some(temp.path()))
                 .await
                 .unwrap();
 
@@ -374,7 +436,7 @@ mod local_file_tests {
                 source: path.to_string_lossy().into_owned(),
                 crop: None,
             },
-            None,
+            Some(temp.path()),
         )
         .await
         .unwrap_err();
@@ -383,6 +445,17 @@ mod local_file_tests {
             error,
             "unsupported image format; read_image only supports png, jpeg, gif, and webp. To read text files, use the shell tool (for example, cat or type)."
         );
+    }
+
+    #[test]
+    fn local_image_reader_rejects_hard_link_aliases() {
+        let temp = tempfile::tempdir().unwrap();
+        let outside = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(outside.path(), b"private image").unwrap();
+        let linked = temp.path().join("linked.png");
+        std::fs::hard_link(outside.path(), &linked).unwrap();
+
+        assert!(load_file_bytes(linked, Some(temp.path())).is_err());
     }
 }
 
@@ -505,28 +578,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn small_png_response_still_decodes() {
-        let png = base64::prelude::BASE64_STANDARD
-            .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
-            .unwrap();
-        let (url, server) = serve_response(
-            &format!(
-                "Content-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n",
-                png.len()
-            ),
-            png.clone(),
-        )
-        .await;
-        let params = ImageReadParams {
-            source: url.to_string(),
-            crop: None,
-        };
+    async fn remote_image_policy_rejects_plaintext_and_private_destinations() {
+        let plaintext = url::Url::parse("http://example.com/image.png").unwrap();
+        let loopback = url::Url::parse("https://127.0.0.1/image.png").unwrap();
+        let metadata = url::Url::parse("https://169.254.169.254/latest/meta-data").unwrap();
 
-        let loaded = load_image(&params, None).await.unwrap();
-        server.await.unwrap();
-
-        assert_eq!(loaded.mime_type, "image/png");
-        assert_eq!(loaded.bytes_len, png.len());
-        assert_eq!((loaded.width, loaded.height), (1, 1));
+        assert!(validate_public_image_url(&plaintext).await.is_err());
+        assert!(validate_public_image_url(&loopback).await.is_err());
+        assert!(validate_public_image_url(&metadata).await.is_err());
     }
 }

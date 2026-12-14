@@ -228,10 +228,10 @@ pub fn load_image_file(path: &str) -> Result<ImageContent, ProviderError> {
     };
 
     let file = std::fs::File::open(path)
-        .map_err(|e| ProviderError::RequestFailed(format!("Failed to read image file: {e}")))?;
+        .map_err(|_| ProviderError::RequestFailed("Failed to read image file".to_string()))?;
     let file_size = file
         .metadata()
-        .map_err(|e| ProviderError::RequestFailed(format!("Failed to read image file: {e}")))?
+        .map_err(|_| ProviderError::RequestFailed("Failed to read image file".to_string()))?
         .len();
     if file_size > MAX_IMAGE_BYTES {
         return Err(ProviderError::RequestFailed(format!(
@@ -241,7 +241,7 @@ pub fn load_image_file(path: &str) -> Result<ImageContent, ProviderError> {
     }
 
     let bytes = read_bounded(file, MAX_IMAGE_BYTES)
-        .map_err(|e| ProviderError::RequestFailed(format!("Failed to read image file: {e}")))?;
+        .map_err(|_| ProviderError::RequestFailed("Failed to read image file".to_string()))?;
     if bytes.len() as u64 > MAX_IMAGE_BYTES {
         return Err(ProviderError::RequestFailed(format!(
             "Image file exceeds the {} MiB limit",

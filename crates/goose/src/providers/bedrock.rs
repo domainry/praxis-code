@@ -191,7 +191,7 @@ pub const BEDROCK_DEFAULT_INITIAL_RETRY_INTERVAL_MS: u64 = 2000;
 pub const BEDROCK_DEFAULT_BACKOFF_MULTIPLIER: f64 = 2.0;
 pub const BEDROCK_DEFAULT_MAX_RETRY_INTERVAL_MS: u64 = 120_000;
 
-#[derive(Debug, serde::Serialize)]
+#[derive(serde::Serialize)]
 pub struct BedrockProvider {
     #[serde(skip)]
     client: Client,
@@ -202,13 +202,34 @@ pub struct BedrockProvider {
     #[serde(skip)]
     region: Option<String>,
     #[serde(skip)]
-    bearer_token: Option<String>,
+    bearer_token: Option<zeroize::Zeroizing<String>>,
     #[serde(skip)]
     http_client: reqwest::Client,
     #[serde(skip)]
     mantle_base_url: Option<String>,
     #[serde(skip)]
     documents_unsupported: AtomicBool,
+    #[serde(skip)]
+    enable_caching: bool,
+    #[serde(skip)]
+    disable_streaming: bool,
+}
+
+impl std::fmt::Debug for BedrockProvider {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("BedrockProvider")
+            .field("name", &self.name)
+            .field("region", &self.region)
+            .field(
+                "bearer_token",
+                &self.bearer_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("mantle_base_url", &self.mantle_base_url)
+            .field("enable_caching", &self.enable_caching)
+            .field("disable_streaming", &self.disable_streaming)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Request inputs shared by the `Converse` and `ConverseStream` APIs.
@@ -225,52 +246,37 @@ impl BedrockProvider {
         _tls_config: Option<crate::providers::api_client::TlsConfig>,
     ) -> Result<Self> {
         let config = crate::config::Config::global();
-
-        // Attempt to load config and secrets to get AWS_ prefixed keys
-        // to re-export them into the environment for aws_config to use as fallback
-        let set_aws_env_vars = |res: Result<HashMap<String, Value>, _>| {
-            if let Ok(map) = res {
-                map.into_iter()
-                    .filter(|(key, _)| key.starts_with("AWS_"))
-                    .filter_map(|(key, value)| value.as_str().map(|s| (key, s.to_string())))
-                    .for_each(|(key, s)| std::env::set_var(key, s));
-            }
-        };
-
-        let filtered_secrets = config.all_secrets().map(|map| {
-            map.into_iter()
-                .filter(|(key, _)| key != "AWS_BEARER_TOKEN_BEDROCK")
-                .collect()
-        });
-
-        set_aws_env_vars(config.all_values());
-        set_aws_env_vars(filtered_secrets);
+        let retry_config = Self::load_retry_config(config)?;
+        let enable_caching = config
+            .get_optional_param::<bool>("BEDROCK_ENABLE_CACHING")?
+            .unwrap_or(false);
+        let disable_streaming = config
+            .get_optional_param::<bool>("BEDROCK_DISABLE_STREAMING")?
+            .unwrap_or(false);
 
         // Check for bearer token first to determine if region is required
-        let bearer_token = match config.get_secret::<String>("AWS_BEARER_TOKEN_BEDROCK") {
-            Ok(token) => {
+        let bearer_token = match config.get_optional_secret::<String>("AWS_BEARER_TOKEN_BEDROCK")? {
+            Some(token) => {
                 let token = token.trim().to_string();
                 if token.is_empty() {
                     None
                 } else {
-                    Some(token)
+                    Some(zeroize::Zeroizing::new(token))
                 }
             }
-            Err(_) => None,
+            None => None,
         };
 
         // Get AWS_REGION from config if explicitly set (optional - SDK can resolve from other sources)
-        let region = match config.get_param::<String>("AWS_REGION") {
-            Ok(r) if !r.is_empty() => Some(r),
-            Ok(_) => None,
-            Err(_) => None,
-        };
+        let region = config
+            .get_optional_param::<String>("AWS_REGION")?
+            .filter(|region| !region.is_empty());
 
         // Use load_defaults() which supports AWS SSO, profiles, and environment variables
         let mut loader = aws_config::defaults(aws_config::BehaviorVersion::latest())
             .http_client(ReqwestHttpClient::new());
 
-        if let Ok(profile_name) = config.get_param::<String>("AWS_PROFILE") {
+        if let Some(profile_name) = config.get_optional_param::<String>("AWS_PROFILE")? {
             if !profile_name.is_empty() {
                 loader = loader.profile_name(&profile_name);
             }
@@ -300,7 +306,7 @@ impl BedrockProvider {
             let bedrock_config = aws_sdk_bedrockruntime::Config::new(&sdk_config)
                 .to_builder()
                 .bearer_token(aws_sdk_bedrockruntime::config::Token::new(
-                    token.clone(),
+                    token.to_string(),
                     None,
                 ))
                 .auth_scheme_preference([
@@ -312,8 +318,6 @@ impl BedrockProvider {
         } else {
             Self::create_client_with_credentials(&sdk_config).await?
         };
-
-        let retry_config = Self::load_retry_config(config);
 
         Ok(Self {
             client,
@@ -329,6 +333,8 @@ impl BedrockProvider {
                 .build()?,
             mantle_base_url: None,
             documents_unsupported: AtomicBool::new(false),
+            enable_caching,
+            disable_streaming,
         })
     }
 
@@ -338,48 +344,48 @@ impl BedrockProvider {
             .ok_or_else(|| anyhow::anyhow!("No AWS credentials provider configured"))?
             .provide_credentials()
             .await
-            .map_err(|e| {
+            .map_err(|_| {
                 anyhow::anyhow!(
-                    "Failed to load AWS credentials: {}. Make sure to run 'aws sso login --profile <your-profile>' if using SSO",
-                    e
+                    "Failed to load AWS credentials. Verify the configured profile or sign in with the AWS CLI"
                 )
             })?;
 
         Ok(Client::new(sdk_config))
     }
 
-    fn load_retry_config(config: &crate::config::Config) -> RetryConfig {
+    fn load_retry_config(config: &crate::config::Config) -> Result<RetryConfig> {
         let max_retries = config
-            .get_param::<usize>("BEDROCK_MAX_RETRIES")
+            .get_optional_param::<usize>("BEDROCK_MAX_RETRIES")?
             .unwrap_or(BEDROCK_DEFAULT_MAX_RETRIES);
 
         let initial_interval_ms = config
-            .get_param::<u64>("BEDROCK_INITIAL_RETRY_INTERVAL_MS")
+            .get_optional_param::<u64>("BEDROCK_INITIAL_RETRY_INTERVAL_MS")?
             .unwrap_or(BEDROCK_DEFAULT_INITIAL_RETRY_INTERVAL_MS);
 
         let backoff_multiplier = config
-            .get_param::<f64>("BEDROCK_BACKOFF_MULTIPLIER")
+            .get_optional_param::<f64>("BEDROCK_BACKOFF_MULTIPLIER")?
             .unwrap_or(BEDROCK_DEFAULT_BACKOFF_MULTIPLIER);
+        anyhow::ensure!(
+            backoff_multiplier.is_finite() && backoff_multiplier > 0.0,
+            "BEDROCK_BACKOFF_MULTIPLIER must be a positive finite number"
+        );
 
         let max_interval_ms = config
-            .get_param::<u64>("BEDROCK_MAX_RETRY_INTERVAL_MS")
+            .get_optional_param::<u64>("BEDROCK_MAX_RETRY_INTERVAL_MS")?
             .unwrap_or(BEDROCK_DEFAULT_MAX_RETRY_INTERVAL_MS);
 
-        RetryConfig::new(
+        Ok(RetryConfig::new(
             max_retries,
             initial_interval_ms,
             backoff_multiplier,
             max_interval_ms,
-        )
+        ))
     }
 
     fn should_enable_caching(&self, model: &ModelConfig) -> bool {
-        let config = crate::config::Config::global();
-
-        let enabled = config
-            .get_param::<bool>("BEDROCK_ENABLE_CACHING")
-            .unwrap_or(false);
-        enabled && model.model_name.contains("anthropic.claude") && !model.prompt_cache_disabled()
+        self.enable_caching
+            && model.model_name.contains("anthropic.claude")
+            && !model.prompt_cache_disabled()
     }
 
     async fn post_mantle_streaming(
@@ -623,10 +629,7 @@ impl BedrockProvider {
     /// blocking `Converse` behaviour in case a model or region misbehaves
     /// with `ConverseStream`.
     fn streaming_disabled(&self) -> bool {
-        let config = crate::config::Config::global();
-        config
-            .get_param::<bool>("BEDROCK_DISABLE_STREAMING")
-            .unwrap_or(false)
+        self.disable_streaming
     }
 
     /// Streaming variant of [`Self::converse`]. Builds an identical request
@@ -1078,8 +1081,8 @@ impl Provider for BedrockProvider {
             let response = self
                 .with_retry(|| self.post_mantle_streaming(session_id_opt, &payload))
                 .await
-                .inspect_err(|e| {
-                    let _ = log.error(e);
+                .inspect_err(|_| {
+                    let _ = log.request_failed();
                 })?;
 
             return stream_responses_compat(response, log);
@@ -1270,7 +1273,6 @@ fn map_converse_stream_error(err: ConverseStreamError) -> ProviderError {
 mod tests {
     use super::*;
     use oi_kit_providers::base::ProviderDescriptor as _;
-    use serial_test::serial;
 
     fn create_mock_provider_and_model(model_name: &str) -> (BedrockProvider, ModelConfig) {
         let sdk_config = aws_config::SdkConfig::builder()
@@ -1289,6 +1291,8 @@ mod tests {
                 bearer_token: None,
                 http_client: reqwest::Client::new(),
                 mantle_base_url: None,
+                enable_caching: false,
+                disable_streaming: false,
             },
             ModelConfig {
                 model_name: model_name.to_string(),
@@ -1566,6 +1570,16 @@ mod tests {
     }
 
     #[test]
+    fn debug_output_redacts_bearer_token() {
+        let (mut provider, _) = create_mock_provider_and_model("openai.gpt-5.5");
+        provider.bearer_token = Some(zeroize::Zeroizing::new("private-token".to_string()));
+
+        let debug = format!("{provider:?}");
+        assert!(debug.contains("[REDACTED]"));
+        assert!(!debug.contains("private-token"));
+    }
+
+    #[test]
     fn stale_reasoning_only_turn_is_removed_and_neighboring_roles_are_merged() {
         use crate::conversation::message::{InferenceMetadata, MessageContent};
 
@@ -1601,12 +1615,10 @@ mod tests {
     }
 
     #[test]
-    #[serial]
     fn test_caching_enabled_for_claude_model() {
-        std::env::set_var("BEDROCK_ENABLE_CACHING", "true");
-
-        let (provider, model) =
+        let (mut provider, model) =
             create_mock_provider_and_model("us.anthropic.claude-sonnet-4-5-20250929-v1:0");
+        provider.enable_caching = true;
         assert!(
             provider.should_enable_caching(&model),
             "Caching should be enabled for Claude models when BEDROCK_ENABLE_CACHING=true"
@@ -1620,8 +1632,6 @@ mod tests {
             !provider.should_enable_caching(&one_shot),
             "One-shot requests must not create cache points"
         );
-
-        std::env::remove_var("BEDROCK_ENABLE_CACHING");
     }
 
     #[tokio::test]
@@ -1695,9 +1705,11 @@ mod tests {
             retry_config: RetryConfig::default(),
             name: "aws_bedrock".to_string(),
             region: Some("us-east-1".to_string()),
-            bearer_token: Some("test-token".to_string()),
+            bearer_token: Some(zeroize::Zeroizing::new("test-token".to_string())),
             http_client: reqwest::Client::new(),
             mantle_base_url: Some(format!("{}/openai/v1/responses", server.uri())),
+            enable_caching: false,
+            disable_streaming: false,
         };
 
         let messages = vec![crate::conversation::message::Message::user().with_text("hi")];
@@ -1761,9 +1773,11 @@ mod tests {
             retry_config: RetryConfig::default(),
             name: "aws_bedrock".to_string(),
             region: Some("us-east-1".to_string()),
-            bearer_token: Some("test-token".to_string()),
+            bearer_token: Some(zeroize::Zeroizing::new("test-token".to_string())),
             http_client: reqwest::Client::new(),
             mantle_base_url: Some(format!("{}/openai/v1/responses", server.uri())),
+            enable_caching: false,
+            disable_streaming: false,
         };
 
         let messages = vec![crate::conversation::message::Message::user().with_text("hi")];
@@ -2308,9 +2322,11 @@ mod tests {
             retry_config: RetryConfig::default(),
             name: "aws_bedrock".to_string(),
             region: Some("us-east-1".to_string()),
-            bearer_token: Some("test-token".to_string()),
+            bearer_token: Some(zeroize::Zeroizing::new("test-token".to_string())),
             http_client: reqwest::Client::new(),
             mantle_base_url: Some(format!("{}/openai/v1/responses", server.uri())),
+            enable_caching: false,
+            disable_streaming: false,
         };
 
         let messages = vec![crate::conversation::message::Message::user().with_text("hi")];

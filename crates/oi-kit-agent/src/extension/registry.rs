@@ -234,7 +234,7 @@ impl Package {
             description,
             cmd,
             args,
-            envs: Envs::new(env),
+            envs: Envs::try_new(env)?,
             env_keys,
             timeout: Some(DEFAULT_EXTENSION_TIMEOUT),
             cwd: None,

@@ -92,9 +92,8 @@ fn resolve_source_scope(
         SourceScope::ProjectId { project_id } => {
             let dirs = crate::sources::project_working_dirs(project_id);
             let project_dir = dirs.into_iter().next().ok_or_else(|| {
-                agent_client_protocol::Error::invalid_params().data(format!(
-                    "Project \"{project_id}\" has no working directories configured"
-                ))
+                agent_client_protocol::Error::invalid_params()
+                    .data("Project has no working directories configured")
             })?;
             Ok((false, Some(project_dir)))
         }

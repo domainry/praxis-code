@@ -97,11 +97,11 @@ pub struct RecipeCommandMetadata {
 }
 
 pub fn recipe_entry(recipe_path: &Path) -> Option<RecipeCommandMetadata> {
-    let recipe_content = std::fs::read_to_string(recipe_path).ok()?;
-    let recipe_dir = recipe_path.parent()?;
-    let recipe_dir_str = recipe_dir.display().to_string();
+    let recipe_file =
+        crate::recipe::read_recipe_file_content::read_recipe_file(recipe_path).ok()?;
+    let recipe_dir_str = recipe_file.parent_dir.display().to_string();
     let validation_result = crate::recipe::validate_recipe::validate_recipe_template_from_content(
-        &recipe_content,
+        &recipe_file.content,
         Some(recipe_dir_str),
     )
     .ok()?;
@@ -150,12 +150,10 @@ pub fn build_recipe(
     recipe_path: &Path,
     params_str: &str,
 ) -> Result<(Recipe, String), String> {
-    let recipe_content =
-        std::fs::read_to_string(recipe_path).map_err(|e| invalid_recipe_msg(command, e))?;
-
-    let recipe_dir = recipe_path
-        .parent()
-        .ok_or_else(|| invalid_recipe_msg(command, "unable to resolve recipe directory"))?;
+    let recipe_file = crate::recipe::read_recipe_file_content::read_recipe_file(recipe_path)
+        .map_err(|_| invalid_recipe_msg(command, "unable to read recipe source"))?;
+    let recipe_content = recipe_file.content;
+    let recipe_dir = recipe_file.parent_dir;
 
     let recipe_dir_str = recipe_dir.display().to_string();
     let validation_result = crate::recipe::validate_recipe::validate_recipe_template_from_content(
@@ -194,7 +192,7 @@ pub fn build_recipe(
 
     let recipe = build_recipe_from_template(
         recipe_content,
-        recipe_dir,
+        &recipe_dir,
         param_values,
         None::<fn(&str, &str) -> Result<String>>,
     )

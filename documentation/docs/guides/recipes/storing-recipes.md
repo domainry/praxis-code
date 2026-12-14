@@ -23,8 +23,8 @@ Before saving recipes, it's important to understand where they can be stored and
 
 | Type | Location | Availability | Best For |
 |------|----------|-------------|----------|
-| **Global** | `~/.config/goose/recipes/` | All projects and sessions | Personal workflows, general-purpose recipes |
-| **Local** | `YOUR_WORKING_DIRECTORY/.goose/recipes/` | Only when working in that project | Project-specific workflows, team recipes |
+| **Global** | Praxis Code's platform config directory under `recipes/` | All projects and sessions | Personal workflows, general-purpose recipes |
+| **Local** | `YOUR_WORKING_DIRECTORY/.agents/recipes/` | Only when working in that project | Project-specific workflows, team recipes |
 
 **Choose Global Storage When:**
 - You want the recipe available across all projects
@@ -61,7 +61,7 @@ When you modify and save a recipe with a new name, a new recipe and new link are
   </TabItem>
   <TabItem value="cli" label="goose CLI">
 
-    Create recipe files with your preferred editor. Store project-specific recipes in `.goose/recipes/` and global recipes in `~/.config/goose/recipes/`. The CLI can run recipes in either YAML or JSON format.
+    Create recipe files with your preferred editor. Store project-specific recipes in `.agents/recipes/`; recipes saved through the Recipe Library use Praxis Code's platform config directory. The CLI can run recipes in either YAML or JSON format.
 
   </TabItem>
 </Tabs>
@@ -132,9 +132,9 @@ goose recipe list --format json
 goose searches for recipes in the following locations (in order):
 
 1. **Current directory**: `.` (looks for `*.yaml` and `*.json` files)
-2. **Custom paths**: Directories specified in [`GOOSE_RECIPE_PATH`](/docs/guides/environment-variables#recipe-configuration) environment variable
-3. **Global recipe library**: `~/.config/goose/recipes/` (or equivalent on your OS)
-4. **Local project recipes**: `./.goose/recipes/`
+2. **Local project recipes**: `./.agents/recipes/`
+3. **Custom paths**: Directories specified in [`GOOSE_RECIPE_PATH`](/docs/guides/environment-variables#recipe-configuration) environment variable
+4. **Global recipe libraries**: Praxis Code's platform config directory under `recipes/`, then `~/.agents/recipes/`
 5. **GitHub repository**: If [`GOOSE_RECIPE_GITHUB_REPO`](/docs/guides/environment-variables#recipe-configuration) environment variable is configured
 
 **Example Output**
@@ -143,15 +143,15 @@ goose searches for recipes in the following locations (in order):
 ```bash
 $ goose recipe list
 Available recipes:
-hello-world - A sample recipe demonstrating basic usage - local: ~/.config/goose/recipes/hello-world.yaml
-job-finder - Find software engineering positions - local: ~/.config/goose/recipes/job-finder.yaml
+hello-world - A sample recipe demonstrating basic usage - local: <praxis-config>/recipes/hello-world.yaml
+job-finder - Find software engineering positions - local: <praxis-config>/recipes/job-finder.yaml
 ```
 
 *Verbose mode:*
 ```bash
 $ goose recipe list --verbose
 Available recipes:
-  hello-world - A sample recipe demonstrating basic usage - local: ~/.config/goose/recipes/hello-world.yaml
+  hello-world - A sample recipe demonstrating basic usage - local: <praxis-config>/recipes/hello-world.yaml
     Title: Hello World Recipe
     Path: /Users/username/.config/goose/recipes/hello-world.yaml
 ```
@@ -190,11 +190,12 @@ See the [Environment Variables Guide](/docs/guides/environment-variables#recipe-
 If you need to browse recipe directories manually:
 
 ```bash
-# List recipes in default global location
-ls ~/.config/goose/recipes/
+# Use the Recipe Library or `goose recipe list --verbose` to resolve the
+# platform-specific global directory.
+goose recipe list --verbose
 
 # List recipes in current project
-ls .goose/recipes/
+ls .agents/recipes/
 
 # Search for all recipe files
 find . -name "*.yaml" -path "*/recipes/*" -o -name "*.json" -path "*/recipes/*"

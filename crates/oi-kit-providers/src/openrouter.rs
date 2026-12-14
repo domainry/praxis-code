@@ -137,22 +137,16 @@ impl OpenRouterProvider {
                 ))
             })?;
 
-        let json: serde_json::Value = response.json().await.map_err(|e| {
-            ProviderError::RequestFailed(format!(
-                "Failed to parse OpenRouter API response as JSON: {}",
-                e
-            ))
-        })?;
+        let json: serde_json::Value = read_json_response(handle_status(response).await?)
+            .await
+            .map_err(|_| {
+                ProviderError::RequestFailed("OpenRouter models response is invalid".to_string())
+            })?;
 
-        if let Some(err_obj) = json.get("error") {
-            let msg = err_obj
-                .get("message")
-                .and_then(|v| v.as_str())
-                .unwrap_or("unknown error");
-            return Err(ProviderError::RequestFailed(format!(
-                "OpenRouter API returned an error: {}",
-                msg
-            )));
+        if json.get("error").is_some() {
+            return Err(ProviderError::RequestFailed(
+                "OpenRouter models endpoint returned an error".to_string(),
+            ));
         }
 
         let data = json.get("data").and_then(|v| v.as_array()).ok_or_else(|| {
@@ -664,15 +658,15 @@ impl Provider for OpenRouterProvider {
             // Mandatory-reasoning endpoints reject the disable request, so
             // downgrade to the lowest effort they all accept and retry once.
             Err(error) if sent_reasoning_disable && is_mandatory_reasoning_error(&error) => {
-                let _ = log.error(&error);
+                let _ = log.request_failed();
                 payload["reasoning"] = json!({ "effort": "low" });
                 log = start_log(model_config, &payload)?;
                 self.post_chat_completions(model_config, &payload).await
             }
             result => result,
         }
-        .inspect_err(|e| {
-            let _ = log.error(e);
+        .inspect_err(|_| {
+            let _ = log.request_failed();
         })?;
 
         stream_openai_compat(response, log)

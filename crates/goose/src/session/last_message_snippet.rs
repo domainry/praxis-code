@@ -2,7 +2,7 @@ use crate::conversation::message::Message;
 use crate::session::session_manager::Session;
 use anyhow::Result;
 use rmcp::model::Role;
-use sqlx::{AssertSqlSafe, Pool, Sqlite};
+use sqlx::{Pool, Postgres};
 use std::collections::HashMap;
 
 const LAST_MESSAGE_SNIPPET_MAX_CHARS: usize = 128;
@@ -20,7 +20,7 @@ struct RecentMessageRow {
 }
 
 pub(super) async fn hydrate_last_message_snippets(
-    pool: &Pool<Sqlite>,
+    pool: &Pool<Postgres>,
     sessions: &mut [Session],
 ) -> Result<()> {
     if sessions.is_empty() {
@@ -57,35 +57,31 @@ pub(super) async fn hydrate_last_message_snippets(
 }
 
 async fn recent_message_rows(
-    pool: &Pool<Sqlite>,
+    pool: &Pool<Postgres>,
     session_ids: &[String],
 ) -> Result<Vec<RecentMessageRow>> {
     if session_ids.is_empty() {
         return Ok(Vec::new());
     }
 
-    let branch = r#"
-        SELECT row_id, session_id, role, content_json, created_timestamp, metadata_json, message_id
-        FROM (
-            SELECT id AS row_id, session_id, role, content_json, created_timestamp, metadata_json, message_id
+    let mut rows = sqlx::query_as::<_, RecentMessageRow>(
+        r#"
+        SELECT recent.id AS row_id, recent.session_id, recent.role, recent.content_json,
+               recent.created_timestamp, recent.metadata_json, recent.message_id
+        FROM unnest($1::text[]) AS requested(session_id)
+        CROSS JOIN LATERAL (
+            SELECT id, session_id, role, content_json, created_timestamp, metadata_json, message_id
             FROM messages
-            WHERE session_id = ?
+            WHERE session_id = requested.session_id
             ORDER BY created_timestamp DESC, id DESC
-            LIMIT ?
-        )
-    "#;
-    let sql = std::iter::repeat_n(branch, session_ids.len())
-        .collect::<Vec<_>>()
-        .join(" UNION ALL ");
-
-    let mut query = sqlx::query_as::<_, RecentMessageRow>(AssertSqlSafe(sql));
-    for session_id in session_ids {
-        query = query
-            .bind(session_id)
-            .bind(RECENT_MESSAGE_SNIPPET_SCAN_LIMIT as i64);
-    }
-
-    let mut rows = query.fetch_all(pool).await?;
+            LIMIT $2
+        ) AS recent
+        "#,
+    )
+    .bind(session_ids)
+    .bind(RECENT_MESSAGE_SNIPPET_SCAN_LIMIT as i64)
+    .fetch_all(pool)
+    .await?;
     rows.sort_by(|left, right| {
         left.session_id
             .cmp(&right.session_id)
@@ -508,7 +504,7 @@ mod tests {
         sqlx::query(
             r#"
             INSERT INTO messages (message_id, session_id, role, content_json, created_timestamp, metadata_json)
-            VALUES (?, ?, ?, ?, ?, ?)
+            VALUES ($1, $2, $3, $4, $5, $6)
         "#,
         )
         .bind("invalid-content")

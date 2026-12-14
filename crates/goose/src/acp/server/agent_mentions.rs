@@ -53,10 +53,8 @@ impl AcpConnection {
                     .get_session(session_id, false)
                     .await
                     .map_err(|_| {
-                        agent_client_protocol::Error::resource_not_found(Some(
-                            session_id.to_string(),
-                        ))
-                        .data(format!("Session not found: {}", session_id))
+                        agent_client_protocol::Error::resource_not_found(None)
+                            .data("Session was not found")
                     })?,
             )
         } else {
@@ -78,7 +76,12 @@ impl AcpConnection {
         };
 
         let filesystem_sources =
-            crate::agents::platform_extensions::summon::discover_filesystem_sources(&cwd);
+            crate::agents::platform_extensions::summon::discover_filesystem_sources(&cwd).map_err(
+                |_| {
+                    agent_client_protocol::Error::internal_error()
+                        .data("Recipe search-path configuration is invalid")
+                },
+            )?;
         let mut sources = Vec::new();
         let mut seen = HashSet::new();
 

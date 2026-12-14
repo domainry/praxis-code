@@ -76,7 +76,8 @@ fn read_recipe_file(download_dir: &Path) -> Result<(String, PathBuf)> {
     for ext in RECIPE_FILE_EXTENSIONS {
         let candidate_file_path = download_dir.join(format!("recipe.{}", ext));
         if candidate_file_path.exists() {
-            let content = fs::read_to_string(&candidate_file_path)?;
+            let recipe =
+                goose::recipe::read_recipe_file_content::read_recipe_file(&candidate_file_path)?;
             println!(
                 "⬇️  Retrieved recipe file: {}",
                 candidate_file_path
@@ -84,7 +85,7 @@ fn read_recipe_file(download_dir: &Path) -> Result<(String, PathBuf)> {
                     .unwrap()
                     .display()
             );
-            return Ok((content, candidate_file_path));
+            return Ok((recipe.content, recipe.file_path));
         }
     }
 

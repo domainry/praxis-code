@@ -59,8 +59,8 @@ impl PendingElicitation {
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("Elicitation request is no longer active: {0}")]
-pub struct InactiveElicitation(String);
+#[error("Elicitation request is no longer active")]
+pub struct InactiveElicitation;
 
 #[derive(Clone)]
 struct ActionRequiredStreamSender {
@@ -69,21 +69,16 @@ struct ActionRequiredStreamSender {
 }
 
 pub struct PendingResponseClaim {
-    request_id: String,
     pending: OwnedMutexGuard<PendingRequest>,
 }
 
 impl PendingResponseClaim {
     pub fn submit(mut self, response: ElicitationOutcome) -> Result<()> {
-        let tx = self
-            .pending
-            .response_tx
-            .take()
-            .ok_or_else(|| InactiveElicitation(self.request_id.clone()))?;
+        let tx = self.pending.response_tx.take().ok_or(InactiveElicitation)?;
         drop(self.pending);
 
         if tx.send(response).is_err() {
-            return Err(InactiveElicitation(self.request_id).into());
+            return Err(InactiveElicitation.into());
         }
 
         Ok(())
@@ -259,9 +254,7 @@ impl ActionRequiredManager {
                 mpsc::error::TrySendError::Full(_) => "stream is full",
                 mpsc::error::TrySendError::Closed(_) => "stream closed",
             };
-            return Err(anyhow::anyhow!(
-                "Tool call action-required {message}: {tool_call_request_id}"
-            ));
+            return Err(anyhow::anyhow!("Tool call action-required {message}"));
         }
 
         let response = tokio::select! {
@@ -276,7 +269,7 @@ impl ActionRequiredManager {
             Err(error) => {
                 let mut pending = pending_request.lock().await;
                 if pending.response_tx.take().is_some() {
-                    Err(anyhow::anyhow!("{error}"))
+                    Err(anyhow::anyhow!(error))
                 } else {
                     drop(pending);
                     Self::finish_waiting(&id, rx.await)
@@ -298,22 +291,14 @@ impl ActionRequiredManager {
         let pending = pending_arc.lock_owned().await;
 
         if pending.session_id != session_id {
-            return Err(anyhow::anyhow!(
-                "Request {} belongs to session {}, not {}",
-                request_id,
-                pending.session_id,
-                session_id
-            ));
+            return Err(anyhow::anyhow!("Request does not belong to this session"));
         }
 
         if !pending.is_active() {
-            return Err(InactiveElicitation(request_id.to_string()).into());
+            return Err(InactiveElicitation.into());
         }
 
-        Ok(PendingResponseClaim {
-            request_id: request_id.to_string(),
-            pending,
-        })
+        Ok(PendingResponseClaim { pending })
     }
 
     async fn pending_request(&self, request_id: &str) -> Result<Arc<Mutex<PendingRequest>>> {
@@ -321,17 +306,17 @@ impl ActionRequiredManager {
         pending
             .get(request_id)
             .cloned()
-            .ok_or_else(|| InactiveElicitation(request_id.to_string()).into())
+            .ok_or_else(|| InactiveElicitation.into())
     }
 
     fn finish_waiting(
-        request_id: &str,
+        _request_id: &str,
         response: Result<ElicitationOutcome, tokio::sync::oneshot::error::RecvError>,
     ) -> Result<ElicitationOutcome> {
         match response {
             Ok(user_data) => Ok(user_data),
             Err(_) => {
-                warn!("Response channel closed for request: {}", request_id);
+                warn!("Elicitation response channel closed");
                 Err(anyhow::anyhow!("Response channel closed"))
             }
         }

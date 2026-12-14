@@ -17,29 +17,12 @@ pub fn encode(recipe: &Recipe) -> Result<String, serde_json::Error> {
 }
 
 pub fn decode(link: &str) -> Result<Recipe, DecodeError> {
-    // Handle the current format: URL-safe Base64 without padding.
-    if let Ok(decoded_bytes) = URL_SAFE_NO_PAD.decode(link) {
-        if let Ok(recipe_json) = String::from_utf8(decoded_bytes) {
-            if let Ok(recipe) = serde_json::from_str::<Recipe>(&recipe_json) {
-                return Ok(recipe);
-            }
-        }
-    }
-
-    // Handle legacy formats of 'standard base64 encoded' and standard base64 encoded that was then url encoded.
-    if let Ok(url_decoded) = urlencoding::decode(link) {
-        if let Ok(decoded_bytes) =
-            base64::engine::general_purpose::STANDARD.decode(url_decoded.as_bytes())
-        {
-            if let Ok(recipe_json) = String::from_utf8(decoded_bytes) {
-                if let Ok(recipe) = serde_json::from_str::<Recipe>(&recipe_json) {
-                    return Ok(recipe);
-                }
-            }
-        }
-    }
-
-    Err(DecodeError::AllMethodsFailed)
+    let decoded_bytes = URL_SAFE_NO_PAD
+        .decode(link)
+        .map_err(|_| DecodeError::AllMethodsFailed)?;
+    let recipe_json =
+        String::from_utf8(decoded_bytes).map_err(|_| DecodeError::AllMethodsFailed)?;
+    serde_json::from_str(&recipe_json).map_err(|_| DecodeError::AllMethodsFailed)
 }
 
 #[cfg(test)]
@@ -69,34 +52,6 @@ mod tests {
         assert_eq!(original_recipe.description, decoded_recipe.description);
         assert_eq!(original_recipe.instructions, decoded_recipe.instructions);
         assert_eq!(original_recipe.version, decoded_recipe.version);
-    }
-
-    #[test]
-    fn test_decode_legacy_standard_base64() {
-        let recipe = create_test_recipe();
-        let recipe_json = serde_json::to_string(&recipe).unwrap();
-        let legacy_encoded =
-            base64::engine::general_purpose::STANDARD.encode(recipe_json.as_bytes());
-
-        let decoded_recipe = decode(&legacy_encoded).expect("Failed to decode legacy format");
-        assert_eq!(recipe.title, decoded_recipe.title);
-        assert_eq!(recipe.description, decoded_recipe.description);
-        assert_eq!(recipe.instructions, decoded_recipe.instructions);
-    }
-
-    #[test]
-    fn test_decode_legacy_url_encoded_base64() {
-        let recipe = create_test_recipe();
-        let recipe_json = serde_json::to_string(&recipe).unwrap();
-        let base64_encoded =
-            base64::engine::general_purpose::STANDARD.encode(recipe_json.as_bytes());
-        let url_encoded = urlencoding::encode(&base64_encoded);
-
-        let decoded_recipe =
-            decode(&url_encoded).expect("Failed to decode URL-encoded legacy format");
-        assert_eq!(recipe.title, decoded_recipe.title);
-        assert_eq!(recipe.description, decoded_recipe.description);
-        assert_eq!(recipe.instructions, decoded_recipe.instructions);
     }
 
     #[test]

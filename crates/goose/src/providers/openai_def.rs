@@ -55,59 +55,28 @@ pub async fn from_env(
 ) -> Result<OpenAiProvider> {
     let config = crate::config::Config::global();
 
-    // Resolve host and base_path.
-    //
-    // Priority (highest first):
-    //   1. OPENAI_HOST env var — session override (deprecated but still
-    //      honoured so that `OPENAI_HOST=… goose` keeps working)
-    //   2. OPENAI_BASE_URL (env or config) — ecosystem-standard
-    //   3. OPENAI_HOST from config file — persisted by `goose configure`
-    //   4. Default "https://api.openai.com"
-    //
-    // OPENAI_BASE_URL is parsed into host + query params + a flag
-    // indicating whether the URL included a /v1 path segment.  When /v1
-    // is present the default base_path is "v1/chat/completions";
-    // otherwise "chat/completions" to match the OpenAI SDK convention.
-    //
-    // OPENAI_BASE_PATH always wins when set explicitly.
     let parsed = resolve_base_url(config)?;
-
-    // When the host was derived from OPENAI_BASE_URL, read
-    // OPENAI_BASE_PATH from env only so that the desktop UI's persisted
-    // default ("v1/chat/completions") doesn't shadow the versionless
-    // path.  When the host came from OPENAI_HOST (env or config), read
-    // from config too — Docker Model Runner and similar setups persist a
-    // custom base_path that must be honoured.
-    let default_bp = || {
-        if parsed.has_v1 {
-            OPEN_AI_DEFAULT_BASE_PATH.to_string()
-        } else {
-            OPEN_AI_VERSIONLESS_BASE_PATH.to_string()
-        }
-    };
-    let base_path: String = if parsed.from_base_url {
-        std::env::var("OPENAI_BASE_PATH").unwrap_or_else(|_| default_bp())
+    let base_path = if parsed.has_v1 {
+        OPEN_AI_DEFAULT_BASE_PATH.to_string()
     } else {
-        config
-            .get_param("OPENAI_BASE_PATH")
-            .unwrap_or_else(|_| default_bp())
+        OPEN_AI_VERSIONLESS_BASE_PATH.to_string()
     };
 
     let is_openai = is_direct_openai_host(&parsed.host);
-    let secrets = config
-        .get_secrets("OPENAI_API_KEY", &["OPENAI_CUSTOM_HEADERS"])
-        .unwrap_or_default();
+    let secrets = match config.get_secrets("OPENAI_API_KEY", &["OPENAI_CUSTOM_HEADERS"]) {
+        Ok(secrets) => secrets,
+        Err(crate::config::ConfigError::NotFound(_)) => HashMap::new(),
+        Err(error) => return Err(error.into()),
+    };
     let api_key: Option<String> = secrets.get("OPENAI_API_KEY").cloned();
     let custom_headers: Option<HashMap<String, String>> = secrets
         .get("OPENAI_CUSTOM_HEADERS")
         .cloned()
         .map(parse_custom_headers);
 
-    let organization: Option<String> = config.get_param("OPENAI_ORGANIZATION").ok();
-    let project: Option<String> = config.get_param("OPENAI_PROJECT").ok();
-    let timeout_secs: u64 = config
-        .get_param("OPENAI_TIMEOUT")
-        .unwrap_or(DEFAULT_PROVIDER_TIMEOUT_SECS);
+    let organization: Option<String> = config.get_optional_param("OPENAI_ORGANIZATION")?;
+    let project: Option<String> = config.get_optional_param("OPENAI_PROJECT")?;
+    let timeout_secs: u64 = config.get_param_or("OPENAI_TIMEOUT", DEFAULT_PROVIDER_TIMEOUT_SECS)?;
 
     let auth = match api_key {
         Some(key) if !key.is_empty() => AuthMethod::BearerToken(key),
@@ -119,6 +88,7 @@ pub async fn from_env(
         std::time::Duration::from_secs(timeout_secs),
         tls_config,
     )?
+    .with_same_origin_redirects()?
     .with_request_builder(session_id_request_builder());
 
     if !parsed.query_params.is_empty() {
@@ -211,6 +181,10 @@ pub fn from_custom_config(
     tls_config: Option<oi_kit_providers::api_client::TlsConfig>,
 ) -> Result<OpenAiProvider> {
     let auth_override = config.auth.clone();
+    let command_auth = auth_override
+        .as_ref()
+        .map(|auth_config| CommandAuthProvider::new(auth_config, "Authorization", "Bearer "))
+        .transpose()?;
     let request_builder = session_id_request_builder_with_header_override(
         config.session_id_header_override.as_deref(),
     )?;
@@ -223,10 +197,10 @@ pub fn from_custom_config(
         builder
             .map_api_client(|api_client| {
                 let api_client = api_client.with_request_builder(request_builder);
-                match auth_override {
-                    Some(auth_config) => api_client.with_auth(AuthMethod::Custom(Box::new(
-                        CommandAuthProvider::new(&auth_config, "Authorization", "Bearer "),
-                    ))),
+                match command_auth {
+                    Some(command_auth) => {
+                        api_client.with_auth(AuthMethod::Custom(Box::new(command_auth)))
+                    }
                     None => api_client,
                 }
             })
@@ -247,11 +221,6 @@ struct ParsedBaseUrl {
     pub(crate) query_params: Vec<(String, String)>,
     /// Whether the URL path ended with `/v1`.
     pub(crate) has_v1: bool,
-    /// `true` when the host was derived from `OPENAI_BASE_URL`.
-    /// Controls whether `OPENAI_BASE_PATH` is read from env only
-    /// (to avoid persisted desktop defaults shadowing URL-derived paths)
-    /// or from config too (to honour Docker Model Runner setups).
-    pub(crate) from_base_url: bool,
 }
 
 fn parse_base_url(raw_url: &str) -> Result<ParsedBaseUrl> {
@@ -260,45 +229,23 @@ fn parse_base_url(raw_url: &str) -> Result<ParsedBaseUrl> {
         host,
         query_params,
         has_v1,
-        from_base_url: true,
     })
 }
 
-/// Resolve the effective host from environment and config.
-///
-/// Priority (highest first):
-///   1. OPENAI_HOST env var — session override (deprecated but still honoured)
-///   2. OPENAI_BASE_URL (env or config) — ecosystem-standard
-///   3. OPENAI_HOST from config file — persisted by `goose configure`
-///   4. Default "https://api.openai.com"
+pub(crate) fn configured_openai_base_url(config: &Config) -> Result<String> {
+    match config.get_param::<String>("OPENAI_BASE_URL") {
+        Ok(raw_url) => {
+            let raw_url = raw_url.trim();
+            anyhow::ensure!(!raw_url.is_empty(), "OPENAI_BASE_URL must not be empty");
+            Ok(raw_url.to_string())
+        }
+        Err(crate::config::ConfigError::NotFound(_)) => Ok("https://api.openai.com/v1".to_string()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 fn resolve_base_url(config: &crate::config::Config) -> Result<ParsedBaseUrl> {
-    if let Ok(h) = std::env::var("OPENAI_HOST") {
-        return Ok(ParsedBaseUrl {
-            host: h,
-            query_params: vec![],
-            has_v1: true,
-            from_base_url: false,
-        });
-    }
-
-    if let Some(raw_url) = config
-        .get_param::<String>("OPENAI_BASE_URL")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-    {
-        return parse_base_url(&raw_url);
-    }
-
-    let h: String = config
-        .get_param("OPENAI_HOST")
-        .unwrap_or_else(|_| "https://api.openai.com".to_string());
-    Ok(ParsedBaseUrl {
-        host: h,
-        query_params: vec![],
-        has_v1: true,
-        from_base_url: false,
-    })
+    parse_base_url(&configured_openai_base_url(config)?)
 }
 
 /// Whether `host` points at OpenAI directly.
@@ -391,10 +338,8 @@ mod tests {
     }
 
     #[test]
-    fn parse_base_url_preserves_credentials() {
-        let r = parse_base_url("https://user:pass@gateway.example.com/v1").unwrap();
-        assert_eq!(r.host, "https://user:pass@gateway.example.com");
-        assert!(r.has_v1);
+    fn parse_base_url_rejects_credentials() {
+        assert!(parse_base_url("https://user:pass@gateway.example.com/v1").is_err());
     }
 
     #[test]

@@ -74,16 +74,14 @@ fn parameters<T: ToolBase>(arguments: Option<JsonObject>) -> Result<T::Parameter
         return Ok(T::Parameter::default());
     }
 
-    serde_json::from_value(Value::Object(arguments.unwrap_or_default())).map_err(|error| {
-        ErrorData::invalid_params(format!("failed to deserialize parameters: {error}"), None)
-    })
+    serde_json::from_value(Value::Object(arguments.unwrap_or_default()))
+        .map_err(|_| ErrorData::invalid_params("failed to deserialize tool parameters", None))
 }
 
 fn result<T: ToolBase>(output: Result<T::Output, T::Error>) -> Result<CallToolResult, ErrorData> {
     let output = output.map_err(Into::into)?;
-    let value = serde_json::to_value(output).map_err(|error| {
-        ErrorData::internal_error(format!("failed to serialize tool output: {error}"), None)
-    })?;
+    let value = serde_json::to_value(output)
+        .map_err(|_| ErrorData::internal_error("failed to serialize tool output", None))?;
     Ok(CallToolResult::structured(value))
 }
 
@@ -98,9 +96,7 @@ where
 {
     tokio::task::spawn_blocking(move || result::<T>(T::invoke(&session, parameters)))
         .await
-        .map_err(|error| {
-            ErrorData::internal_error(format!("synchronous tool task failed: {error}"), None)
-        })?
+        .map_err(|_| ErrorData::internal_error("synchronous tool task failed", None))?
 }
 
 // wasm32 has no threads to move blocking work onto, so the tool runs inline

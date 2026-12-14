@@ -28,7 +28,7 @@ use super::formats::anthropic::{
 use super::openai_compatible::handle_status;
 use super::retry::ProviderRetry;
 use crate::conversation::message::Message;
-use crate::http_status::extract_request_id;
+use crate::http_status::{extract_request_id, read_json_response};
 use crate::model::ModelConfig;
 use rmcp::model::Tool;
 
@@ -225,11 +225,10 @@ impl AnthropicProvider {
                     && block_binding_behavior(&payload) != Some(PrefixMismatchBehavior::Error) =>
             {
                 tracing::warn!(
-                    error = %message,
                     "API rejected replayed thinking blocks; retrying once with thinking history stripped. \
                      The rejected blocks stay in the session, so later requests may repeat this retry"
                 );
-                let _ = log.error(&message);
+                let _ = log.request_failed();
                 let stripped = AnthropicFormatOptions {
                     strip_thinking_history: true,
                     ..self.format_options.clone()
@@ -241,8 +240,8 @@ impl AnthropicProvider {
             }
             other => other,
         }
-        .inspect_err(|e| {
-            let _ = log.error(e);
+        .inspect_err(|_| {
+            let _ = log.request_failed();
         })?;
         // Must be read before `bytes_stream()` consumes the response.
         let request_id = extract_request_id(response.headers());
@@ -274,37 +273,22 @@ impl AnthropicProvider {
         let response = self.api_client.request("v1/models").response_get().await?;
 
         if response.status() == StatusCode::NOT_FOUND {
-            let body = response.text().await.unwrap_or_default();
-            let msg = serde_json::from_str::<Value>(&body)
-                .ok()
-                .and_then(|p| {
-                    p.get("error")
-                        .and_then(|e| e.get("message"))
-                        .and_then(|m| m.as_str())
-                        .map(String::from)
-                })
-                .unwrap_or_else(|| "models endpoint not found".to_string());
-            return Err(ProviderError::EndpointNotFound(msg));
+            return Err(ProviderError::EndpointNotFound(
+                "models endpoint not found".to_string(),
+            ));
         }
 
         let response = handle_status(response).await?;
-
-        let body = response.bytes().await.map_err(|e| {
-            ProviderError::NetworkError(format!("Failed to read response body: {}", e))
-        })?;
-        let json: Value = serde_json::from_slice(&body).map_err(|e| {
-            ProviderError::EndpointNotFound(format!("Response body is not valid JSON: {}", e))
+        let json: Value = read_json_response(response).await.map_err(|_| {
+            ProviderError::EndpointNotFound(
+                "models endpoint returned an invalid response".to_string(),
+            )
         })?;
 
         if let Some(err_obj) = json.get("error").filter(|error| !error.is_null()) {
-            let message = err_obj
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown error")
-                .to_string();
             return Err(error_for_type(
                 err_obj.get("type").and_then(Value::as_str),
-                message,
+                "models endpoint rejected the request".to_string(),
             ));
         }
 
@@ -518,7 +502,11 @@ pub fn from_declarative_config(
         None
     } else {
         match key_resolver.resolve_key(config.api_key_env.as_str()) {
-            Ok(key) => Some(key),
+            Ok(key) if !key.trim().is_empty() => Some(key),
+            Ok(_) if config.requires_auth => {
+                anyhow::bail!("required key {} was empty", config.api_key_env);
+            }
+            Ok(_) => None,
             Err(err) => {
                 if config.requires_auth {
                     anyhow::bail!("missing required key {}: {}", config.api_key_env, err);

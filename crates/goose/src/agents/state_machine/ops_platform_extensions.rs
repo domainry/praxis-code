@@ -125,7 +125,7 @@ impl Operation<Session, GooseEffect> for PlatformExtensionOperation {
         if let Some(directory) = tools.working_dir() {
             session.working_dir = directory.to_path_buf();
         }
-        self.execution.run(calls, &session, emit).await
+        self.execution.run(calls, emit).await
     }
 
     async fn finalize_cancellation(

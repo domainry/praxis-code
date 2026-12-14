@@ -3559,170 +3559,6 @@
       "x-side": "agent",
       "x-method": "_goose/unstable/defaults/clear"
     },
-    "OnboardingImportScanRequest_unstable": {
-      "type": "object",
-      "properties": {
-        "sources": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/OnboardingImportSourceKind"
-          },
-          "description": "Empty means all supported import sources.",
-          "default": []
-        }
-      },
-      "description": "Scan for existing goose and compatible app data that onboarding can import.",
-      "x-side": "agent",
-      "x-method": "_goose/unstable/onboarding/import/scan"
-    },
-    "OnboardingImportSourceKind": {
-      "type": "string",
-      "enum": [
-        "goose_config",
-        "claude_desktop"
-      ],
-      "description": "Sources that onboarding knows how to discover and import."
-    },
-    "OnboardingImportScanResponse_unstable": {
-      "type": "object",
-      "properties": {
-        "candidates": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/OnboardingImportCandidate"
-          }
-        }
-      },
-      "required": [
-        "candidates"
-      ],
-      "x-side": "agent",
-      "x-method": "_goose/unstable/onboarding/import/scan"
-    },
-    "OnboardingImportCandidate": {
-      "type": "object",
-      "properties": {
-        "id": {
-          "type": "string"
-        },
-        "sourceKind": {
-          "$ref": "#/$defs/OnboardingImportSourceKind"
-        },
-        "displayName": {
-          "type": "string"
-        },
-        "path": {
-          "type": "string"
-        },
-        "counts": {
-          "$ref": "#/$defs/OnboardingImportCounts"
-        },
-        "warnings": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          },
-          "default": []
-        }
-      },
-      "required": [
-        "id",
-        "sourceKind",
-        "displayName",
-        "path",
-        "counts"
-      ]
-    },
-    "OnboardingImportCounts": {
-      "type": "object",
-      "properties": {
-        "providers": {
-          "type": "integer",
-          "minimum": 0
-        },
-        "extensions": {
-          "type": "integer",
-          "minimum": 0
-        },
-        "sessions": {
-          "type": "integer",
-          "minimum": 0
-        },
-        "skills": {
-          "type": "integer",
-          "minimum": 0
-        },
-        "projects": {
-          "type": "integer",
-          "minimum": 0
-        },
-        "preferences": {
-          "type": "integer",
-          "minimum": 0
-        }
-      },
-      "required": [
-        "providers",
-        "extensions",
-        "sessions",
-        "skills",
-        "projects",
-        "preferences"
-      ]
-    },
-    "OnboardingImportApplyRequest_unstable": {
-      "type": "object",
-      "properties": {
-        "candidateIds": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          },
-          "default": []
-        },
-        "enableImportedExtensions": {
-          "type": "boolean",
-          "default": false
-        }
-      },
-      "description": "Import selected onboarding candidates.",
-      "x-side": "agent",
-      "x-method": "_goose/unstable/onboarding/import/apply"
-    },
-    "OnboardingImportApplyResponse_unstable": {
-      "type": "object",
-      "properties": {
-        "imported": {
-          "$ref": "#/$defs/OnboardingImportCounts"
-        },
-        "skipped": {
-          "$ref": "#/$defs/OnboardingImportCounts"
-        },
-        "warnings": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          },
-          "default": []
-        },
-        "providerDefaults": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/DefaultsReadResponse_unstable"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        }
-      },
-      "required": [
-        "imported",
-        "skipped"
-      ],
-      "x-side": "agent",
-      "x-method": "_goose/unstable/onboarding/import/apply"
-    },
     "ExportSessionRequest_unstable": {
       "type": "object",
       "properties": {
@@ -3764,17 +3600,35 @@
     },
     "ImportSessionRequest_unstable": {
       "type": "object",
+      "additionalProperties": false,
       "properties": {
         "input": {
+          "type": "string"
+        },
+        "format": {
+          "$ref": "#/$defs/SessionImportFormat"
+        },
+        "workingDir": {
           "type": "string"
         }
       },
       "required": [
-        "input"
+        "input",
+        "format",
+        "workingDir"
       ],
-      "description": "Import a session from a serialized session JSON string.",
+      "description": "Import a transcript into a new session using an explicit source format and\ncaller-selected working directory.",
       "x-side": "agent",
       "x-method": "_goose/unstable/session/import"
+    },
+    "SessionImportFormat": {
+      "type": "string",
+      "enum": [
+        "native",
+        "claude_code",
+        "codex",
+        "pi"
+      ]
     },
     "ImportSessionResponse_unstable": {
       "type": "object",
@@ -7881,24 +7735,6 @@
                 {
                   "allOf": [
                     {
-                      "$ref": "#/$defs/OnboardingImportScanRequest_unstable"
-                    }
-                  ],
-                  "description": "Params for _goose/unstable/onboarding/import/scan",
-                  "title": "OnboardingImportScanRequest_unstable"
-                },
-                {
-                  "allOf": [
-                    {
-                      "$ref": "#/$defs/OnboardingImportApplyRequest_unstable"
-                    }
-                  ],
-                  "description": "Params for _goose/unstable/onboarding/import/apply",
-                  "title": "OnboardingImportApplyRequest_unstable"
-                },
-                {
-                  "allOf": [
-                    {
                       "$ref": "#/$defs/ExportSessionRequest_unstable"
                     }
                   ],
@@ -8732,22 +8568,6 @@
                         }
                       ],
                       "title": "DefaultsReadResponse_unstable"
-                    },
-                    {
-                      "allOf": [
-                        {
-                          "$ref": "#/$defs/OnboardingImportScanResponse_unstable"
-                        }
-                      ],
-                      "title": "OnboardingImportScanResponse_unstable"
-                    },
-                    {
-                      "allOf": [
-                        {
-                          "$ref": "#/$defs/OnboardingImportApplyResponse_unstable"
-                        }
-                      ],
-                      "title": "OnboardingImportApplyResponse_unstable"
                     },
                     {
                       "allOf": [

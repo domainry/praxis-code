@@ -211,7 +211,7 @@ const config: Config = {
           },
           {
             from: "/v1/extensions/detail/nondeveloper",
-            to: "/docs/mcp/computer-controller-mcp",
+            to: "/docs/getting-started/using-extensions",
           },
           {
             from: "/docs/guides/managing-goose-sessions",
@@ -321,10 +321,6 @@ const config: Config = {
           {
             from: "/docs/tutorials/browserbase-mcp",
             to: "/docs/mcp/browserbase-mcp",
-          },
-          {
-            from: "/docs/tutorials/computer-controller-mcp",
-            to: "/docs/mcp/computer-controller-mcp",
           },
           {
             from: "/docs/tutorials/context7-mcp",

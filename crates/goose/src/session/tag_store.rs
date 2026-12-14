@@ -8,10 +8,10 @@ impl SessionStorage {
         tags: &[(String, String)],
     ) -> Result<()> {
         let pool = self.pool().await?;
-        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = crate::database::begin_storage_write(pool).await?;
         for (key, value) in tags {
             sqlx::query(
-                "INSERT INTO session_tags (session_id, key, value) VALUES (?, ?, ?) ON CONFLICT(session_id, key) DO UPDATE SET value = excluded.value",
+                "INSERT INTO session_tags (session_id, key, value) VALUES ($1, $2, $3) ON CONFLICT(session_id, key) DO UPDATE SET value = excluded.value",
             )
             .bind(session_id)
             .bind(key)

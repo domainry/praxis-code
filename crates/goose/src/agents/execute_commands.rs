@@ -1,12 +1,12 @@
 use super::StateMachineServices;
 
-pub fn slash_commands_enabled() -> bool {
+pub fn slash_commands_enabled() -> Result<bool, crate::config::ConfigError> {
     crate::config::Config::global()
-        .get_param::<bool>("GOOSE_SLASH_COMMANDS_ENABLED")
-        .unwrap_or(true)
+        .get_optional_param::<bool>("GOOSE_SLASH_COMMANDS_ENABLED")
+        .map(|enabled| enabled.unwrap_or(true))
 }
 
-pub const COMPACT_TRIGGERS: &[&str] = &["/compact", "/summarize"];
+pub const COMPACT_TRIGGERS: &[&str] = &["/compact"];
 
 pub struct CommandDef {
     pub name: &'static str,

@@ -123,7 +123,7 @@ impl CodeExecutionClient {
         let output = javascript::execute(
             input.code,
             callback,
-            execution_timeout(),
+            execution_timeout()?,
             cancellation_token,
             dispatch,
         )
@@ -143,11 +143,14 @@ fn is_summon_delegate(tool: &McpTool) -> bool {
     tool.name == "delegate" && is_tool_owned_by_extension(tool, super::summon::EXTENSION_NAME)
 }
 
-fn execution_timeout() -> Duration {
+fn execution_timeout() -> Result<Duration, String> {
     let secs = crate::config::Config::global()
         .get_goose_default_extension_timeout()
-        .unwrap_or(crate::config::DEFAULT_EXTENSION_TIMEOUT);
-    Duration::from_secs(secs)
+        .map_err(|_| "Extension timeout configuration is invalid".to_string())?;
+    if secs == 0 {
+        return Err("Extension timeout must be positive".to_string());
+    }
+    Ok(Duration::from_secs(secs))
 }
 
 fn dispatch_tool(
@@ -682,6 +685,7 @@ mod tests {
         let stored_extensions = crate::session::EnabledExtensionsState::from_extension_data(
             &stored_session.extension_data,
         )
+        .unwrap()
         .unwrap();
         assert!(stored_extensions
             .extensions

@@ -12,12 +12,14 @@
 //! native [`Session`] JSON, then hand it off to the existing
 //! `SessionManager::import_session` pipeline.
 
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use chrono::{DateTime, Utc};
 use oi_kit_providers::conversation::token_usage::Usage;
+use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 use crate::conversation::Conversation;
+use crate::session::Session;
 
 pub mod claude_code;
 pub mod codex;
@@ -69,144 +71,83 @@ pub(crate) fn build_session_json(session: ImportedSession) -> Value {
     Value::Object(obj)
 }
 
-/// Detected import source format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImportFormat {
-    /// Native goose session export — a JSON object representing a `Session`.
-    Goose,
-    /// Claude Code `.jsonl` transcript (one JSON object per line, no header).
+    Native,
     ClaudeCode,
-    /// Codex (OpenAI) `.jsonl` rollout file. First line is `{"type":"session_meta",...}`.
     Codex,
-    /// Pi-mono `.jsonl` transcript (first line is `{"type":"session",...}` header).
     Pi,
 }
 
-/// Sniff the format of an import payload.
-///
-/// We peek at the first non-blank line:
-/// - If it parses as a JSON object whose top-level has `working_dir`/`workingDir`
-///   and a `conversation` (or `messages`) field, it's goose.
-/// - If the *first* line is `{"type":"session", ...}` it's pi.
-/// - If it's a JSON-Lines stream with per-line `type` fields like
-///   `user`/`assistant`/`attachment`, it's Claude Code.
-pub fn detect_format(content: &str) -> ImportFormat {
-    let first_line = content.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+const MAX_SESSION_IMPORT_BYTES: usize = 64 * 1024 * 1024;
 
-    if let Ok(v) = serde_json::from_str::<serde_json::Value>(first_line) {
-        // Codex rollouts always start with `{"type":"session_meta",...}`.
-        if v.get("type").and_then(|t| t.as_str()) == Some("session_meta") {
-            return ImportFormat::Codex;
+pub(crate) struct ImportedTranscript {
+    pub name: String,
+    pub conversation: Conversation,
+}
+
+#[derive(Deserialize)]
+struct ConvertedTranscript {
+    name: String,
+    conversation: Conversation,
+}
+
+pub(crate) fn import_transcript(content: &str, format: ImportFormat) -> Result<ImportedTranscript> {
+    if content.is_empty() || content.len() > MAX_SESSION_IMPORT_BYTES {
+        return Err(anyhow!("Session import size is invalid"));
+    }
+    match format {
+        ImportFormat::Native => {
+            let session: Session = serde_json::from_str(content)
+                .map_err(|_| anyhow!("Native session import is invalid"))?;
+            let conversation = session
+                .conversation
+                .ok_or_else(|| anyhow!("Native session import has no conversation"))?;
+            Ok(ImportedTranscript {
+                name: session.name,
+                conversation,
+            })
         }
-        // Pi sessions start with a `{"type":"session",...}` header. Older
-        // fixtures lack `version` but always have `cwd` + `id`.
-        if v.get("type").and_then(|t| t.as_str()) == Some("session")
-            && (v.get("version").is_some() || (v.get("cwd").is_some() && v.get("id").is_some()))
-        {
-            return ImportFormat::Pi;
-        }
-        // Claude Code lines always include a sessionId; goose's native JSON is
-        // a single multi-line object whose first *parsed* line is `{` only.
-        if v.is_object()
-            && v.get("sessionId").is_some()
-            && (v.get("type").is_some() || v.get("uuid").is_some())
-        {
-            return ImportFormat::ClaudeCode;
+        foreign => {
+            let normalized = convert_to_goose_session_json(content, foreign)?;
+            let transcript: ConvertedTranscript = serde_json::from_str(&normalized)
+                .map_err(|_| anyhow!("Converted session transcript is invalid"))?;
+            Ok(ImportedTranscript {
+                name: transcript.name,
+                conversation: transcript.conversation,
+            })
         }
     }
+}
 
-    // Goose's pretty-printed export starts with `{` and *eventually* contains
-    // a full Session object — try to parse the entire payload.
-    if serde_json::from_str::<serde_json::Value>(content)
-        .ok()
-        .and_then(|v| {
-            v.get("working_dir")
-                .or_else(|| v.get("workingDir"))
-                .cloned()
+pub(crate) fn parse_json_lines(content: &str) -> Result<Vec<Value>> {
+    let lines = content
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            serde_json::from_str::<Value>(line)
+                .map_err(|_| anyhow!("Session import contains invalid JSON"))
         })
-        .is_some()
-    {
-        return ImportFormat::Goose;
+        .collect::<Result<Vec<_>>>()?;
+    if lines.is_empty() {
+        return Err(anyhow!("Session import is empty"));
     }
-
-    // Fallback: if every non-blank line is a JSON object with a `type` and
-    // a `sessionId`, treat it as Claude Code.
-    let mut saw_claude_marker = false;
-    for line in content.lines().filter(|l| !l.trim().is_empty()).take(5) {
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
-            if v.get("sessionId").is_some() {
-                saw_claude_marker = true;
-            }
-        }
+    if lines.iter().any(|line| !line.is_object()) {
+        return Err(anyhow!("Session import lines must be JSON objects"));
     }
-    if saw_claude_marker {
-        return ImportFormat::ClaudeCode;
-    }
-
-    ImportFormat::Goose
+    Ok(lines)
 }
 
 /// Convert any supported foreign format to a goose-native session JSON string.
-pub fn convert_to_goose_session_json(content: &str) -> Result<String> {
-    match detect_format(content) {
-        ImportFormat::Goose => Ok(upgrade_legacy_token_fields(content)),
+pub fn convert_to_goose_session_json(content: &str, format: ImportFormat) -> Result<String> {
+    if content.is_empty() || content.len() > MAX_SESSION_IMPORT_BYTES {
+        return Err(anyhow!("Session import size is invalid"));
+    }
+    match format {
+        ImportFormat::Native => Ok(content.to_string()),
         ImportFormat::ClaudeCode => claude_code::convert(content),
         ImportFormat::Codex => codex::convert(content),
         ImportFormat::Pi => pi::convert(content),
-    }
-}
-
-/// Exports from goose versions before `usage`/`accumulated_usage` existed
-/// store token counts as flat fields.
-fn upgrade_legacy_token_fields(content: &str) -> String {
-    let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(content) else {
-        return content.to_string();
-    };
-    nest_legacy_token_fields(&mut obj);
-    Value::Object(obj).to_string()
-}
-
-/// Fold pre-`usage` flat token counts into nested `usage`/`accumulated_usage`
-/// objects. Shared by the export-import path and the first-run JSONL migration.
-pub(crate) fn nest_legacy_token_fields(obj: &mut Map<String, Value>) {
-    let nest = |obj: &Map<String, Value>, keys: [(&str, &str); 5]| -> Value {
-        Value::Object(
-            keys.iter()
-                .map(|(from, to)| {
-                    (
-                        to.to_string(),
-                        obj.get(*from).cloned().unwrap_or(Value::Null),
-                    )
-                })
-                .collect(),
-        )
-    };
-
-    if !obj.contains_key("usage") {
-        let usage = nest(
-            obj,
-            [
-                ("input_tokens", "input_tokens"),
-                ("output_tokens", "output_tokens"),
-                ("total_tokens", "total_tokens"),
-                ("cache_read_tokens", "cache_read_input_tokens"),
-                ("cache_write_tokens", "cache_write_input_tokens"),
-            ],
-        );
-        obj.insert("usage".into(), usage);
-    }
-    if !obj.contains_key("accumulated_usage") {
-        let accumulated = nest(
-            obj,
-            [
-                ("accumulated_input_tokens", "input_tokens"),
-                ("accumulated_output_tokens", "output_tokens"),
-                ("accumulated_total_tokens", "total_tokens"),
-                ("accumulated_cache_read_tokens", "cache_read_input_tokens"),
-                ("accumulated_cache_write_tokens", "cache_write_input_tokens"),
-            ],
-        );
-        obj.insert("accumulated_usage".into(), accumulated);
     }
 }
 
@@ -219,5 +160,67 @@ pub(crate) fn summarize_first_line(s: &str) -> String {
     } else {
         let truncated: String = line.chars().take(77).collect();
         format!("{}...", truncated)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_format_does_not_reinterpret_json_lines() {
+        let claude = r#"{"type":"user","sessionId":"s","message":{"content":"hi"}}"#;
+        assert_eq!(
+            convert_to_goose_session_json(claude, ImportFormat::Native).unwrap(),
+            claude
+        );
+        assert!(convert_to_goose_session_json(claude, ImportFormat::Codex).is_err());
+        assert!(convert_to_goose_session_json(claude, ImportFormat::Pi).is_err());
+    }
+
+    #[test]
+    fn json_lines_reject_malformed_or_mixed_records() {
+        let malformed = "{\"type\":\"user\",\"sessionId\":\"s\"}\nnot-json";
+        assert!(convert_to_goose_session_json(malformed, ImportFormat::ClaudeCode).is_err());
+
+        let mixed = concat!(
+            "{\"type\":\"user\",\"sessionId\":\"s1\"}\n",
+            "{\"type\":\"assistant\",\"sessionId\":\"s2\"}"
+        );
+        assert!(convert_to_goose_session_json(mixed, ImportFormat::ClaudeCode).is_err());
+    }
+
+    #[test]
+    fn foreign_headers_are_current_and_mandatory() {
+        let old_pi = r#"{"type":"session","id":"s","cwd":"/tmp"}"#;
+        assert!(convert_to_goose_session_json(old_pi, ImportFormat::Pi).is_err());
+
+        let codex_without_header = r#"{"type":"response_item","payload":{}}"#;
+        assert!(convert_to_goose_session_json(codex_without_header, ImportFormat::Codex).is_err());
+    }
+
+    #[test]
+    fn native_import_requires_current_session_fields() {
+        let mut session = Session {
+            name: "Current".to_string(),
+            conversation: Some(Conversation::new_unvalidated(Vec::new())),
+            ..Session::default()
+        };
+        let current = serde_json::to_string(&session).unwrap();
+        let imported = import_transcript(&current, ImportFormat::Native).unwrap();
+        assert_eq!(imported.name, "Current");
+
+        let mut legacy = serde_json::to_value(&session).unwrap();
+        let object = legacy.as_object_mut().unwrap();
+        let name = object.remove("name").unwrap();
+        object.insert("description".to_string(), name);
+        assert!(import_transcript(&legacy.to_string(), ImportFormat::Native).is_err());
+
+        session.conversation = None;
+        assert!(import_transcript(
+            &serde_json::to_string(&session).unwrap(),
+            ImportFormat::Native
+        )
+        .is_err());
     }
 }

@@ -14,7 +14,7 @@ use rmcp::model::CallToolRequestParams;
 use crate::operation::{
     applied, messages_since_kickoff, not_applicable, yielded, Emitter, Operation, OperationResult,
 };
-use crate::tool_call_state::{add_error_response, pending_tool_requests, request_executable};
+use crate::tool_call_state::{add_error_response, pending_tool_requests};
 
 pub const APPROVAL_OPERATION: &str = "tool_approval";
 const SEEN: &str = "seen";
@@ -212,36 +212,24 @@ where
 
         let mut unchecked = Vec::new();
         let mut waiting = false;
-        let mut legacy_denials = Message::user();
         for request in pending_tool_requests(messages) {
             let id = request.id.as_str();
             let Ok(call) = &request.tool_call else {
                 continue;
             };
-            let legacy = request_executable(request);
             if seen.contains(id) {
                 continue;
             }
             if confirmations.contains(id) {
                 if let Some(&permission) = answers.get(id) {
-                    if legacy == Some(true)
-                        && matches!(permission, Permission::AllowOnce | Permission::AlwaysAllow)
-                    {
-                        continue;
-                    }
                     return self
                         .apply_user_answer(session, request, permission, emit)
                         .await;
                 }
                 waiting = true;
-            } else if legacy == Some(false) {
-                add_error_response(&mut legacy_denials, request, &self.declined_message);
             } else {
                 unchecked.push((request, call));
             }
-        }
-        if !legacy_denials.content.is_empty() {
-            return applied([E::from(emit.message(legacy_denials))]);
         }
         if !unchecked.is_empty() {
             return self

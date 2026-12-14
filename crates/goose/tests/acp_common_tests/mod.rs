@@ -18,7 +18,6 @@ use goose::config::base::CONFIG_YAML_NAME;
 use goose::config::GooseMode;
 use goose::session::{EnabledExtensionsState, SessionManager};
 use goose_test_support::{McpFixture, FAKE_CODE, TEST_IMAGE_B64, TEST_MODEL};
-use sqlx::sqlite::SqlitePoolOptions;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -175,15 +174,10 @@ pub async fn run_close_session<C: Connection>() {
     conn.close_session(sid).await.unwrap();
 
     // Provider close drops the connection, so verify via DB not list_sessions.
-    let db_path = data_root
-        .join(goose::session::session_manager::SESSIONS_FOLDER)
-        .join(goose::session::session_manager::DB_NAME);
-    let pool = SqlitePoolOptions::new()
-        .connect(&format!("sqlite:{}?mode=ro", db_path.display()))
-        .await
-        .unwrap();
+    let manager = SessionManager::new(data_root);
+    let pool = manager.storage().pool().await.unwrap();
     let db_ids: Vec<String> = sqlx::query_scalar("SELECT id FROM sessions")
-        .fetch_all(&pool)
+        .fetch_all(pool)
         .await
         .unwrap();
     assert_eq!(db_ids.len(), 1);
@@ -235,7 +229,7 @@ pub async fn run_config_mcp<C: Connection>() {
     let mcp = McpFixture::new().await;
 
     let config_yaml = format!(
-        "GOOSE_MODEL: {TEST_MODEL}\nGOOSE_PROVIDER: openai\nextensions:\n  mcp-fixture:\n    enabled: true\n    type: streamable_http\n    name: mcp-fixture\n    description: MCP fixture\n    uri: \"{}\"\n",
+        "active_provider: openai\nproviders:\n  openai:\n    enabled: true\n    model: {TEST_MODEL}\n    configured: true\nextensions:\n  mcp-fixture:\n    enabled: true\n    type: streamable_http\n    name: mcp-fixture\n    description: MCP fixture\n    uri: \"{}\"\n",
         mcp.url
     );
     fs::write(temp_dir.path().join(CONFIG_YAML_NAME), config_yaml).unwrap();
@@ -351,7 +345,7 @@ pub async fn run_load_mode<C: Connection>() {
     let mcp = McpFixture::new().await;
 
     let config_yaml = format!(
-        "GOOSE_MODEL: {TEST_MODEL}\nGOOSE_PROVIDER: openai\nextensions:\n  mcp-fixture:\n    enabled: true\n    type: streamable_http\n    name: mcp-fixture\n    description: MCP fixture\n    uri: \"{}\"\n",
+        "active_provider: openai\nproviders:\n  openai:\n    enabled: true\n    model: {TEST_MODEL}\n    configured: true\nextensions:\n  mcp-fixture:\n    enabled: true\n    type: streamable_http\n    name: mcp-fixture\n    description: MCP fixture\n    uri: \"{}\"\n",
         mcp.url
     );
     fs::write(temp_dir.path().join(CONFIG_YAML_NAME), config_yaml).unwrap();
@@ -450,7 +444,7 @@ pub async fn run_load_session_mcp<C: Connection>() {
     fs::write(
         temp_dir.path().join(CONFIG_YAML_NAME),
         format!(
-            "GOOSE_MODEL: {TEST_MODEL}\nGOOSE_PROVIDER: openai\nextensions:\n  developer:\n    enabled: true\n    type: platform\n    name: developer\n    description: Developer\n    display_name: Developer\n    bundled: true\n    available_tools: []\n"
+            "active_provider: openai\nproviders:\n  openai:\n    enabled: true\n    model: {TEST_MODEL}\n    configured: true\nextensions:\n  developer:\n    enabled: true\n    type: platform\n    name: developer\n    description: Developer\n    display_name: Developer\n    bundled: true\n    available_tools: []\n"
         ),
     )
     .unwrap();
@@ -560,8 +554,9 @@ async fn assert_stored_extensions<C: Connection>(conn: &C, session_id: &str, exp
         .get_session(session_id, false)
         .await
         .unwrap();
-    let stored_extensions =
-        EnabledExtensionsState::from_extension_data(&session.extension_data).unwrap();
+    let stored_extensions = EnabledExtensionsState::from_extension_data(&session.extension_data)
+        .unwrap()
+        .unwrap();
     let names = stored_extensions
         .extensions
         .iter()
@@ -639,10 +634,7 @@ pub async fn run_load_session_error<C: Connection>() {
     let acp_err = err.downcast::<agent_client_protocol::Error>().unwrap();
     assert_eq!(
         acp_err,
-        agent_client_protocol::Error::resource_not_found(Some(
-            "nonexistent-session-id".to_string()
-        ))
-        .data("Session not found: nonexistent-session-id")
+        agent_client_protocol::Error::resource_not_found(None).data("Session was not found")
     );
 }
 
@@ -676,8 +668,8 @@ pub async fn run_config_option_set_error<C: Connection>(
 #[macro_export]
 macro_rules! tests_config_option_set_error {
     ($conn:ty) => {
-        #[test_case::test_case("mode", "not_a_mode", None, agent_client_protocol::Error::invalid_params().data("Invalid mode: not_a_mode") ; "invalid mode via config option")]
-        #[test_case::test_case("mode", "auto", Some("nonexistent-session-id"), agent_client_protocol::Error::resource_not_found(Some("nonexistent-session-id".to_string())).data("Session not found: nonexistent-session-id") ; "session not found via config option")]
+        #[test_case::test_case("mode", "not_a_mode", None, agent_client_protocol::Error::invalid_params().data("Mode is invalid") ; "invalid mode via config option")]
+        #[test_case::test_case("mode", "auto", Some("nonexistent-session-id"), agent_client_protocol::Error::resource_not_found(None).data("Session was not found") ; "session not found via config option")]
         #[test_case::test_case("thought_level", "high", None, agent_client_protocol::Error::invalid_params().data("Unsupported config option: thought_level") ; "unsupported config option")]
         fn test_config_option_set_error(
             config_id: &'static str,
@@ -711,7 +703,7 @@ async fn run_mode_set_impl<C: Connection>(via: SetModeVia) {
     let mcp = McpFixture::new().await;
 
     let config_yaml = format!(
-        "GOOSE_MODEL: {TEST_MODEL}\nGOOSE_PROVIDER: openai\nextensions:\n  mcp-fixture:\n    enabled: true\n    type: streamable_http\n    name: mcp-fixture\n    description: MCP fixture\n    uri: \"{}\"\n",
+        "active_provider: openai\nproviders:\n  openai:\n    enabled: true\n    model: {TEST_MODEL}\n    configured: true\nextensions:\n  mcp-fixture:\n    enabled: true\n    type: streamable_http\n    name: mcp-fixture\n    description: MCP fixture\n    uri: \"{}\"\n",
         mcp.url
     );
     fs::write(temp_dir.path().join(CONFIG_YAML_NAME), config_yaml).unwrap();
@@ -833,8 +825,8 @@ pub async fn run_mode_set_error<C: Connection>(
 #[macro_export]
 macro_rules! tests_mode_set_error {
     ($conn:ty) => {
-        #[test_case::test_case("not_a_mode", None, agent_client_protocol::Error::invalid_params().data("Invalid mode: not_a_mode") ; "invalid mode")]
-        #[test_case::test_case("auto", Some("nonexistent-session-id"), agent_client_protocol::Error::resource_not_found(Some("nonexistent-session-id".to_string())).data("Session not found: nonexistent-session-id") ; "session not found")]
+        #[test_case::test_case("not_a_mode", None, agent_client_protocol::Error::invalid_params().data("Mode is invalid") ; "invalid mode")]
+        #[test_case::test_case("auto", Some("nonexistent-session-id"), agent_client_protocol::Error::resource_not_found(None).data("Session was not found") ; "session not found")]
         fn test_mode_set_error(
             mode_id: &'static str,
             session_id: Option<&'static str>,
@@ -888,7 +880,7 @@ pub async fn run_new_session_uses_current_config_mode<C: Connection>() {
     let config_path = temp_dir.path().join(goose::config::base::CONFIG_YAML_NAME);
     fs::write(
         &config_path,
-        format!("GOOSE_MODEL: {TEST_MODEL}\nGOOSE_PROVIDER: openai\nGOOSE_MODE: approve\n"),
+        format!("active_provider: openai\nproviders:\n  openai:\n    enabled: true\n    model: {TEST_MODEL}\n    configured: true\nGOOSE_MODE: approve\n"),
     )
     .unwrap();
 
@@ -906,7 +898,7 @@ pub async fn run_new_session_uses_current_config_mode<C: Connection>() {
         goose::config::paths::Paths::config_dir().join(goose::config::base::CONFIG_YAML_NAME);
     fs::write(
         &global_config_path,
-        format!("GOOSE_MODEL: {TEST_MODEL}\nGOOSE_PROVIDER: openai\nGOOSE_MODE: auto\n"),
+        format!("active_provider: openai\nproviders:\n  openai:\n    enabled: true\n    model: {TEST_MODEL}\n    configured: true\nGOOSE_MODE: auto\n"),
     )
     .unwrap();
 
@@ -1008,10 +1000,7 @@ pub async fn run_model_set_error_session_not_found<C: Connection>() {
     let acp_err = err.downcast::<agent_client_protocol::Error>().unwrap();
     assert_eq!(
         acp_err,
-        agent_client_protocol::Error::resource_not_found(Some(
-            "nonexistent-session-id".to_string()
-        ))
-        .data("Session not found: nonexistent-session-id")
+        agent_client_protocol::Error::resource_not_found(None).data("Session was not found")
     );
 }
 

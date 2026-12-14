@@ -1,6 +1,6 @@
 {#
   This template is user-overridable: place a modified copy at
-  ~/.config/goose/prompts/compaction_summary.md to experiment with what the
+  ~/.config/praxis-code/prompts/compaction_summary.md to experiment with what the
   post-compaction context contains (e.g. `user_intent[:3]` to keep only the
   three most important goals) without rebuilding goose.
 

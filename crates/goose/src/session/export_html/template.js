@@ -30,12 +30,16 @@
       .replace(/'/g, '&#39;');
   }
 
-  function sanitizeUrl(url) {
-    if (!url) return null;
-    const cleaned = String(url).replace(/[\u0000-\u001f]/g, '').trim();
-    if (/^(https?:|mailto:|#|\/|\.)/i.test(cleaned)) return cleaned;
-    if (/^[^:]+$/.test(cleaned)) return cleaned;
-    return null;
+  const SAFE_IMAGE_MIME_TYPES = new Set([
+    'image/avif',
+    'image/gif',
+    'image/jpeg',
+    'image/png',
+    'image/webp',
+  ]);
+
+  function safeImageMime(value) {
+    return SAFE_IMAGE_MIME_TYPES.has(value) ? value : 'image/png';
   }
 
   const MILLISECOND_TIMESTAMP_THRESHOLD = 10000000000;
@@ -97,58 +101,6 @@
   }
 
   // ============================================================
-  // MARKDOWN
-  // ============================================================
-
-  marked.use({
-    breaks: true,
-    gfm: true,
-    tokenizer: {
-      html() { return undefined; },
-      tag() { return undefined; }
-    },
-    renderer: {
-      link(token) {
-        const href = sanitizeUrl(token.href);
-        if (href === null) return this.parser.parseInline(token.tokens);
-        let out = '<a href="' + escapeHtml(href) + '"';
-        if (token.title) out += ' title="' + escapeHtml(token.title) + '"';
-        out += '>' + this.parser.parseInline(token.tokens) + '</a>';
-        return out;
-      },
-      image(token) {
-        const href = sanitizeUrl(token.href);
-        if (href === null) return escapeHtml(token.text || '');
-        let out = '<img src="' + escapeHtml(href) + '" alt="' + escapeHtml(token.text || '') + '"';
-        if (token.title) out += ' title="' + escapeHtml(token.title) + '"';
-        out += '>';
-        return out;
-      },
-      code(token) {
-        const code = token.text;
-        const lang = token.lang;
-        let highlighted;
-        if (lang && hljs.getLanguage(lang)) {
-          try { highlighted = hljs.highlight(code, { language: lang }).value; }
-          catch { highlighted = escapeHtml(code); }
-        } else {
-          try { highlighted = hljs.highlightAuto(code).value; }
-          catch { highlighted = escapeHtml(code); }
-        }
-        return '<pre><code class="hljs">' + highlighted + '</code></pre>';
-      },
-      codespan(token) {
-        return '<code>' + escapeHtml(token.text) + '</code>';
-      }
-    }
-  });
-
-  function renderMarkdown(text) {
-    try { return marked.parse(text || ''); }
-    catch { return escapeHtml(text || ''); }
-  }
-
-  // ============================================================
   // TOOL RENDERING
   // ============================================================
 
@@ -172,27 +124,6 @@
       if (typeof args[k] === 'string' && args[k].length) return args[k];
     }
     return null;
-  }
-
-  const LANG_BY_EXT = {
-    rs: 'rust', js: 'javascript', mjs: 'javascript', ts: 'typescript', tsx: 'typescript',
-    jsx: 'javascript', py: 'python', go: 'go', rb: 'ruby', java: 'java', c: 'c', h: 'c',
-    cpp: 'cpp', cc: 'cpp', hpp: 'cpp', cs: 'csharp', php: 'php', swift: 'swift', kt: 'kotlin',
-    sh: 'bash', bash: 'bash', zsh: 'bash', json: 'json', yaml: 'yaml', yml: 'yaml', toml: 'ini',
-    ini: 'ini', xml: 'xml', html: 'xml', css: 'css', scss: 'scss', sql: 'sql', md: 'markdown',
-  };
-
-  function langFromPath(path) {
-    if (!path) return null;
-    const ext = path.split('.').pop().toLowerCase();
-    return LANG_BY_EXT[ext] || null;
-  }
-
-  function highlight(text, lang) {
-    if (lang && hljs.getLanguage(lang)) {
-      try { return hljs.highlight(text, { language: lang }).value; } catch {}
-    }
-    return escapeHtml(text);
   }
 
   // Render the header line for a tool call based on its name/arguments.
@@ -219,7 +150,7 @@
     html += '</div>';
 
     if (showsContent) {
-      html += collapsibleCode(args.content, langFromPath(path));
+      html += collapsibleCode(args.content);
     } else if (parts.tool === 'edit' && args && typeof args.before === 'string' && typeof args.after === 'string') {
       html += renderDiff(args.before, args.after);
     } else if (command) {
@@ -240,7 +171,7 @@
       if (block.type === 'text') {
         textParts.push(block.text || '');
       } else if (block.type === 'image') {
-        html += '<img class="tool-image" src="data:' + escapeHtml(block.mimeType || 'image/png') +
+        html += '<img class="tool-image" src="data:' + safeImageMime(block.mimeType) +
           ';base64,' + escapeHtml(block.data || '') + '" />';
       } else if (block.type === 'resource' && block.resource) {
         if (typeof block.resource.text === 'string') textParts.push(block.resource.text);
@@ -257,18 +188,18 @@
 
   // A syntax-highlighted code block, collapsed to PREVIEW_LINES with a
   // "show N more lines" toggle when longer.
-  function collapsibleCode(text, lang) {
-    const fullHtml = highlight(text, lang);
+  function collapsibleCode(text) {
+    const fullHtml = escapeHtml(text);
     const lines = text.split('\n');
     if (lines.length <= PREVIEW_LINES) {
-      return '<pre class="code"><code class="hljs">' + fullHtml + '</code></pre>';
+      return '<pre class="code"><code>' + fullHtml + '</code></pre>';
     }
     const more = lines.length - PREVIEW_LINES;
     const label = 'show ' + more + ' more lines';
-    const previewHtml = highlight(lines.slice(0, PREVIEW_LINES).join('\n'), lang);
+    const previewHtml = escapeHtml(lines.slice(0, PREVIEW_LINES).join('\n'));
     return '<div class="collapsible">' +
-      '<pre class="code col-preview"><code class="hljs">' + previewHtml + '</code></pre>' +
-      '<pre class="code col-full"><code class="hljs">' + fullHtml + '</code></pre>' +
+      '<pre class="code col-preview"><code>' + previewHtml + '</code></pre>' +
+      '<pre class="code col-full"><code>' + fullHtml + '</code></pre>' +
       '<button class="show-more" data-label="' + escapeHtml(label) + '">' + escapeHtml(label) + '</button>' +
       '</div>';
   }
@@ -359,7 +290,11 @@
   function renderContentBlock(block) {
     switch (block.type) {
       case 'text':
-        return '<div class="markdown-content">' + renderMarkdown(block.text) + '</div>';
+        return '<div class="markdown-content">' +
+          (typeof block._praxis_rendered_markdown === 'string'
+            ? block._praxis_rendered_markdown
+            : escapeHtml(block.text || '')) +
+          '</div>';
       case 'thinking': {
         const text = block.thinking || '';
         const firstLine = text.split('\n')[0].slice(0, 120);
@@ -399,7 +334,7 @@
       case 'toolResponse':
         return '';
       case 'image':
-        return '<img class="message-image" src="data:' + escapeHtml(block.mimeType || 'image/png') +
+        return '<img class="message-image" src="data:' + safeImageMime(block.mimeType) +
           ';base64,' + escapeHtml(block.data || '') + '" />';
       case 'document':
         return '<div class="document-block">[Document: ' +

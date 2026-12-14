@@ -91,9 +91,7 @@ pub trait LoggerHandleExt {
     fn write<Payload>(&mut self, data: &Payload, usage: Option<&Usage>) -> Result<(), LogError>
     where
         Payload: Serialize;
-    fn error<E>(&mut self, error: E) -> Result<(), LogError>
-    where
-        E: Display;
+    fn request_failed(&mut self) -> Result<(), LogError>;
 }
 
 impl LoggerHandleExt for Option<Box<dyn RequestLogHandle>> {
@@ -115,10 +113,7 @@ impl LoggerHandleExt for Option<Box<dyn RequestLogHandle>> {
         Ok(log.write(line.as_str())?)
     }
 
-    fn error<E>(&mut self, error: E) -> Result<(), LogError>
-    where
-        E: Display,
-    {
+    fn request_failed(&mut self) -> Result<(), LogError> {
         let log = if let Some(log) = self {
             log
         } else {
@@ -126,9 +121,38 @@ impl LoggerHandleExt for Option<Box<dyn RequestLogHandle>> {
         };
 
         let line = serialize(&json!({
-            "error": format!("{}", error),
+            "error": "provider_request_failed",
         }))?;
 
         Ok(log.write(line.as_str())?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LoggerHandleExt, RequestLogError, RequestLogHandle};
+    use std::sync::{Arc, Mutex};
+
+    struct CaptureLog(Arc<Mutex<Vec<String>>>);
+
+    impl RequestLogHandle for CaptureLog {
+        fn write(&mut self, value: &str) -> Result<(), RequestLogError> {
+            self.0.lock().unwrap().push(value.to_string());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn request_failure_log_contains_only_the_stable_error_code() {
+        let records = Arc::new(Mutex::new(Vec::new()));
+        let mut log: Option<Box<dyn RequestLogHandle>> =
+            Some(Box::new(CaptureLog(Arc::clone(&records))));
+
+        log.request_failed().unwrap();
+
+        assert_eq!(
+            records.lock().unwrap().as_slice(),
+            [r#"{"error":"provider_request_failed"}"#]
+        );
     }
 }

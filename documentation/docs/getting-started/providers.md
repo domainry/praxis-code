@@ -32,7 +32,7 @@ goose is compatible with a wide range of LLM providers, allowing you to choose a
 | [Azure OpenAI](https://learn.microsoft.com/en-us/azure/ai-services/openai/) | Access Azure-hosted OpenAI models, including GPT-4 and GPT-3.5. Supports API key, Entra ID bearer token, and Azure credential chain authentication.                                                                                          | `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_DEPLOYMENT_NAME`, `AZURE_OPENAI_API_KEY` (optional), `AZURE_OPENAI_AD_TOKEN` (optional)                                                                                           |
 | [ChatGPT Codex](https://chatgpt.com/codex) | Access GPT-5 Codex models optimized for code generation and understanding. **Requires a ChatGPT Plus/Pro subscription.** | No manual key. Uses browser-based OAuth authentication for both CLI and Desktop. |
 | [Databricks](https://www.databricks.com/)                                   | Unified data analytics and AI platform for building and deploying models.                                                                                                                                                 | `DATABRICKS_HOST`, `DATABRICKS_TOKEN` |
-| [Docker Model Runner](https://docs.docker.com/ai/model-runner/)                             | Local models running in Docker Desktop or Docker CE with OpenAI-compatible API endpoints. **Because this provider runs locally, you must first [download a model](#local-llms).**                     | `OPENAI_HOST`, `OPENAI_BASE_PATH`   |
+| [Docker Model Runner](https://docs.docker.com/ai/model-runner/)                             | Local models running in Docker Desktop or Docker CE with OpenAI-compatible API endpoints. **Because this provider runs locally, you must first [download a model](#local-llms).**                     | `OPENAI_BASE_URL`   |
 | [EmpirioLabs AI](https://empiriolabs.ai/)                                      | Specialized AI model hosting for open, proprietary, and custom stacks, with streaming chat models. Catalog available at `https://api.empiriolabs.ai/v1/models`.        | `EMPIRIOLABS_API_KEY`                                                                                                                                                              |
 | [FriendliAI](https://friendli.ai/)                                             | FriendliAI's inference is powered by the [Friendli Engine](https://friendli.ai/why-friendliai), optimized for speed and cost. With Friendli Model APIs, you get access to a curated set of popular, open-weight models that are ready for you today. | `FRIENDLI_API_KEY`                                                                                                                                                                  |
 | [FuturMix](https://futurmix.ai/)                                            | Unified AI gateway providing access to models from Anthropic, Google, OpenAI, and DeepSeek through an OpenAI-compatible API.                                                                          | `FUTURMIX_API_KEY`                                                                                                                                                                  |
@@ -55,7 +55,7 @@ goose is compatible with a wide range of LLM providers, allowing you to choose a
 | [Ollama](https://ollama.com/)                                               | Local model runner supporting Qwen, Llama, DeepSeek, and other open-source models. **Because this provider runs locally, you must first [download and run a model](#local-llms).**  | `OLLAMA_HOST`                                                                                                                                                                       |
 | [Ollama Cloud](https://ollama.com/)                                         | Access hosted models on ollama.com via OpenAI-compatible API. Requires an Ollama account and API key.  | `OLLAMA_CLOUD_API_KEY`                                                                                                                                                                       |
 | [Onysoft AI Gateway](https://api.onysoft.com/) | Turkish AI gateway: 780+ models from Anthropic, OpenAI, Google, xAI, DeepSeek, Qwen, GLM, Kimi and more through one OpenAI-compatible API, plus Türkiye-hosted open models (:tr) and TRY billing. | `ONYSOFT_API_KEY` |
-| [OpenAI](https://platform.openai.com/api-keys)                              | Provides gpt-4o, o1, and other advanced language models. Also supports OpenAI-compatible endpoints (e.g., self-hosted LLaMA, vLLM, KServe). **o1-mini and o1-preview are not supported because goose uses tool calling.** | `OPENAI_API_KEY`, `OPENAI_HOST` (optional), `OPENAI_ORGANIZATION` (optional), `OPENAI_PROJECT` (optional), `OPENAI_CUSTOM_HEADERS` (optional)                                       |
+| [OpenAI](https://platform.openai.com/api-keys)                              | Provides gpt-4o, o1, and other advanced language models. Also supports OpenAI-compatible endpoints (e.g., self-hosted LLaMA, vLLM, KServe). **o1-mini and o1-preview are not supported because goose uses tool calling.** | `OPENAI_API_KEY`, `OPENAI_BASE_URL` (optional), `OPENAI_ORGANIZATION` (optional), `OPENAI_PROJECT` (optional), `OPENAI_CUSTOM_HEADERS` (optional)                                       |
 | [OpenRouter](https://openrouter.ai/)                                        | API gateway for unified access to various models with features like rate-limiting management.                                                                                                                             | `OPENROUTER_API_KEY`, `OPENROUTER_HOST` (optional), `OPENROUTER_PARAMETERS` (optional)                                                                                              |
 | [Perplexity](https://www.perplexity.ai/)                                    | Chat models with built-in real-time web search grounding. OpenAI-compatible chat completions API at `https://api.perplexity.ai`.                                                                                          | `PERPLEXITY_API_KEY`                                                                                                                                                                |
 | [OVHcloud AI](https://www.ovhcloud.com/en/public-cloud/ai-endpoints/)       | Provides access to open-source models including Qwen, Llama, Mistral, and DeepSeek through AI Endpoints service.                                                       | `OVHCLOUD_API_KEY`                                                                                                                                                                  |
@@ -323,7 +323,7 @@ Need to connect to multiple OpenAI-compatible endpoints? [Configure custom provi
 :::note Pointing at a LiteLLM proxy
 You can reach a [LiteLLM](https://docs.litellm.ai/) proxy in either of two ways—pick one, don't mix them:
 
-- Use the **OpenAI provider**: set `OPENAI_HOST` to your proxy's root (no trailing path) and `OPENAI_BASE_PATH` to the path it serves (usually `v1/chat/completions`). A `404` usually means `OPENAI_BASE_PATH` is wrong for your proxy. A `401` with `No api key passed in` is a different problem—the API key is not being loaded (for example, a key placed in `config.yaml`, which is ignored); see [Provider API keys and `config.yaml`](/docs/guides/config-files#security-considerations).
+- Use the **OpenAI provider**: set `OPENAI_BASE_URL` to the API root, normally ending in `/v1`. Praxis Code derives the chat-completions and transcription paths from this URL. A `401` with `No api key passed in` means the API key is not being loaded (for example, a key placed in `config.yaml`, which is ignored); see [Provider API keys and `config.yaml`](/docs/guides/config-files#security-considerations).
 - Use the dedicated **LiteLLM provider**, which is configured with its own `LITELLM_HOST`, `LITELLM_BASE_PATH`, and `LITELLM_API_KEY` variables instead of the `OPENAI_*` ones.
 :::
 
@@ -332,8 +332,7 @@ You can reach a [LiteLLM](https://docs.litellm.ai/) proxy in either of two ways�
 | Parameter | Required | Description |
 |-----------|----------|-------------|
 | `OPENAI_API_KEY` | Yes | Authentication key for the API |
-| `OPENAI_HOST` | No | Custom endpoint URL (defaults to api.openai.com) |
-| `OPENAI_BASE_PATH` | No | Request path appended to the host (defaults to `v1/chat/completions`). Set this when your endpoint serves the chat completions API at a different path—most proxies expect `v1/chat/completions`, but some are mounted at `chat/completions` (no `v1`). |
+| `OPENAI_BASE_URL` | No | API root (defaults to `https://api.openai.com/v1`). Remote endpoints must use HTTPS; loopback development endpoints may use HTTP. URL credentials and fragments are rejected. |
 | `OPENAI_ORGANIZATION` | No | Organization ID for usage tracking and governance |
 | `OPENAI_PROJECT` | No | Project identifier for resource management |
 | `OPENAI_CUSTOM_HEADERS` | No | Additional headers to include in the request. Can be set via environment variable, configuration file, or CLI, in the format `HEADER_A=VALUE_A,HEADER_B=VALUE_B`. |
@@ -346,14 +345,14 @@ You can reach a [LiteLLM](https://docs.litellm.ai/) proxy in either of two ways�
   <TabItem value="vllm" label="vLLM Self-Hosted" default>
     If you're running LLaMA or other models using vLLM with OpenAI compatibility:
     ```sh
-    OPENAI_HOST=https://your-vllm-endpoint.internal
+    OPENAI_BASE_URL=https://your-vllm-endpoint.internal/v1
     OPENAI_API_KEY=your-internal-api-key
     ```
   </TabItem>
   <TabItem value="kserve" label="KServe Deployment">
     For models deployed on Kubernetes using KServe:
     ```sh
-    OPENAI_HOST=https://kserve-gateway.your-cluster
+    OPENAI_BASE_URL=https://kserve-gateway.your-cluster/v1
     OPENAI_API_KEY=your-kserve-api-key
     OPENAI_ORGANIZATION=your-org-id
     OPENAI_PROJECT=ml-serving
@@ -370,7 +369,7 @@ You can reach a [LiteLLM](https://docs.litellm.ai/) proxy in either of two ways�
   <TabItem value="fikra" label="Fikra API">
     For hosted inference on DeepSeek-family and GLM/Kimi/StepFun models through the OpenAI-compatible Fikra API:
     ```sh
-    OPENAI_HOST=https://fikraapi.co.ke
+    OPENAI_BASE_URL=https://fikraapi.co.ke/v1
     OPENAI_API_KEY=your-fikra-api-key
     ```
     Model ids come from `https://fikraapi.co.ke/v1/models`, for example `GOOSE_MODEL=deepseek-v4.1-flash`. Served models include DeepSeek V4.1 Flash ($0.045 per 1M input, $0.09 per 1M output, 1M context), GLM 5.3, GLM 5.3 Flash, GLM 5.2, Kimi K3 and StepFun Step 5. Pricing is per-token USD with a $1 minimum top-up (M-Pesa and cards), documented at https://fikraapi.co.ke/pricing (verified 2026-10-19).
@@ -1611,7 +1610,7 @@ Here are some local providers we support:
     │  ○ OpenRouter
     ```
 
-    7. Configure Docker Model Runner endpoint as the `OPENAI_HOST`:
+    7. Configure Docker Model Runner endpoint as `OPENAI_BASE_URL`:
 
     ```
     ┌   goose-configure
@@ -1622,25 +1621,15 @@ Here are some local providers we support:
     ◇  Which model provider should we use?
     │  OpenAI
     │
-    ◆  Provider OpenAI requires OPENAI_HOST, please enter a value
-    │  https://api.openai.com (default)
+    ◆  OPENAI_BASE_URL, please enter a value
+    │  https://api.openai.com/v1 (default)
     └
     ```
 
-    The default value for the host-side port Docker Model Runner is 12434, so the `OPENAI_HOST` value could be:
-    `http://localhost:12434`.
+    Docker Model Runner serves chat completions at `/engines/llama.cpp/v1/chat/completions`, so with the default host-side port the value is:
+    `http://localhost:12434/engines/llama.cpp/v1`.
 
-    8. Configure the base path:
-
-    ```
-    ◆  Provider OpenAI requires OPENAI_BASE_PATH, please enter a value
-    │  v1/chat/completions (default)
-    └
-    ```
-
-    Docker model runner uses `/engines/llama.cpp/v1/chat/completions` for the base path.
-
-    9. Finally configure the model available in Docker Model Runner to be used by goose: `hf.co/unsloth/gemma-3n-e4b-it-gguf:q6_k`
+    8. Finally configure the model available in Docker Model Runner to be used by goose: `hf.co/unsloth/gemma-3n-e4b-it-gguf:q6_k`
 
     ```
     │

@@ -236,11 +236,21 @@ impl DummyApi {
             .respond_with(move |request: &Request| responder.respond(request))
             .mount(&server)
             .await;
+        let compat_responder = state.clone();
+        Mock::given(method("POST"))
+            .and(path("/compat/chat/completions"))
+            .respond_with(move |request: &Request| compat_responder.respond(request))
+            .mount(&server)
+            .await;
         Self { server, state }
     }
 
     pub(super) fn uri(&self) -> String {
         self.server.uri()
+    }
+
+    pub(super) fn chat_base_url(&self) -> String {
+        format!("{}/compat", self.server.uri())
     }
 
     pub(super) fn on(&self, needle: impl Into<String>) -> ApiRuleBuilder<'_> {

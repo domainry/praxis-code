@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -49,30 +48,27 @@ impl SageMakerTgiProvider {
             anyhow::anyhow!("SAGEMAKER_ENDPOINT_NAME is required for SageMaker TGI provider")
         })?;
 
-        // Attempt to load config and secrets to get AWS_ prefixed keys
-        let set_aws_env_vars = |res: Result<HashMap<String, Value>, _>| {
-            if let Ok(map) = res {
-                map.into_iter()
-                    .filter(|(key, _)| key.starts_with("AWS_"))
-                    .filter_map(|(key, value)| value.as_str().map(|s| (key, s.to_string())))
-                    .for_each(|(key, s)| std::env::set_var(key, s));
+        let mut loader = aws_config::defaults(aws_config::BehaviorVersion::latest())
+            .http_client(ReqwestHttpClient::new());
+        if let Ok(profile_name) = config.get_param::<String>("AWS_PROFILE") {
+            if !profile_name.is_empty() {
+                loader = loader.profile_name(&profile_name);
             }
-        };
-
-        set_aws_env_vars(config.all_values());
-        set_aws_env_vars(config.all_secrets());
-
-        let aws_config = aws_config::from_env()
-            .http_client(ReqwestHttpClient::new())
-            .load()
-            .await;
+        }
+        if let Ok(region) = config.get_param::<String>("AWS_REGION") {
+            if !region.is_empty() {
+                loader = loader.region(aws_config::Region::new(region));
+            }
+        }
+        let aws_config = loader.load().await;
 
         // Validate credentials
         aws_config
             .credentials_provider()
-            .unwrap()
+            .ok_or_else(|| anyhow::anyhow!("No AWS credentials provider configured"))?
             .provide_credentials()
-            .await?;
+            .await
+            .map_err(|_| anyhow::anyhow!("Failed to load AWS credentials"))?;
 
         // Create client with longer timeout for model initialization
         let timeout_config = aws_config::timeout::TimeoutConfig::builder()

@@ -125,10 +125,6 @@ import type {
   LocalInferenceModelSettingsUpdateResponse_unstable,
   LocalInferenceModelsListRequest_unstable,
   LocalInferenceModelsListResponse_unstable,
-  OnboardingImportApplyRequest_unstable,
-  OnboardingImportApplyResponse_unstable,
-  OnboardingImportScanRequest_unstable,
-  OnboardingImportScanResponse_unstable,
   ParseRecipeRequest_unstable,
   ParseRecipeResponse_unstable,
   PauseScheduleRequest_unstable,
@@ -246,8 +242,6 @@ import {
   zLocalInferenceModelSettingsReadResponse_unstable,
   zLocalInferenceModelSettingsUpdateResponse_unstable,
   zLocalInferenceModelsListResponse_unstable,
-  zOnboardingImportApplyResponse_unstable,
-  zOnboardingImportScanResponse_unstable,
   zParseRecipeResponse_unstable,
   zPreferencesReadResponse_unstable,
   zPromptOperationResponse_unstable,
@@ -846,30 +840,6 @@ export class GooseExtClient {
     return zDefaultsReadResponse_unstable.parse(
       raw,
     ) as DefaultsReadResponse_unstable;
-  }
-
-  async onboardingImportScan_unstable(
-    params: OnboardingImportScanRequest_unstable,
-  ): Promise<OnboardingImportScanResponse_unstable> {
-    const raw = await this.conn.request(
-      "_goose/unstable/onboarding/import/scan",
-      params,
-    );
-    return zOnboardingImportScanResponse_unstable.parse(
-      raw,
-    ) as OnboardingImportScanResponse_unstable;
-  }
-
-  async onboardingImportApply_unstable(
-    params: OnboardingImportApplyRequest_unstable,
-  ): Promise<OnboardingImportApplyResponse_unstable> {
-    const raw = await this.conn.request(
-      "_goose/unstable/onboarding/import/apply",
-      params,
-    );
-    return zOnboardingImportApplyResponse_unstable.parse(
-      raw,
-    ) as OnboardingImportApplyResponse_unstable;
   }
 
   async sessionExport_unstable(

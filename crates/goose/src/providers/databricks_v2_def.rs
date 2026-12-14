@@ -54,11 +54,13 @@ impl ProviderDef for DatabricksV2ProviderDef {
 pub async fn from_env(tls_config: Option<TlsConfig>) -> Result<DatabricksV2Provider> {
     let config = Config::global();
     let host = load_host(config)?;
-    let retry_config = DatabricksV2Provider::load_retry_config(|key| config.get_param(key).ok());
-    let auth = if let Ok(api_key) = config.get_secret("DATABRICKS_TOKEN") {
-        DatabricksAuth::token(api_key)
-    } else {
-        DatabricksAuth::oauth(host.clone())
+    let retry_config = DatabricksV2Provider::load_retry_config(|key| {
+        Ok(config.get_optional_param::<String>(key)?)
+    })?;
+    let auth = match config.get_secret("DATABRICKS_TOKEN") {
+        Ok(api_key) => DatabricksAuth::token(api_key),
+        Err(ConfigError::NotFound(_)) => DatabricksAuth::oauth(host.clone()),
+        Err(error) => return Err(error.into()),
     };
 
     DatabricksV2Provider::new(
@@ -78,25 +80,19 @@ pub async fn cleanup() -> Result<()> {
 }
 
 fn load_host(config: &Config) -> Result<String> {
-    let mut host: Result<String, ConfigError> = config.get_param("DATABRICKS_HOST");
-    if host.is_err() {
-        host = config.get_secret("DATABRICKS_HOST")
-    }
-
-    host.map_err(|_| {
-        ConfigError::NotFound(
-            "Did not find DATABRICKS_HOST in either config file or keyring".to_string(),
-        )
-        .into()
+    config.get_param("DATABRICKS_HOST").map_err(|_| {
+        ConfigError::NotFound("DATABRICKS_HOST is unavailable or invalid".to_string()).into()
     })
 }
 
 fn token_resolver() -> DatabricksTokenResolver {
-    Arc::new(|| {
-        Config::global()
-            .get_secret::<String>("DATABRICKS_TOKEN")
-            .ok()
-    })
+    Arc::new(
+        || match Config::global().get_secret::<String>("DATABRICKS_TOKEN") {
+            Ok(token) => Ok(Some(token)),
+            Err(ConfigError::NotFound(_)) => Ok(None),
+            Err(error) => Err(error.into()),
+        },
+    )
 }
 
 fn refresh_hook() -> DatabricksRefreshHook {

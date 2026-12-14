@@ -59,7 +59,6 @@ base64 = { workspace = true }
 regex = { workspace = true }
 tar = { version = "0.4.46", default-features = false }
 reqwest = { workspace = true, features = ["blocking"] }
-zip = { workspace = true }
 bzip2 = { version = "0.6", default-features = false, features = ["default"] }
 webbrowser = { workspace = true }
 indicatif = { version = "0.18", default-features = false }
@@ -80,6 +79,8 @@ qrcode = { version = "0.15.0", optional = true }
 fs2 = { workspace = true, optional = true }
 oi-kit-agent = { version = "0.1.0-alpha.16", path = "../oi-kit-agent", default-features = false }
 zeroize = "1.8.2"
+praxis-llm-guard-admission = { git = "https://github.com/domainry/praxis-llm-guard", rev = "622bb7ec0878a2b4760246bcd7259678ad9b67af", version = "0.1.0", optional = true }
+zip = { version = "9", default-features = false, features = ["deflate"], optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 anstream = { version = "1", default-features = false, features = ["wincon"] }
@@ -105,7 +106,6 @@ default = [
     "tree-sitter",
     "local-inference",
     "aws-providers",
-    "telemetry",
     "otel",
     "rustls-tls",
     "live-voice",
@@ -128,21 +128,20 @@ aws-providers = ["goose/aws-providers"]
 cuda = ["goose/cuda", "local-inference"]
 vulkan = ["goose/vulkan", "local-inference"]
 mlx = ["goose/mlx", "local-inference"]
-telemetry = ["goose/telemetry"]
 otel = ["goose/otel"]
 system-keyring = ["goose/system-keyring"]
-update = ["dep:sigstore-verify", "sigstore-verify/aws-lc-rs", "dep:snap"]
+update = ["dep:sigstore-verify", "sigstore-verify/aws-lc-rs", "dep:snap", "dep:zip"]
 bundled-mcp = ["dep:goose-mcp", "goose-mcp/bundled-mcp"]
 scheduler = ["goose/scheduler"]
 platform-apps = ["goose/platform-apps"]
 chat-recall = ["goose/chat-recall"]
 acp-http = ["goose/acp-http"]
+praxis-runtime = ["acp-http", "otel", "dep:praxis-llm-guard-admission"]
 portable-default = [
     "rustls-tls",
     "tree-sitter",
     "live-voice",
     "aws-providers",
-    "telemetry",
     "otel",
     "bundled-mcp",
     "scheduler",
@@ -172,6 +171,7 @@ native-tls = [
 ]
 [dev-dependencies]
 env-lock.workspace = true
+ring = { version = "0.17", default-features = false, features = ["alloc"] }
 tempfile = { workspace = true }
 test-case = { workspace = true }
 tokio = { workspace = true }

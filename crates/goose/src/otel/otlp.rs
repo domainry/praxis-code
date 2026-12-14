@@ -1,6 +1,6 @@
 use opentelemetry::trace::TracerProvider;
 use opentelemetry::{global, KeyValue};
-use opentelemetry_appender_tracing::layer::{OpenTelemetryTracingBridge, TracingSpanAttributes};
+use opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge;
 use opentelemetry_sdk::logs::{SdkLogger, SdkLoggerProvider};
 use opentelemetry_sdk::metrics::{SdkMeterProvider, Temporality};
 use opentelemetry_sdk::propagation::TraceContextPropagator;
@@ -271,49 +271,115 @@ pub fn promote_config_to_env(config: &crate::config::Config) {
     }
 }
 
-fn create_resource() -> Resource {
-    use crate::session_context::{session_host, session_user};
+fn create_resource_for_profile(managed_runtime: bool) -> Resource {
+    let mut builder = Resource::builder_empty().with_attributes([
+        KeyValue::new("service.name", "goose"),
+        KeyValue::new("service.version", env!("CARGO_PKG_VERSION")),
+        KeyValue::new("service.namespace", "goose"),
+    ]);
 
-    let mut builder = Resource::builder_empty()
-        .with_attributes([
-            KeyValue::new("service.name", "goose"),
-            KeyValue::new("service.version", env!("CARGO_PKG_VERSION")),
-            KeyValue::new("service.namespace", "goose"),
-            KeyValue::new("host.name", session_host()),
-            KeyValue::new("user.name", session_user()),
-        ])
-        .with_detector(Box::new(EnvResourceDetector::new()))
-        .with_detector(Box::new(TelemetryResourceDetector));
-
-    // OTEL_SERVICE_NAME takes highest priority (skip SdkProvidedResourceDetector
-    // which would fall back to "unknown_service" when unset)
-    if let Ok(name) = std::env::var("OTEL_SERVICE_NAME") {
-        if !name.is_empty() {
-            builder = builder.with_service_name(name);
+    if !managed_runtime {
+        builder = builder.with_detector(Box::new(EnvResourceDetector::new()));
+        if let Ok(name) = std::env::var("OTEL_SERVICE_NAME") {
+            if !name.is_empty() {
+                builder = builder.with_service_name(name);
+            }
         }
     }
-    builder.build()
+    builder
+        .with_detector(Box::new(TelemetryResourceDetector))
+        .build()
+}
+
+fn create_resource() -> Resource {
+    create_resource_for_profile(false)
+}
+
+fn managed_runtime_endpoint_allowed(value: &str, signal_specific: bool) -> bool {
+    let Ok(endpoint) = url::Url::parse(value) else {
+        return false;
+    };
+    let host_allowed = matches!(
+        endpoint.host_str(),
+        Some("127.0.0.1" | "::1" | "localhost" | "praxis-otel-collector")
+    );
+    let path_allowed = if signal_specific {
+        endpoint.path() == "/v1/traces"
+    } else {
+        endpoint.path() == "/" || endpoint.path().is_empty()
+    };
+    endpoint.scheme() == "http"
+        && host_allowed
+        && endpoint.port_or_known_default() == Some(4318)
+        && endpoint.username().is_empty()
+        && endpoint.password().is_none()
+        && endpoint.query().is_none()
+        && endpoint.fragment().is_none()
+        && path_allowed
+}
+
+fn managed_runtime_otel_environment_safe() -> bool {
+    env::vars_os().all(|(key, value)| {
+        let key = key.to_string_lossy().to_ascii_uppercase();
+        if key == "OTEL_RESOURCE_ATTRIBUTES"
+            || (key.starts_with("OTEL_EXPORTER_OTLP")
+                && (key.ends_with("_HEADERS")
+                    || key.ends_with("_CLIENT_KEY")
+                    || key.ends_with("_CLIENT_CERTIFICATE")))
+        {
+            return false;
+        }
+        let Some(value) = value.to_str() else {
+            return !matches!(
+                key.as_str(),
+                "OTEL_EXPORTER_OTLP_ENDPOINT" | "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"
+            );
+        };
+        match key.as_str() {
+            "OTEL_EXPORTER_OTLP_ENDPOINT" => managed_runtime_endpoint_allowed(value, false),
+            "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT" => managed_runtime_endpoint_allowed(value, true),
+            _ if key.starts_with("OTEL_EXPORTER_OTLP") && key.ends_with("_ENDPOINT") => false,
+            _ => true,
+        }
+    })
 }
 
 /// Initializes all OTLP signal layers (traces, metrics, logs) and propagation.
 /// Returns boxed layers ready to add to a subscriber.
 pub fn init_otlp_layers(
     config: &crate::config::Config,
+    managed_runtime: bool,
 ) -> Vec<Box<dyn tracing_subscriber::Layer<tracing_subscriber::Registry> + Send + Sync>> {
-    promote_config_to_env(config);
+    if managed_runtime {
+        if !managed_runtime_otel_environment_safe() {
+            return Vec::new();
+        }
+    } else {
+        promote_config_to_env(config);
+    }
 
     let mut layers: Vec<
         Box<dyn tracing_subscriber::Layer<tracing_subscriber::Registry> + Send + Sync>,
     > = Vec::new();
 
-    if let Ok(layer) = create_otlp_tracing_layer() {
-        layers.push(layer.with_filter(create_otlp_tracing_filter()).boxed());
+    if let Ok(layer) = create_otlp_tracing_layer_for_profile(managed_runtime) {
+        if managed_runtime {
+            layers.push(
+                layer
+                    .with_filter(create_managed_runtime_tracing_filter())
+                    .boxed(),
+            );
+        } else {
+            layers.push(layer.with_filter(create_otlp_tracing_filter()).boxed());
+        }
     }
-    if let Ok(layer) = create_otlp_metrics_layer() {
-        layers.push(layer.with_filter(create_otlp_metrics_filter()).boxed());
-    }
-    if let Ok(bridge) = create_otlp_logs_layer() {
-        layers.push(bridge.with_filter(create_otlp_logs_filter()).boxed());
+    if !managed_runtime {
+        if let Ok(layer) = create_otlp_metrics_layer() {
+            layers.push(layer.with_filter(create_otlp_metrics_filter()).boxed());
+        }
+        if let Ok(bridge) = create_otlp_logs_layer() {
+            layers.push(bridge.with_filter(create_otlp_logs_filter()).boxed());
+        }
     }
 
     if !layers.is_empty() {
@@ -323,9 +389,9 @@ pub fn init_otlp_layers(
     layers
 }
 
-fn create_otlp_tracing_layer() -> OtlpResult<OtlpTracingLayer> {
+fn create_otlp_tracing_layer_for_profile(managed_runtime: bool) -> OtlpResult<OtlpTracingLayer> {
     let exporter = signal_exporter("traces").ok_or("Traces not enabled")?;
-    let resource = create_resource();
+    let resource = create_resource_for_profile(managed_runtime);
 
     let tracer_provider = match exporter {
         ExporterType::Otlp => {
@@ -360,6 +426,11 @@ fn create_otlp_tracing_layer() -> OtlpResult<OtlpTracingLayer> {
     *TRACER_PROVIDER.lock().unwrap_or_else(|e| e.into_inner()) = Some(tracer_provider);
 
     Ok(tracing_opentelemetry::layer().with_tracer(tracer))
+}
+
+#[cfg(test)]
+fn create_otlp_tracing_layer() -> OtlpResult<OtlpTracingLayer> {
+    create_otlp_tracing_layer_for_profile(false)
 }
 
 // TODO: remove once https://github.com/open-telemetry/opentelemetry-rust/pull/3351 is released.
@@ -446,14 +517,7 @@ fn create_otlp_logs_layer() -> OtlpResult<OtlpLogsLayer> {
         ExporterType::None => return Err("Logs exporter set to none".into()),
     };
 
-    let bridge = OpenTelemetryTracingBridge::builder(&logger_provider)
-        .with_tracing_span_attributes(TracingSpanAttributes::allowlist([
-            "session.id",
-            "session.user",
-            "session.host",
-            "session.agent_type",
-        ]))
-        .build();
+    let bridge = OpenTelemetryTracingBridge::builder(&logger_provider).build();
     *LOGGER_PROVIDER.lock().unwrap_or_else(|e| e.into_inner()) = Some(logger_provider);
 
     Ok(bridge)
@@ -500,6 +564,34 @@ fn create_otlp_tracing_filter() -> FilterFn<impl Fn(&Metadata<'_>) -> bool> {
 
         false
     })
+}
+
+const MANAGED_RUNTIME_TRACE_FIELDS: &[&str] = &[
+    "error.type",
+    "gen_ai.agent.name",
+    "gen_ai.operation.name",
+    "gen_ai.request.max_tokens",
+    "gen_ai.request.stream",
+    "gen_ai.request.temperature",
+    "gen_ai.usage.cache_creation.input_tokens",
+    "gen_ai.usage.cache_read.input_tokens",
+    "gen_ai.usage.input_tokens",
+    "gen_ai.usage.output_tokens",
+    "goose.chat.purpose",
+];
+
+fn managed_runtime_trace_metadata_allowed(metadata: &Metadata<'_>) -> bool {
+    metadata.is_span()
+        && metadata.target().starts_with("goose::")
+        && !is_otlp_suppressed_target(metadata.target())
+        && metadata
+            .fields()
+            .iter()
+            .all(|field| MANAGED_RUNTIME_TRACE_FIELDS.contains(&field.name()))
+}
+
+fn create_managed_runtime_tracing_filter() -> FilterFn<impl Fn(&Metadata<'_>) -> bool> {
+    FilterFn::new(managed_runtime_trace_metadata_allowed)
 }
 
 /// Creates a custom filter for OTLP metrics that captures:
@@ -590,8 +682,8 @@ pub fn shutdown_otlp() {
         .unwrap_or_else(|e| e.into_inner())
         .take()
     {
-        if let Err(e) = provider.shutdown_with_timeout(timeout) {
-            tracing::warn!("OTLP tracer provider shutdown error: {e}");
+        if provider.shutdown_with_timeout(timeout).is_err() {
+            tracing::warn!("OTLP tracer provider shutdown failed");
         }
     }
     if let Some(provider) = METER_PROVIDER
@@ -599,8 +691,8 @@ pub fn shutdown_otlp() {
         .unwrap_or_else(|e| e.into_inner())
         .take()
     {
-        if let Err(e) = provider.shutdown_with_timeout(timeout) {
-            tracing::warn!("OTLP meter provider shutdown error: {e}");
+        if provider.shutdown_with_timeout(timeout).is_err() {
+            tracing::warn!("OTLP meter provider shutdown failed");
         }
     }
     if let Some(provider) = LOGGER_PROVIDER
@@ -608,8 +700,8 @@ pub fn shutdown_otlp() {
         .unwrap_or_else(|e| e.into_inner())
         .take()
     {
-        if let Err(e) = provider.shutdown_with_timeout(timeout) {
-            tracing::warn!("OTLP logger provider shutdown error: {e}");
+        if provider.shutdown_with_timeout(timeout).is_err() {
+            tracing::warn!("OTLP logger provider shutdown failed");
         }
     }
 
@@ -631,7 +723,6 @@ pub fn shutdown_otlp() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session_context::{session_host, session_user};
     use goose_test_support::otel::clear_otel_env;
     use opentelemetry_sdk::metrics::Temporality;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -647,6 +738,23 @@ mod tests {
         S: Subscriber,
     {
         fn on_event(&self, _event: &Event<'_>, _ctx: Context<'_, S>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[derive(Clone)]
+    struct SpanCounter(Arc<AtomicUsize>);
+
+    impl<S> tracing_subscriber::Layer<S> for SpanCounter
+    where
+        S: Subscriber,
+    {
+        fn on_new_span(
+            &self,
+            _attrs: &tracing::span::Attributes<'_>,
+            _id: &tracing::Id,
+            _ctx: Context<'_, S>,
+        ) {
             self.0.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -668,6 +776,53 @@ mod tests {
 
         tracing::subscriber::with_default(subscriber, emit);
         seen.load(Ordering::Relaxed)
+    }
+
+    fn count_managed_runtime_spans(emit: impl FnOnce()) -> usize {
+        let seen = Arc::new(AtomicUsize::new(0));
+        let subscriber = tracing_subscriber::Registry::default().with(
+            SpanCounter(Arc::clone(&seen)).with_filter(create_managed_runtime_tracing_filter()),
+        );
+
+        tracing::subscriber::with_default(subscriber, emit);
+        seen.load(Ordering::Relaxed)
+    }
+
+    #[test]
+    fn managed_runtime_trace_filter_is_span_only_and_field_allowlisted() {
+        let seen = count_managed_runtime_spans(|| {
+            let _safe = tracing::info_span!(
+                target: "goose::state_machine",
+                "chat",
+                "gen_ai.operation.name" = "chat",
+                "gen_ai.usage.input_tokens" = 12_u64,
+            );
+            let _raw_id = tracing::info_span!(
+                target: "goose::state_machine",
+                "chat",
+                session.id = "session-secret",
+            );
+            let _foreign = tracing::info_span!(
+                target: "third_party::provider",
+                "chat",
+                "gen_ai.operation.name" = "chat",
+            );
+            tracing::info!(target: "goose::state_machine", "event bodies are not traces");
+        });
+
+        assert_eq!(seen, 1);
+    }
+
+    #[test_case("http://praxis-otel-collector:4318/", false, true; "platform collector base")]
+    #[test_case("http://127.0.0.1:4318/v1/traces", true, true; "loopback traces endpoint")]
+    #[test_case("http://runtime:secret@praxis-otel-collector:4318/", false, false; "userinfo rejected")]
+    #[test_case("http://169.254.169.254:4318/", false, false; "metadata endpoint rejected")]
+    #[test_case("http://praxis-otel-collector:4318/v1/traces?token=secret", true, false; "query rejected")]
+    fn managed_runtime_endpoint_policy(value: &str, signal_specific: bool, expected: bool) {
+        assert_eq!(
+            managed_runtime_endpoint_allowed(value, signal_specific),
+            expected
+        );
     }
 
     #[test_case("rmcp::service", true; "exact target")]
@@ -856,8 +1011,8 @@ mod tests {
             Some(env!("CARGO_PKG_VERSION"))
         );
         assert_eq!(get("service.namespace").as_deref(), Some("goose"));
-        assert!(get("host.name").is_some(), "host.name should be set");
-        assert!(get("user.name").is_some(), "user.name should be set");
+        assert!(get("host.name").is_none());
+        assert!(get("user.name").is_none());
     }
 
     #[test]
@@ -909,8 +1064,31 @@ mod tests {
 
         assert_eq!(get("service.name").as_deref(), Some("custom"));
         assert_eq!(get("deployment.environment").as_deref(), Some("prod"));
-        assert!(get("host.name").is_some());
-        assert!(get("user.name").is_some());
+        assert!(get("host.name").is_none());
+        assert!(get("user.name").is_none());
+    }
+
+    #[test]
+    fn managed_runtime_resource_ignores_environment_attributes() {
+        let _guard = clear_otel_env(&[
+            ("OTEL_SERVICE_NAME", "attacker-controlled"),
+            (
+                "OTEL_RESOURCE_ATTRIBUTES",
+                "tenant.id=tenant-secret,deployment.environment=attacker",
+            ),
+        ]);
+        let resource = create_resource_for_profile(true);
+        let attrs: Vec<_> = resource.iter().collect();
+        let get = |key: &str| {
+            attrs
+                .iter()
+                .find(|(candidate, _)| candidate.as_str() == key)
+                .map(|(_, value)| value.to_string())
+        };
+
+        assert_eq!(get("service.name").as_deref(), Some("goose"));
+        assert!(get("tenant.id").is_none());
+        assert!(get("deployment.environment").is_none());
     }
 
     /// Verify that OTLP layers initialize without panicking even when no
@@ -935,7 +1113,7 @@ mod tests {
     #[test_case(
         &[],
         Resource::builder_empty()
-            .with_attributes([KeyValue::new("service.name", "goose"), KeyValue::new("service.version", env!("CARGO_PKG_VERSION")), KeyValue::new("service.namespace", "goose"), KeyValue::new("host.name", session_host()), KeyValue::new("user.name", session_user())])
+            .with_attributes([KeyValue::new("service.name", "goose"), KeyValue::new("service.version", env!("CARGO_PKG_VERSION")), KeyValue::new("service.namespace", "goose")])
             .with_detector(Box::new(TelemetryResourceDetector))
             .build();
         "no env vars uses goose defaults"
@@ -943,7 +1121,7 @@ mod tests {
     #[test_case(
         &[("OTEL_SERVICE_NAME", "custom")],
         Resource::builder_empty()
-            .with_attributes([KeyValue::new("service.name", "goose"), KeyValue::new("service.version", env!("CARGO_PKG_VERSION")), KeyValue::new("service.namespace", "goose"), KeyValue::new("host.name", session_host()), KeyValue::new("user.name", session_user())])
+            .with_attributes([KeyValue::new("service.name", "goose"), KeyValue::new("service.version", env!("CARGO_PKG_VERSION")), KeyValue::new("service.namespace", "goose")])
             .with_detector(Box::new(TelemetryResourceDetector))
             .with_service_name("custom")
             .build();
@@ -952,7 +1130,7 @@ mod tests {
     #[test_case(
         &[("OTEL_RESOURCE_ATTRIBUTES", "deployment.environment=prod")],
         Resource::builder_empty()
-            .with_attributes([KeyValue::new("service.name", "goose"), KeyValue::new("service.version", env!("CARGO_PKG_VERSION")), KeyValue::new("service.namespace", "goose"), KeyValue::new("host.name", session_host()), KeyValue::new("user.name", session_user())])
+            .with_attributes([KeyValue::new("service.name", "goose"), KeyValue::new("service.version", env!("CARGO_PKG_VERSION")), KeyValue::new("service.namespace", "goose")])
             .with_detector(Box::new(TelemetryResourceDetector))
             .with_attribute(KeyValue::new("deployment.environment", "prod"))
             .build();
@@ -961,7 +1139,7 @@ mod tests {
     #[test_case(
         &[("OTEL_SERVICE_NAME", "custom"), ("OTEL_RESOURCE_ATTRIBUTES", "deployment.environment=prod")],
         Resource::builder_empty()
-            .with_attributes([KeyValue::new("service.name", "goose"), KeyValue::new("service.version", env!("CARGO_PKG_VERSION")), KeyValue::new("service.namespace", "goose"), KeyValue::new("host.name", session_host()), KeyValue::new("user.name", session_user())])
+            .with_attributes([KeyValue::new("service.name", "goose"), KeyValue::new("service.version", env!("CARGO_PKG_VERSION")), KeyValue::new("service.namespace", "goose")])
             .with_detector(Box::new(TelemetryResourceDetector))
             .with_service_name("custom")
             .with_attribute(KeyValue::new("deployment.environment", "prod"))

@@ -42,8 +42,7 @@ pub(crate) async fn fire_pre_tool_hooks(
                 }
                 let denial =
                     check_pre_tool_hooks(hook_manager, &session.id, working_dir, request).await?;
-                tool_span(&tool_call.name, &request.id, &session.id)
-                    .record("error.type", denial.error_type);
+                tool_span().record("error.type", denial.error_type);
                 Some((request, denial))
             }
         });

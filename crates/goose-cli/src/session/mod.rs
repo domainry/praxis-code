@@ -61,7 +61,7 @@ use goose::session::SessionManager;
 use rustyline::EditMode;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -224,16 +224,16 @@ impl HistoryManager {
     ) {
         if let Some(parent) = self.history_file.parent() {
             if !parent.exists() {
-                if let Err(e) = std::fs::create_dir_all(parent) {
-                    eprintln!("Warning: Failed to create history directory: {}", e);
+                if std::fs::create_dir_all(parent).is_err() {
+                    eprintln!("Warning: Failed to create history directory");
                 }
             }
         }
 
         let history_files = [&self.history_file, &self.old_history_file];
         if let Some(file) = history_files.iter().find(|f| f.exists()) {
-            if let Err(err) = editor.load_history(file) {
-                eprintln!("Warning: Failed to load command history: {}", err);
+            if editor.load_history(file).is_err() {
+                eprintln!("Warning: Failed to load command history");
             }
         }
     }
@@ -242,11 +242,11 @@ impl HistoryManager {
         &self,
         editor: &mut rustyline::Editor<GooseCompleter, rustyline::history::DefaultHistory>,
     ) {
-        if let Err(err) = editor.save_history(&self.history_file) {
-            eprintln!("Warning: Failed to save command history: {}", err);
+        if editor.save_history(&self.history_file).is_err() {
+            eprintln!("Warning: Failed to save command history");
         } else if self.old_history_file.exists() {
-            if let Err(err) = std::fs::remove_file(&self.old_history_file) {
-                eprintln!("Warning: Failed to remove old history file: {}", err);
+            if std::fs::remove_file(&self.old_history_file).is_err() {
+                eprintln!("Warning: Failed to remove old history file");
             }
         }
     }
@@ -368,15 +368,13 @@ impl CliSession {
     pub fn parse_stdio_extension(extension_command: &str) -> Result<ExtensionConfig> {
         let (explicit_name, command) = split_extension_name_prefix(extension_command);
         let mut parts = goose::utils::split_command_args(command)?;
-        let mut envs = HashMap::new();
-
         while let Some(part) = parts.first() {
             if !part.contains('=') {
                 break;
             }
-            let env_part = parts.remove(0);
-            let (key, value) = env_part.split_once('=').unwrap();
-            envs.insert(key.to_string(), value.to_string());
+            return Err(anyhow::anyhow!(
+                "Inline extension environment values are not allowed; configure the extension with secret-backed envKeys"
+            ));
         }
 
         if parts.is_empty() {
@@ -397,7 +395,7 @@ impl CliSession {
                 name,
                 cmd,
                 args: parts,
-                envs: Envs::new(envs),
+                envs: Envs::default(),
                 env_keys: Vec::new(),
                 description: goose::config::DEFAULT_EXTENSION_DESCRIPTION.to_string(),
                 timeout: Some(goose::config::DEFAULT_EXTENSION_TIMEOUT),
@@ -433,7 +431,7 @@ impl CliSession {
         ExtensionConfig::External(oi_kit_agent::extension::ExtensionConfig::StreamableHttp {
             name,
             uri: extension_url.to_string(),
-            envs: Envs::new(HashMap::new()),
+            envs: Envs::default(),
             env_keys: Vec::new(),
             headers: HashMap::new(),
             description: goose::config::DEFAULT_EXTENSION_DESCRIPTION.to_string(),
@@ -1016,7 +1014,7 @@ impl CliSession {
             &current_model_config,
         )?;
 
-        let configured_effort = Config::global().get_goose_thinking_effort();
+        let configured_effort = Config::global().get_goose_thinking_effort()?;
         let new_effort = new_model_config.thinking_effort().or(configured_effort);
         let current_effort = current_model_config.thinking_effort().or(configured_effort);
         let provider_unchanged = target_provider_name == current_provider_name;
@@ -1394,7 +1392,6 @@ impl CliSession {
         let mut progress_bars = output::McpSpinners::new();
         let cancel_token_clone = cancel_token.clone();
         let mut markdown_buffer = streaming_buffer::MarkdownBuffer::new();
-        let mut prompted_credits_urls: HashSet<String> = HashSet::new();
         let mut has_prompted_elicitation = false;
         let mut thinking_header_shown = false;
         let mut output_limit = OutputTokenLimitTracker::default();
@@ -1427,7 +1424,9 @@ impl CliSession {
                                     // Approve/SmartApprove modes since auto-allowing would
                                     // bypass the safety contract those modes are meant to enforce.
                                     let config = Config::global();
-                                    let goose_mode = config.get_goose_mode().unwrap_or(GooseMode::Auto);
+                                    let goose_mode = config
+                                        .resolve_goose_mode()
+                                        .map_err(|_| anyhow::anyhow!("Goose mode configuration is invalid"))?;
                                     if goose_mode == GooseMode::Approve || goose_mode == GooseMode::SmartApprove {
                                         cancel_token_clone.cancel();
                                         drain_stopped_run(&mut stream, &mut self.messages, &mut last_usage).await;
@@ -1526,11 +1525,6 @@ impl CliSession {
                                     emit_stream_event(&StreamEvent::Message { message: message.clone() });
                                 } else if !is_json_mode {
                                     output::render_message_streaming(&message, &mut markdown_buffer, &mut thinking_header_shown, &mut output_limit, self.debug);
-                                    maybe_open_credits_top_up_url(
-                                        &message,
-                                        interactive,
-                                        &mut prompted_credits_urls,
-                                    );
                                 }
                             }
                         }
@@ -1851,14 +1845,14 @@ impl CliSession {
         };
 
         let config = Config::global();
-        let configured_models: HashMap<String, String> = all_providers
-            .iter()
-            .filter_map(|(m, _)| {
-                providers::get_provider_entry(config, &m.name)
-                    .map(|entry| (m.name.clone(), entry.model))
-                    .filter(|(_, model)| !model.is_empty())
-            })
-            .collect();
+        let mut configured_models = HashMap::new();
+        for (metadata, _) in &all_providers {
+            if let Some(entry) = providers::get_provider_entry(config, &metadata.name)? {
+                if !entry.model.is_empty() {
+                    configured_models.insert(metadata.name.clone(), entry.model);
+                }
+            }
+        }
 
         let mut cache = completion_cache.write().unwrap();
         cache.prompts.clear();
@@ -2228,37 +2222,6 @@ fn print_run_stats(
         if let Some(model) = &draft.model {
             eprintln!("  Draft model: {model}");
         }
-    }
-}
-
-fn maybe_open_credits_top_up_url(
-    message: &Message,
-    interactive: bool,
-    prompted_credits_urls: &mut HashSet<String>,
-) {
-    if !interactive || !std::io::stdout().is_terminal() {
-        return;
-    }
-
-    let Some(url) = output::get_credits_top_up_url(message) else {
-        return;
-    };
-
-    if !prompted_credits_urls.insert(url.clone()) {
-        return;
-    }
-
-    let should_open = cliclack::confirm("Open the top-up URL in your browser?")
-        .initial_value(false)
-        .interact()
-        .unwrap_or(false);
-
-    if should_open && webbrowser::open(&url).is_err() {
-        output::render_text(
-            "Could not open browser automatically. Visit the URL above.",
-            Some(Color::Yellow),
-            true,
-        );
     }
 }
 
@@ -3027,22 +2990,6 @@ mod tests {
         ; "name_from_cmd_basename"
     )]
     #[test_case(
-        "MY_SECRET=s3cret npx -y @modelcontextprotocol/server-everything",
-        ExtensionConfig::External(oi_kit_agent::extension::ExtensionConfig::Stdio {
-            name: "npx".into(),
-            cmd: "npx".into(),
-            args: vec!["-y".into(), "@modelcontextprotocol/server-everything".into()],
-            envs: Envs::new([("MY_SECRET".into(), "s3cret".into())].into()),
-            env_keys: vec![],
-            description: goose::config::DEFAULT_EXTENSION_DESCRIPTION.to_string(),
-            timeout: Some(goose::config::DEFAULT_EXTENSION_TIMEOUT),
-            cwd: None,
-            bundled: None,
-            available_tools: vec![],
-        })
-        ; "env_prefix_name_from_cmd"
-    )]
-    #[test_case(
         r#""/Applications/IntelliJ IDEA.app/Contents/jbr/Contents/Home/bin/java" -classpath "/path/with spaces/lib.jar" Main"#,
         ExtensionConfig::External(oi_kit_agent::extension::ExtensionConfig::Stdio {
             name: "java".into(),
@@ -3065,6 +3012,10 @@ mod tests {
     #[test]
     fn test_parse_stdio_extension_no_command() {
         assert!(CliSession::parse_stdio_extension("").is_err());
+        assert!(CliSession::parse_stdio_extension(
+            "MY_SECRET=s3cret npx -y @modelcontextprotocol/server-everything"
+        )
+        .is_err());
     }
 
     fn stdio_name(input: &str) -> String {
@@ -3081,21 +3032,7 @@ mod tests {
             absolute,
             ExtensionConfig::External(oi_kit_agent::extension::ExtensionConfig::Stdio { cmd, .. }) if cmd == "/usr/local/bin/mcp"
         ));
-        let config = CliSession::parse_stdio_extension("memory:API_KEY=k npx -y srv").unwrap();
-        let ExtensionConfig::External(oi_kit_agent::extension::ExtensionConfig::Stdio {
-            name,
-            cmd,
-            args,
-            envs,
-            ..
-        }) = config
-        else {
-            panic!("expected a stdio extension");
-        };
-        assert_eq!(name, "memory");
-        assert_eq!(cmd, "npx");
-        assert_eq!(args, vec!["-y".to_string(), "srv".to_string()]);
-        assert_eq!(envs.get_env().get("API_KEY").map(String::as_str), Some("k"));
+        assert!(CliSession::parse_stdio_extension("memory:API_KEY=k npx -y srv").is_err());
     }
 
     #[test_case("C:\\Program Files\\srv.exe --stdio" ; "windows_drive_letter")]
@@ -3298,11 +3235,6 @@ mod tests {
         sm.update(&old.id)
             .provider_name("anthropic")
             .model_config(oi_kit_providers::model::ModelConfig::new("test-model"))
-            .accumulated_usage(oi_kit_providers::conversation::token_usage::Usage::new(
-                Some(100),
-                Some(50),
-                Some(150),
-            ))
             .apply()
             .await
             .unwrap();

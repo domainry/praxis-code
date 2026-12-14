@@ -8,11 +8,10 @@ use oi_kit_providers::azure_foundry::{endpoint_kind, AzureFoundryProvider, Endpo
 use oi_kit_providers::base::{ProviderDescriptor, ProviderMetadata};
 
 use crate::config::{Config, ExtensionConfig};
-use crate::providers::azureauth::{AzureAuth, AzureCredentials};
+use crate::providers::azureauth::{
+    AzureAuth, AzureCredentials, AzureResource, DefaultCredentialPolicy,
+};
 use crate::providers::base::ProviderDef;
-
-const AZURE_PROJECT_ENTRA_RESOURCE: &str = "https://ai.azure.com";
-const AZURE_MAAS_ENTRA_RESOURCE: &str = "https://ml.azure.com";
 
 enum AuthHeader {
     ApiKey,
@@ -79,29 +78,32 @@ impl ProviderDef for AzureFoundryProviderDef {
 pub async fn from_env(tls_config: Option<TlsConfig>) -> Result<AzureFoundryProvider> {
     let config = Config::global();
     let endpoint: String = config.get_param("AZURE_FOUNDRY_ENDPOINT")?;
-    let api_version = config.get_param("AZURE_FOUNDRY_API_VERSION").ok();
+    let api_version = config.get_optional_param("AZURE_FOUNDRY_API_VERSION")?;
     let maas_model = config
-        .get_param::<String>("AZURE_FOUNDRY_MODEL")
-        .ok()
+        .get_optional_param::<String>("AZURE_FOUNDRY_MODEL")?
         .filter(|model| !model.trim().is_empty());
     let api_key = config
-        .get_secret::<String>("AZURE_FOUNDRY_API_KEY")
-        .ok()
+        .get_optional_secret::<String>("AZURE_FOUNDRY_API_KEY")?
         .filter(|key| !key.is_empty());
     let ad_token = config
-        .get_secret::<String>("AZURE_FOUNDRY_AD_TOKEN")
-        .ok()
+        .get_optional_secret::<String>("AZURE_FOUNDRY_AD_TOKEN")?
         .filter(|token| !token.is_empty());
     let endpoint_kind = endpoint_kind(&endpoint);
     let resource = if endpoint_kind == EndpointKind::Maas {
-        AZURE_MAAS_ENTRA_RESOURCE
+        AzureResource::AiFoundryModels
     } else {
-        AZURE_PROJECT_ENTRA_RESOURCE
+        AzureResource::AiFoundryProject
+    };
+    let default_credential_policy = if config.has_runtime_overrides() {
+        DefaultCredentialPolicy::RequireExplicitCredential
+    } else {
+        DefaultCredentialPolicy::AllowAzureCli
     };
     let auth = Arc::new(AzureAuth::new_with_resource(
         api_key,
         ad_token,
-        resource.to_string(),
+        resource,
+        default_credential_policy,
     )?);
     let anthropic_auth = match auth.credential_type() {
         AzureCredentials::ApiKey(key) => AuthMethod::ApiKey {
@@ -141,7 +143,8 @@ mod tests {
             AzureAuth::new_with_resource(
                 api_key.map(str::to_string),
                 ad_token.map(str::to_string),
-                AZURE_PROJECT_ENTRA_RESOURCE.to_string(),
+                AzureResource::AiFoundryProject,
+                DefaultCredentialPolicy::AllowAzureCli,
             )
             .unwrap(),
         )

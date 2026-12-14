@@ -8,21 +8,16 @@ use goose_acp_types::custom_requests::{
 };
 
 use super::{build_session_info, AcpConnection, ResultExt};
-use crate::recipe::validate_recipe::validate_recipe_template_from_content;
+use crate::recipe::validate_recipe::{validate_recipe_for_scheduling, RecipeFileFormat};
 use crate::recipe::Recipe;
 use crate::scheduler::{ScheduledJob, SchedulerError, ValidatedScheduleRecipe};
 use crate::scheduler_trait::SchedulerTrait;
 use std::sync::Arc;
 
 fn validate_schedule_id(id: &str) -> Result<(), agent_client_protocol::Error> {
-    let is_valid = !id.is_empty()
-        && id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == ' ');
-
-    if !is_valid {
+    if !crate::scheduler::validate_schedule_id(id) {
         return Err(agent_client_protocol::Error::invalid_params().data(
-            "Schedule name must use only alphanumeric characters, hyphens, underscores, or spaces",
+            "Schedule name must be 1-128 ASCII characters using only letters, numbers, spaces, hyphens, or underscores",
         ));
     }
 
@@ -32,59 +27,59 @@ fn validate_schedule_id(id: &str) -> Result<(), agent_client_protocol::Error> {
 fn validate_schedule_recipe(recipe: &Recipe) -> Result<String, agent_client_protocol::Error> {
     let recipe_yaml = recipe
         .to_yaml()
-        .map_err(|e| agent_client_protocol::Error::invalid_params().data(e.to_string()))?;
+        .map_err(|_| agent_client_protocol::Error::invalid_params().data("Recipe is invalid"))?;
 
-    validate_recipe_template_from_content(&recipe_yaml, None)
-        .map_err(|e| agent_client_protocol::Error::invalid_params().data(e.to_string()))?;
+    validate_recipe_for_scheduling(&recipe_yaml, None, RecipeFileFormat::Yaml)
+        .map_err(|_| agent_client_protocol::Error::invalid_params().data("Recipe is invalid"))?;
 
     Ok(recipe_yaml)
 }
 
 fn schedule_not_found_or_internal(error: SchedulerError) -> agent_client_protocol::Error {
     match error {
-        SchedulerError::JobNotFound(id) => {
-            agent_client_protocol::Error::resource_not_found(Some(id))
-        }
-        error => agent_client_protocol::Error::internal_error().data(error.to_string()),
+        SchedulerError::JobNotFound(_) => agent_client_protocol::Error::resource_not_found(None),
+        _ => agent_client_protocol::Error::internal_error().data("Scheduler operation failed"),
     }
 }
 
 fn create_schedule_error(error: SchedulerError) -> agent_client_protocol::Error {
     match error {
-        SchedulerError::CronParseError(message) => agent_client_protocol::Error::invalid_params()
-            .data(format!("Invalid cron expression: {message}")),
-        SchedulerError::RecipeLoadError(message) => agent_client_protocol::Error::invalid_params()
-            .data(format!("Recipe load error: {message}")),
-        SchedulerError::JobIdExists(id) => agent_client_protocol::Error::invalid_params()
-            .data(format!("Job ID already exists: {id}")),
-        error => agent_client_protocol::Error::internal_error()
-            .data(format!("Error creating schedule: {error}")),
+        SchedulerError::CronParseError(_) => {
+            agent_client_protocol::Error::invalid_params().data("Cron expression is invalid")
+        }
+        SchedulerError::RecipeLoadError(_) => {
+            agent_client_protocol::Error::invalid_params().data("Schedule recipe is invalid")
+        }
+        SchedulerError::ScheduleValidationError(_) => {
+            agent_client_protocol::Error::invalid_params().data("Schedule definition is invalid")
+        }
+        SchedulerError::JobIdExists(_) => {
+            agent_client_protocol::Error::invalid_params().data("Schedule already exists")
+        }
+        _ => agent_client_protocol::Error::internal_error().data("Schedule could not be created"),
     }
 }
 
 fn schedule_state_error(error: SchedulerError) -> agent_client_protocol::Error {
     match error {
-        SchedulerError::JobNotFound(id) => {
-            agent_client_protocol::Error::resource_not_found(Some(id))
-        }
-        SchedulerError::AnyhowError(error) => {
-            agent_client_protocol::Error::invalid_params().data(error.to_string())
-        }
-        error => agent_client_protocol::Error::internal_error().data(error.to_string()),
+        SchedulerError::JobNotFound(_) => agent_client_protocol::Error::resource_not_found(None),
+        SchedulerError::JobAlreadyRunning
+        | SchedulerError::JobRunning
+        | SchedulerError::JobNotRunning => agent_client_protocol::Error::invalid_params()
+            .data("Schedule state does not allow this operation"),
+        _ => agent_client_protocol::Error::internal_error().data("Scheduler operation failed"),
     }
 }
 
 fn update_schedule_error(error: SchedulerError) -> agent_client_protocol::Error {
     match error {
-        SchedulerError::JobNotFound(id) => {
-            agent_client_protocol::Error::resource_not_found(Some(id))
+        SchedulerError::JobNotFound(_) => agent_client_protocol::Error::resource_not_found(None),
+        SchedulerError::JobRunning => agent_client_protocol::Error::invalid_params()
+            .data("Schedule state does not allow this operation"),
+        SchedulerError::CronParseError(_) => {
+            agent_client_protocol::Error::invalid_params().data("Cron expression is invalid")
         }
-        SchedulerError::AnyhowError(error) => {
-            agent_client_protocol::Error::invalid_params().data(error.to_string())
-        }
-        SchedulerError::CronParseError(message) => agent_client_protocol::Error::invalid_params()
-            .data(format!("Invalid cron expression: {message}")),
-        error => agent_client_protocol::Error::internal_error().data(error.to_string()),
+        _ => agent_client_protocol::Error::internal_error().data("Schedule could not be updated"),
     }
 }
 
@@ -92,19 +87,16 @@ fn run_schedule_now_error(
     error: SchedulerError,
 ) -> Result<RunScheduleNowResponse, agent_client_protocol::Error> {
     match error {
-        SchedulerError::JobNotFound(id) => {
-            Err(agent_client_protocol::Error::resource_not_found(Some(id)))
+        SchedulerError::JobNotFound(_) => {
+            Err(agent_client_protocol::Error::resource_not_found(None))
         }
-        SchedulerError::AnyhowError(error)
-            if error.to_string().contains("was successfully cancelled") =>
-        {
-            Ok(RunScheduleNowResponse {
-                status: RunScheduleNowStatus::Cancelled,
-                session_id: None,
-            })
-        }
-        error => Err(agent_client_protocol::Error::internal_error()
-            .data(format!("Error running schedule: {error}"))),
+        SchedulerError::JobCancelled => Ok(RunScheduleNowResponse {
+            status: RunScheduleNowStatus::Cancelled,
+            session_id: None,
+        }),
+        SchedulerError::JobAlreadyRunning => Err(agent_client_protocol::Error::invalid_params()
+            .data("Schedule state does not allow this operation")),
+        _ => Err(agent_client_protocol::Error::internal_error().data("Schedule execution failed")),
     }
 }
 
@@ -170,8 +162,8 @@ impl AcpConnection {
         let id = req.id.trim().to_string();
         validate_schedule_id(&id)?;
 
-        let recipe = Recipe::try_from(req.recipe).map_err(|e| {
-            agent_client_protocol::Error::invalid_params().data(format!("recipe: {e}"))
+        let recipe = Recipe::try_from(req.recipe).map_err(|_| {
+            agent_client_protocol::Error::invalid_params().data("Recipe is invalid")
         })?;
 
         if recipe.check_for_security_warnings() {
@@ -192,7 +184,8 @@ impl AcpConnection {
             current_session_id: None,
             process_start_time: None,
             parameters: vec![],
-            recipe_base_dir: None,
+            origin_key: None,
+            recipe_sha256: String::new(),
         };
 
         scheduler
@@ -223,7 +216,7 @@ impl AcpConnection {
         req: DeleteScheduleRequest,
     ) -> Result<EmptyResponse, agent_client_protocol::Error> {
         self.require_scheduler()?
-            .remove_scheduled_job(&req.schedule_id, false)
+            .remove_scheduled_job(&req.schedule_id)
             .await
             .map_err(schedule_not_found_or_internal)?;
 
@@ -304,7 +297,7 @@ impl AcpConnection {
             .map_err(schedule_state_error)?;
 
         Ok(KillRunningJobResponse {
-            message: format!("Successfully killed running job '{}'", req.job_id),
+            message: "Running schedule was stopped".to_string(),
         })
     }
 
@@ -318,7 +311,7 @@ impl AcpConnection {
             .await
             .into_iter()
             .find(|job| job.id == req.job_id)
-            .ok_or_else(|| agent_client_protocol::Error::resource_not_found(Some(req.job_id)))?;
+            .ok_or_else(|| agent_client_protocol::Error::resource_not_found(None))?;
 
         if !job.currently_running {
             return Ok(InspectRunningJobResponse::default());
@@ -381,9 +374,10 @@ mod tests {
     #[serial]
     async fn duplicate_schedule_does_not_overwrite_existing_recipe() {
         let root = tempfile::tempdir().unwrap();
+        let canonical_root = root.path().canonicalize().unwrap();
         let _guard = env_lock::lock_env([
             ("GOOSE_DISABLE_KEYRING", Some("true")),
-            ("GOOSE_PATH_ROOT", root.path().to_str()),
+            ("GOOSE_PATH_ROOT", canonical_root.to_str()),
         ]);
         let server = AcpServer::new(AcpServerFactoryConfig {
             builtins: AcpBuiltinSelection::default(),
@@ -393,6 +387,7 @@ mod tests {
             session_cwd: None,
             enable_scheduler: true,
             message_admission: None,
+            provider_creation_context: Default::default(),
         });
         let connection = server.create_connection().await.unwrap();
 
@@ -400,7 +395,9 @@ mod tests {
             .on_create_schedule(create_schedule_request("nightly", "original prompt"))
             .await
             .unwrap();
-        let recipe_path = created.job.source;
+        let recipe_path = get_default_scheduled_recipes_dir()
+            .unwrap()
+            .join(created.job.source);
         let original_recipe = std::fs::read(&recipe_path).unwrap();
 
         let error = connection
@@ -419,9 +416,10 @@ mod tests {
     #[serial]
     async fn disabled_scheduler_rejects_schedule_operations_without_recipe_writes() {
         let root = tempfile::tempdir().unwrap();
+        let canonical_root = root.path().canonicalize().unwrap();
         let _guard = env_lock::lock_env([
             ("GOOSE_DISABLE_KEYRING", Some("true")),
-            ("GOOSE_PATH_ROOT", root.path().to_str()),
+            ("GOOSE_PATH_ROOT", canonical_root.to_str()),
         ]);
         let server = AcpServer::new(AcpServerFactoryConfig {
             builtins: AcpBuiltinSelection::default(),
@@ -431,6 +429,7 @@ mod tests {
             session_cwd: None,
             enable_scheduler: false,
             message_admission: None,
+            provider_creation_context: Default::default(),
         });
         let connection = server.create_connection().await.unwrap();
 

@@ -1,8 +1,13 @@
 use super::auth;
 use crate::acp::praxis_workspace::{
-    collect_workspace_git_status, collect_workspace_pull_request_status,
+    collect_workspace_diff, collect_workspace_git_status, collect_workspace_pull_request_status,
 };
 use crate::acp::server_factory::AcpServer;
+use crate::acp::{
+    CodingAgentAuthenticationDecision as CoreAuthenticationDecision,
+    CodingAgentAuthenticationState as CoreAuthenticationState,
+    CodingAgentAuthenticationStatus as CoreAuthenticationStatus,
+};
 use crate::runtime::PraxisRuntimeHost;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -16,29 +21,30 @@ use goose_acp_types::custom_requests as acp_types;
 use praxis_protocol::{
     ApprovalId, CreateConversationSessionRequest, EventSequence, ResolveApprovalCommand,
     ResolveApprovalResult, ResolveCodingAgentAuthenticationRequest, RuntimeErrorCode,
-    RuntimeErrorResponse, RuntimeWorkspaceCommand, RuntimeWorkspaceCommandResult,
+    RuntimeErrorResponse, RuntimeFactBatch, RuntimeWorkspaceCommand, RuntimeWorkspaceCommandResult,
     SteerConversationRunRequest, StopConversationRunRequest, SubmitConversationPromptRequest,
-    UnixMillis, WorkspaceActivity, WorkspaceDiff, WorkspaceDirectoryListing, WorkspaceEvent,
+    WorkspaceActivity, WorkspaceDiff, WorkspaceDirectoryListing, WorkspaceEvent,
     WorkspaceEventBatch, WorkspaceFileContent, WorkspaceFileEncoding, WorkspaceFileEntry,
     WorkspaceFileKind, WorkspaceGitStatus, WorkspaceId, WorkspacePullRequestStatus,
-    WorkspaceTerminalCommand, WorkspaceTerminalResult,
 };
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::path::{Component, Path as StdPath, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
-use tokio::process::Command;
 
 const DEFAULT_EVENT_LIMIT: u32 = 200;
 const MAX_EVENT_LIMIT: u32 = 1000;
 const MAX_DIRECTORY_ENTRIES: usize = 2000;
 const MAX_FILE_BYTES: usize = 512 * 1024;
-const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
-const MAX_TERMINAL_COMMAND_BYTES: usize = 64 * 1024;
-const MAX_TERMINAL_TIMEOUT_SECONDS: u32 = 120;
 const MAX_WORKSPACE_PATH_BYTES: usize = 4096;
+const RUNTIME_PRIVATE_WORKSPACE_DIRECTORY: &str = ".praxis";
+const MAX_OAUTH_CALLBACK_QUERY_BYTES: usize = 16 * 1024;
+const MAX_OAUTH_CALLBACK_VALUE_BYTES: usize = 8 * 1024;
+const MAX_OAUTH_CALLBACK_STATE_BYTES: usize = 2 * 1024;
+const CODEX_OAUTH_ISSUER: &str = "https://auth.openai.com";
 const OAUTH_CALLBACK_COMPLETE_HTML: &str = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Authentication complete</title></head><body><main><h1>Authentication complete</h1><p>You may close this window.</p></main></body></html>";
 
 #[derive(Debug, Deserialize)]
@@ -54,12 +60,158 @@ struct WorkspacePathQuery {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CodingAgentOAuthCallback {
     raw_query: String,
 }
 
-pub(super) fn routes(runtime: Arc<PraxisRuntimeHost>, secret_key: Option<String>) -> Router {
+struct ValidatedCodingAgentOAuthCallback {
+    state: String,
+    forwarded_query: String,
+}
+
+fn has_valid_oauth_percent_encoding(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            if index + 2 >= bytes.len()
+                || !bytes[index + 1].is_ascii_hexdigit()
+                || !bytes[index + 2].is_ascii_hexdigit()
+            {
+                return false;
+            }
+            index += 3;
+        } else {
+            index += 1;
+        }
+    }
+    true
+}
+
+fn contains_oauth_control_character(value: &str) -> bool {
+    value.chars().any(|character| {
+        character.is_control()
+            || matches!(
+                character,
+                '\u{061c}'
+                    | '\u{200e}'
+                    | '\u{200f}'
+                    | '\u{202a}'..='\u{202e}'
+                    | '\u{2066}'..='\u{2069}'
+            )
+    })
+}
+
+fn validate_coding_agent_oauth_callback(
+    raw_query: &str,
+) -> Result<ValidatedCodingAgentOAuthCallback, ()> {
+    if raw_query.is_empty()
+        || raw_query.len() > MAX_OAUTH_CALLBACK_QUERY_BYTES
+        || !raw_query.is_ascii()
+        || raw_query.contains('#')
+        || contains_oauth_control_character(raw_query)
+        || !has_valid_oauth_percent_encoding(raw_query)
+        || raw_query
+            .split('&')
+            .any(|pair| pair.is_empty() || !pair.contains('='))
+    {
+        return Err(());
+    }
+
+    let mut parameters = HashMap::new();
+    for (key, value) in url::form_urlencoded::parse(raw_query.as_bytes()) {
+        if key.is_empty()
+            || !key.is_ascii()
+            || key.len() > 64
+            || value.len() > MAX_OAUTH_CALLBACK_VALUE_BYTES
+            || contains_oauth_control_character(&key)
+            || contains_oauth_control_character(&value)
+            || parameters
+                .insert(key.into_owned(), value.into_owned())
+                .is_some()
+        {
+            return Err(());
+        }
+    }
+
+    let state = parameters
+        .get("state")
+        .filter(|state| !state.is_empty() && state.len() <= MAX_OAUTH_CALLBACK_STATE_BYTES)
+        .cloned()
+        .ok_or(())?;
+    let code = parameters.get("code");
+    let error = parameters.get("error");
+    match (code, error) {
+        (Some(code), None) => {
+            if code.is_empty()
+                || !parameters
+                    .keys()
+                    .all(|key| matches!(key.as_str(), "code" | "state" | "iss"))
+                || parameters
+                    .get("iss")
+                    .is_some_and(|issuer| issuer != CODEX_OAUTH_ISSUER)
+            {
+                return Err(());
+            }
+            let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+            serializer.append_pair("code", code);
+            serializer.append_pair("state", &state);
+            if let Some(issuer) = parameters.get("iss") {
+                serializer.append_pair("iss", issuer);
+            }
+            Ok(ValidatedCodingAgentOAuthCallback {
+                state,
+                forwarded_query: serializer.finish(),
+            })
+        }
+        (None, Some(error)) => {
+            let standard_error = matches!(
+                error.as_str(),
+                "invalid_request"
+                    | "unauthorized_client"
+                    | "access_denied"
+                    | "unsupported_response_type"
+                    | "invalid_scope"
+                    | "server_error"
+                    | "temporarily_unavailable"
+            );
+            if !standard_error
+                || !parameters.keys().all(|key| {
+                    matches!(
+                        key.as_str(),
+                        "error" | "error_description" | "error_uri" | "state"
+                    )
+                })
+                || parameters.get("error_uri").is_some_and(|value| {
+                    url::Url::parse(value).map_or(true, |uri| {
+                        uri.scheme() != "https"
+                            || uri.host_str() != Some("auth.openai.com")
+                            || uri.port_or_known_default() != Some(443)
+                            || !uri.username().is_empty()
+                            || uri.password().is_some()
+                            || uri.fragment().is_some()
+                    })
+                })
+            {
+                return Err(());
+            }
+            let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+            serializer.append_pair("error", error);
+            serializer.append_pair("state", &state);
+            Ok(ValidatedCodingAgentOAuthCallback {
+                state,
+                forwarded_query: serializer.finish(),
+            })
+        }
+        _ => Err(()),
+    }
+}
+
+pub(super) fn routes(
+    runtime: Arc<PraxisRuntimeHost>,
+    secret_key: Option<auth::PraxisRuntimeSecret>,
+) -> Router {
     let mut router = Router::new()
         .route("/praxis/v1/runtime/identity", get(runtime_identity))
         .route(
@@ -123,10 +275,6 @@ pub(super) fn routes(runtime: Arc<PraxisRuntimeHost>, secret_key: Option<String>
             get(workspace_pull_request),
         )
         .route(
-            "/praxis/v1/workspaces/{workspace_id}/terminal",
-            post(run_terminal_command),
-        )
-        .route(
             "/praxis/v1/workspaces/{workspace_id}/coding-agent/authentication",
             get(coding_agent_authentication).post(resolve_coding_agent_authentication),
         )
@@ -141,6 +289,10 @@ pub(super) fn routes(runtime: Arc<PraxisRuntimeHost>, secret_key: Option<String>
             post(execute_workspace_command),
         )
         .route(
+            "/praxis/v1/runtime/workspaces/{workspace_id}/facts",
+            get(list_runtime_facts),
+        )
+        .route(
             "/praxis/v1/workspaces/{workspace_id}/approvals/{approval_id}/resolve",
             post(resolve_approval),
         )
@@ -150,6 +302,18 @@ pub(super) fn routes(runtime: Arc<PraxisRuntimeHost>, secret_key: Option<String>
         .route("/praxis/v1/activity/quiesce", post(quiesce_runtime))
         .route("/praxis/v1/activity/resume", post(resume_runtime))
         .route("/praxis/v1/principal", get(runtime_principal))
+        .route(
+            crate::runtime_monitoring::DESCRIPTOR_PATH,
+            get(runtime_monitoring_descriptor),
+        )
+        .route(
+            crate::runtime_monitoring::SNAPSHOT_PATH,
+            get(runtime_monitoring_snapshot),
+        )
+        .route(
+            crate::runtime_monitoring::METRICS_PATH,
+            get(runtime_monitoring_metrics),
+        )
         .with_state(runtime);
     if let Some(secret_key) = secret_key {
         router = router.route_layer(axum::middleware::from_fn_with_state(
@@ -174,18 +338,46 @@ async fn runtime_identity(
     Json(runtime.instance_identity())
 }
 
+async fn runtime_monitoring_descriptor(
+    State(runtime): State<Arc<PraxisRuntimeHost>>,
+) -> Json<crate::runtime_monitoring::ProtocolDescriptor> {
+    Json(runtime.monitoring_descriptor())
+}
+
+async fn runtime_monitoring_snapshot(
+    State(runtime): State<Arc<PraxisRuntimeHost>>,
+) -> Json<crate::runtime_monitoring::ObservationEnvelope> {
+    Json(runtime.monitoring_snapshot().await)
+}
+
+async fn runtime_monitoring_metrics(
+    State(runtime): State<Arc<PraxisRuntimeHost>>,
+) -> impl axum::response::IntoResponse {
+    let snapshot = runtime.monitoring_snapshot().await;
+    (
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        crate::runtime_monitoring::write_openmetrics(&snapshot),
+    )
+}
+
 async fn coding_agent_authentication(
     State(runtime): State<Arc<PraxisRuntimeHost>>,
     Path(workspace_id): Path<String>,
 ) -> Result<Json<praxis_protocol::CodingAgentAuthentication>, (StatusCode, String)> {
-    let (_, workspace_path) = runtime_workspace_context(&runtime, &workspace_id).await?;
-    let manager = crate::acp::runtime_authentication_manager(&workspace_path).ok_or_else(|| {
-        (
-            StatusCode::NOT_FOUND,
-            "Workspace Coding Agent does not use interactive login".to_string(),
-        )
-    })?;
-    Ok(Json(manager.status()))
+    runtime_workspace_context(&runtime, &workspace_id).await?;
+    let manager = runtime
+        .workspace_authentication(&workspace_id)
+        .await
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                "Workspace Coding Agent does not use interactive login".to_string(),
+            )
+        })?;
+    Ok(Json(protocol_authentication_status(manager.status())))
 }
 
 async fn resolve_coding_agent_authentication(
@@ -193,17 +385,60 @@ async fn resolve_coding_agent_authentication(
     Path(workspace_id): Path<String>,
     Json(request): Json<ResolveCodingAgentAuthenticationRequest>,
 ) -> Result<Json<praxis_protocol::CodingAgentAuthentication>, (StatusCode, String)> {
-    let (_, workspace_path) = runtime_workspace_context(&runtime, &workspace_id).await?;
-    let manager = crate::acp::runtime_authentication_manager(&workspace_path).ok_or_else(|| {
-        (
-            StatusCode::NOT_FOUND,
-            "Workspace Coding Agent does not use interactive login".to_string(),
-        )
-    })?;
+    runtime_workspace_context(&runtime, &workspace_id).await?;
+    let manager = runtime
+        .workspace_authentication(&workspace_id)
+        .await
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                "Workspace Coding Agent does not use interactive login".to_string(),
+            )
+        })?;
+    let decision = match request.decision {
+        praxis_protocol::CodingAgentAuthenticationDecision::Accept => {
+            CoreAuthenticationDecision::Accept
+        }
+        praxis_protocol::CodingAgentAuthenticationDecision::Cancel => {
+            CoreAuthenticationDecision::Cancel
+        }
+    };
     manager
-        .resolve(&request.challenge_id, request.decision)
+        .resolve(&request.challenge_id, decision)
+        .map(protocol_authentication_status)
         .map(Json)
         .map_err(|error| (StatusCode::CONFLICT, error.to_string()))
+}
+
+fn protocol_authentication_status(
+    status: CoreAuthenticationStatus,
+) -> praxis_protocol::CodingAgentAuthentication {
+    let state = match status.state {
+        CoreAuthenticationState::Idle => praxis_protocol::CodingAgentAuthenticationState::Idle,
+        CoreAuthenticationState::Authenticating => {
+            praxis_protocol::CodingAgentAuthenticationState::Authenticating
+        }
+        CoreAuthenticationState::AwaitingUser => {
+            praxis_protocol::CodingAgentAuthenticationState::AwaitingUser
+        }
+        CoreAuthenticationState::Authenticated => {
+            praxis_protocol::CodingAgentAuthenticationState::Authenticated
+        }
+        CoreAuthenticationState::Failed => praxis_protocol::CodingAgentAuthenticationState::Failed,
+    };
+    praxis_protocol::CodingAgentAuthentication {
+        provider: status.provider,
+        method: status.method,
+        state,
+        challenge: status.challenge.map(|challenge| {
+            praxis_protocol::CodingAgentAuthenticationChallenge {
+                challenge_id: challenge.challenge_id,
+                url: challenge.url,
+                message: challenge.message,
+            }
+        }),
+        error: status.error,
+    }
 }
 
 async fn coding_agent_authentication_callback(
@@ -211,39 +446,29 @@ async fn coding_agent_authentication_callback(
     Path(workspace_id): Path<String>,
     Json(request): Json<CodingAgentOAuthCallback>,
 ) -> Result<Html<String>, (StatusCode, String)> {
-    let (_, workspace_path) = runtime_workspace_context(&runtime, &workspace_id).await?;
-    let manager = crate::acp::runtime_authentication_manager(&workspace_path).ok_or_else(|| {
+    runtime_workspace_context(&runtime, &workspace_id).await?;
+    let manager = runtime
+        .workspace_authentication(&workspace_id)
+        .await
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                "Workspace Coding Agent does not use interactive login".to_string(),
+            )
+        })?;
+    let callback = validate_coding_agent_oauth_callback(&request.raw_query).map_err(|()| {
         (
-            StatusCode::NOT_FOUND,
-            "Workspace Coding Agent does not use interactive login".to_string(),
-        )
-    })?;
-    let raw_query = request.raw_query;
-    if raw_query.is_empty() || raw_query.len() > 16 * 1024 || raw_query.contains('#') {
-        return Err((
             StatusCode::BAD_REQUEST,
             "Codex browser login callback query is invalid".to_string(),
-        ));
-    }
-    let callback_states = url::form_urlencoded::parse(raw_query.as_bytes())
-        .filter_map(|(key, value)| (key == "state").then(|| value.into_owned()))
-        .collect::<Vec<_>>();
-    let callback_state = match callback_states.as_slice() {
-        [state] if !state.is_empty() => state,
-        _ => {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                "Codex browser login callback must contain one state".to_string(),
-            ));
-        }
-    };
+        )
+    })?;
     manager
-        .authorize_browser_callback(callback_state)
+        .authorize_browser_callback(&callback.state)
         .map_err(|error| (StatusCode::CONFLICT, error.to_string()))?;
 
     let mut callback_url =
         reqwest::Url::parse("http://127.0.0.1:1455/auth/callback").map_err(internal_error)?;
-    callback_url.set_query(Some(&raw_query));
+    callback_url.set_query(Some(&callback.forwarded_query));
     let client = reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(10))
@@ -435,6 +660,12 @@ async fn resolve_approval(
             "path approval id does not match command".to_string(),
         ));
     }
+    if command.workspace_id != WorkspaceId(workspace_id.clone()) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "path workspace id does not match command".to_string(),
+        ));
+    }
     let (server, _) = runtime_workspace_context(&runtime, &workspace_id).await?;
     server
         .runtime_application()
@@ -446,51 +677,35 @@ async fn resolve_approval(
         .map_err(praxis_error)
 }
 
+async fn list_runtime_facts(
+    State(runtime): State<Arc<PraxisRuntimeHost>>,
+    Path(workspace_id): Path<String>,
+    Query(query): Query<EventQuery>,
+) -> Result<Json<RuntimeFactBatch>, (StatusCode, String)> {
+    let (server, _) = runtime_workspace_context(&runtime, &workspace_id).await?;
+    let limit = event_limit(query.limit)?;
+    server
+        .runtime_application()
+        .await
+        .map_err(internal_error)?
+        .list_runtime_facts(
+            &WorkspaceId(workspace_id),
+            query.after_sequence.map(EventSequence),
+            limit,
+        )
+        .await
+        .map(Json)
+        .map_err(praxis_error)
+}
+
 async fn list_files(
     State(runtime): State<Arc<PraxisRuntimeHost>>,
     Path(workspace_id): Path<String>,
     Query(query): Query<WorkspacePathQuery>,
 ) -> Result<Json<WorkspaceDirectoryListing>, (StatusCode, String)> {
     let (_, workspace_path) = runtime_workspace_context(&runtime, &workspace_id).await?;
-    let (directory, relative_path) =
-        resolve_workspace_path(&workspace_path, query.path.as_deref().unwrap_or("")).await?;
-    let metadata = tokio::fs::metadata(&directory).await.map_err(io_error)?;
-    if !metadata.is_dir() {
-        return Err(bad_request("requested path is not a directory"));
-    }
-
-    let mut reader = tokio::fs::read_dir(&directory).await.map_err(io_error)?;
-    let mut entries = Vec::new();
-    while let Some(entry) = reader.next_entry().await.map_err(io_error)? {
-        if entries.len() == MAX_DIRECTORY_ENTRIES {
-            return Err((
-                StatusCode::PAYLOAD_TOO_LARGE,
-                format!("directory contains more than {MAX_DIRECTORY_ENTRIES} entries"),
-            ));
-        }
-        let metadata = entry.metadata().await.map_err(io_error)?;
-        let file_type = metadata.file_type();
-        let kind = if file_type.is_symlink() {
-            WorkspaceFileKind::Symlink
-        } else if file_type.is_dir() {
-            WorkspaceFileKind::Directory
-        } else {
-            WorkspaceFileKind::File
-        };
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let path = if relative_path.is_empty() {
-            name.clone()
-        } else {
-            format!("{relative_path}/{name}")
-        };
-        entries.push(WorkspaceFileEntry {
-            path,
-            name,
-            kind,
-            size_bytes: metadata.len(),
-            modified_at: metadata.modified().ok().map(system_time_millis),
-        });
-    }
+    let (relative_path, mut entries) =
+        list_workspace_directory(&workspace_path, query.path.as_deref().unwrap_or("")).await?;
     entries.sort_by(|left, right| {
         file_kind_order(left.kind)
             .cmp(&file_kind_order(right.kind))
@@ -500,6 +715,23 @@ async fn list_files(
         path: relative_path,
         entries,
     }))
+}
+
+async fn list_workspace_directory(
+    workspace: &StdPath,
+    requested: &str,
+) -> Result<(String, Vec<WorkspaceFileEntry>), (StatusCode, String)> {
+    let (relative, relative_text) = normalize_workspace_path(requested)?;
+    let workspace = workspace.to_path_buf();
+    let parent = relative_text.clone();
+    let entries = tokio::task::spawn_blocking(move || {
+        let directory = open_workspace_directory_handle(&workspace, &relative)?;
+        read_workspace_directory_handle(&directory, &parent)
+    })
+    .await
+    .map_err(|_| internal_error("Workspace directory listing task failed"))?
+    .map_err(io_error)?;
+    Ok((relative_text, entries))
 }
 
 async fn read_file(
@@ -513,16 +745,10 @@ async fn read_file(
         .as_deref()
         .filter(|path| !path.is_empty())
         .ok_or_else(|| bad_request("file path is required"))?;
-    let (path, relative_path) = resolve_workspace_path(&workspace_path, requested).await?;
-    let metadata = tokio::fs::metadata(&path).await.map_err(io_error)?;
-    if !metadata.is_file() {
-        return Err(bad_request("requested path is not a file"));
-    }
+    let (file, relative_path) = open_workspace_file(&workspace_path, requested).await?;
+    let metadata = file.metadata().await.map_err(io_error)?;
     let mut bytes = Vec::with_capacity(metadata.len().min(MAX_FILE_BYTES as u64) as usize);
-    tokio::fs::File::open(path)
-        .await
-        .map_err(io_error)?
-        .take((MAX_FILE_BYTES + 1) as u64)
+    file.take((MAX_FILE_BYTES + 1) as u64)
         .read_to_end(&mut bytes)
         .await
         .map_err(io_error)?;
@@ -549,52 +775,10 @@ async fn workspace_diff(
     Path(workspace_id): Path<String>,
 ) -> Result<Json<WorkspaceDiff>, (StatusCode, String)> {
     let (_, workspace_path) = runtime_workspace_context(&runtime, &workspace_id).await?;
-    let repository = git(&workspace_path, &["rev-parse", "--is-inside-work-tree"]).await?;
-    if !repository.status.success() {
-        return Err(git_error(&repository.stderr));
-    }
-    let base = if optional_git_value(&workspace_path, &["rev-parse", "--verify", "HEAD"])
-        .await?
-        .is_some()
-    {
-        "HEAD"
-    } else {
-        "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
-    };
-    let tracked = git(
-        &workspace_path,
-        &["diff", "--no-ext-diff", "--binary", base, "--", "."],
-    )
-    .await?;
-    if !tracked.status.success() {
-        return Err(git_error(&tracked.stderr));
-    }
-    let mut bytes = tracked.stdout;
-    let untracked = git(
-        &workspace_path,
-        &["ls-files", "--others", "--exclude-standard", "-z"],
-    )
-    .await?;
-    if !untracked.status.success() {
-        return Err(git_error(&untracked.stderr));
-    }
-    for path in untracked.stdout.split(|byte| *byte == 0).take(200) {
-        if path.is_empty() || bytes.len() > MAX_OUTPUT_BYTES {
-            break;
-        }
-        let path = String::from_utf8_lossy(path);
-        let output = git(
-            &workspace_path,
-            &["diff", "--no-index", "--binary", "--", "/dev/null", &path],
-        )
-        .await?;
-        if !matches!(output.status.code(), Some(0 | 1)) {
-            return Err(git_error(&output.stderr));
-        }
-        bytes.extend_from_slice(&output.stdout);
-    }
-    let (patch, truncated) = bounded_output(&bytes);
-    Ok(Json(WorkspaceDiff { patch, truncated }))
+    collect_workspace_diff(&workspace_path)
+        .await
+        .map(Json)
+        .map_err(internal_error)
 }
 
 async fn workspace_git_status(
@@ -617,56 +801,6 @@ async fn workspace_pull_request(
         .await
         .map(Json)
         .map_err(internal_error)
-}
-
-async fn run_terminal_command(
-    State(runtime): State<Arc<PraxisRuntimeHost>>,
-    Path(workspace_id): Path<String>,
-    Json(command): Json<WorkspaceTerminalCommand>,
-) -> Result<Json<WorkspaceTerminalResult>, (StatusCode, String)> {
-    let (_, workspace_path) = runtime_workspace_context(&runtime, &workspace_id).await?;
-    if command.command.trim().is_empty() {
-        return Err(bad_request("terminal command is empty"));
-    }
-    if command.command.len() > MAX_TERMINAL_COMMAND_BYTES {
-        return Err(bad_request("terminal command exceeds the size limit"));
-    }
-    if !(1..=MAX_TERMINAL_TIMEOUT_SECONDS).contains(&command.timeout_seconds) {
-        return Err(bad_request(format!(
-            "timeoutSeconds must be between 1 and {MAX_TERMINAL_TIMEOUT_SECONDS}"
-        )));
-    }
-    let (cwd, _) =
-        resolve_workspace_path(&workspace_path, command.cwd.as_deref().unwrap_or("")).await?;
-    if !tokio::fs::metadata(&cwd).await.map_err(io_error)?.is_dir() {
-        return Err(bad_request("terminal cwd is not a directory"));
-    }
-    let mut process = Command::new("sh");
-    process
-        .arg("-lc")
-        .arg(command.command)
-        .current_dir(cwd)
-        .kill_on_drop(true);
-    let output = tokio::time::timeout(
-        Duration::from_secs(command.timeout_seconds.into()),
-        process.output(),
-    )
-    .await
-    .map_err(|_| {
-        (
-            StatusCode::REQUEST_TIMEOUT,
-            "terminal command timed out".to_string(),
-        )
-    })?
-    .map_err(io_error)?;
-    let (stdout, stdout_truncated) = bounded_output(&output.stdout);
-    let (stderr, stderr_truncated) = bounded_output(&output.stderr);
-    Ok(Json(WorkspaceTerminalResult {
-        exit_code: output.status.code(),
-        stdout,
-        stderr,
-        truncated: stdout_truncated || stderr_truncated,
-    }))
 }
 
 async fn execute_workspace_command(
@@ -879,10 +1013,7 @@ async fn runtime_workspace_context(
     Ok(context)
 }
 
-async fn resolve_workspace_path(
-    workspace: &StdPath,
-    requested: &str,
-) -> Result<(PathBuf, String), (StatusCode, String)> {
+fn normalize_workspace_path(requested: &str) -> Result<(PathBuf, String), (StatusCode, String)> {
     if requested.len() > MAX_WORKSPACE_PATH_BYTES {
         return Err(bad_request("path exceeds the size limit"));
     }
@@ -897,70 +1028,346 @@ async fn resolve_workspace_path(
             }
         }
     }
-    let workspace = tokio::fs::canonicalize(workspace).await.map_err(io_error)?;
-    let resolved = tokio::fs::canonicalize(workspace.join(&normalized))
-        .await
-        .map_err(io_error)?;
-    if !resolved.starts_with(&workspace) {
-        return Err(bad_request("path resolves outside its Workspace"));
+    if is_runtime_private_workspace_path(&normalized) {
+        return Err(workspace_resource_forbidden());
     }
     Ok((
-        resolved,
+        normalized.clone(),
         normalized
             .to_string_lossy()
             .replace(std::path::MAIN_SEPARATOR, "/"),
     ))
 }
 
-async fn git(
+async fn open_workspace_file(
     workspace: &StdPath,
-    arguments: &[&str],
-) -> Result<std::process::Output, (StatusCode, String)> {
-    Command::new("git")
-        .arg("-C")
-        .arg(workspace)
-        .args(arguments)
-        .kill_on_drop(true)
-        .output()
-        .await
-        .map_err(io_error)
-}
-
-async fn optional_git_value(
-    workspace: &StdPath,
-    arguments: &[&str],
-) -> Result<Option<String>, (StatusCode, String)> {
-    let output = git(workspace, arguments).await?;
-    if !output.status.success() {
-        return Ok(None);
+    requested: &str,
+) -> Result<(tokio::fs::File, String), (StatusCode, String)> {
+    let (relative, relative_text) = normalize_workspace_path(requested)?;
+    if relative.as_os_str().is_empty() {
+        return Err(bad_request("file path is required"));
     }
-    let value = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    Ok((!value.is_empty()).then_some(value))
+    let workspace = workspace.to_path_buf();
+    let file =
+        tokio::task::spawn_blocking(move || open_workspace_file_handle(&workspace, &relative))
+            .await
+            .map_err(|_| internal_error("Workspace file open task failed"))?
+            .map_err(io_error)?;
+    Ok((tokio::fs::File::from_std(file), relative_text))
 }
 
-fn git_error(stderr: &[u8]) -> (StatusCode, String) {
-    let message = String::from_utf8_lossy(stderr).trim().to_string();
-    bad_request(if message.is_empty() {
-        "workspace is not a Git repository".to_string()
-    } else {
-        message
-    })
+#[cfg(unix)]
+fn open_workspace_file_handle(
+    workspace: &StdPath,
+    relative: &StdPath,
+) -> std::io::Result<std::fs::File> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let components = relative
+        .components()
+        .map(|component| match component {
+            Component::Normal(value) => Ok(value),
+            _ => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Workspace file path is invalid",
+            )),
+        })
+        .collect::<std::io::Result<Vec<_>>>()?;
+    let (file_name, ancestors) = components.split_last().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Workspace file path is empty",
+        )
+    })?;
+
+    let mut options = std::fs::OpenOptions::new();
+    options
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    let mut directory = options.open(workspace)?;
+    for ancestor in ancestors {
+        directory = open_workspace_component(
+            &directory,
+            ancestor,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )?;
+    }
+
+    let name = CString::new(file_name.as_bytes()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Workspace file path contains a NUL byte",
+        )
+    })?;
+    // SAFETY: `directory` is a live directory descriptor and `name` is a NUL-terminated
+    // component owned by this scope. `openat` does not retain the pointer.
+    let descriptor = unsafe {
+        libc::openat(
+            directory.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if descriptor < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `descriptor` is a newly owned descriptor after the successful `openat`.
+    let file = unsafe { std::fs::File::from_raw_fd(descriptor) };
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.nlink() != 1 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Workspace file is not an isolated regular file",
+        ));
+    }
+    Ok(file)
 }
 
-fn bounded_output(bytes: &[u8]) -> (String, bool) {
-    let truncated = bytes.len() > MAX_OUTPUT_BYTES;
-    let end = bytes.len().min(MAX_OUTPUT_BYTES);
-    (
-        String::from_utf8_lossy(&bytes[..end]).into_owned(),
-        truncated,
+#[cfg(unix)]
+fn open_workspace_directory_handle(
+    workspace: &StdPath,
+    relative: &StdPath,
+) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut options = std::fs::OpenOptions::new();
+    options
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    let mut directory = options.open(workspace)?;
+    for component in relative.components() {
+        let Component::Normal(component) = component else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Workspace directory path is invalid",
+            ));
+        };
+        directory = open_workspace_component(
+            &directory,
+            component,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )?;
+    }
+    Ok(directory)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+fn read_workspace_directory_handle(
+    directory: &std::fs::File,
+    parent: &str,
+) -> std::io::Result<Vec<WorkspaceFileEntry>> {
+    use std::ffi::{CStr, OsString};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStringExt;
+
+    // SAFETY: `directory` is live and `fcntl` only duplicates its descriptor. CLOEXEC
+    // prevents the enumeration handle from leaking into a spawned Provider process.
+    let duplicate = unsafe { libc::fcntl(directory.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+    if duplicate < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `duplicate` is an owned directory descriptor. A successful `fdopendir`
+    // transfers ownership to the returned DIR stream.
+    let stream = unsafe { libc::fdopendir(duplicate) };
+    if stream.is_null() {
+        // SAFETY: ownership was not transferred when `fdopendir` returned null.
+        unsafe { libc::close(duplicate) };
+        return Err(std::io::Error::last_os_error());
+    }
+    struct DirectoryStream(*mut libc::DIR);
+    impl Drop for DirectoryStream {
+        fn drop(&mut self) {
+            // SAFETY: this wrapper exclusively owns the non-null DIR stream.
+            unsafe { libc::closedir(self.0) };
+        }
+    }
+    let stream = DirectoryStream(stream);
+    let mut entries = Vec::new();
+    loop {
+        clear_directory_errno();
+        // SAFETY: the stream remains live for this loop and is not used concurrently.
+        let entry = unsafe { libc::readdir(stream.0) };
+        if entry.is_null() {
+            let error = directory_errno();
+            if error == 0 {
+                break;
+            }
+            return Err(std::io::Error::from_raw_os_error(error));
+        }
+        // SAFETY: a successful `readdir` returns a live dirent whose `d_name` is
+        // NUL-terminated until the next call. The bytes are copied before then.
+        let name_bytes = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
+        if matches!(name_bytes, b"." | b"..") {
+            continue;
+        }
+        let name = OsString::from_vec(name_bytes.to_vec());
+        if !workspace_entry_is_public(parent, &name) {
+            continue;
+        }
+        if entries.len() == MAX_DIRECTORY_ENTRIES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::FileTooLarge,
+                "Workspace directory entry limit exceeded",
+            ));
+        }
+        // SAFETY: every bit pattern is valid as the initial output buffer for `stat`.
+        let mut metadata: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: the directory descriptor and dirent are live, and `metadata` points
+        // to writable storage. AT_SYMLINK_NOFOLLOW prevents target traversal.
+        let result = unsafe {
+            libc::fstatat(
+                directory.as_raw_fd(),
+                (*entry).d_name.as_ptr(),
+                &mut metadata,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if result != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let kind = match metadata.st_mode & libc::S_IFMT {
+            libc::S_IFDIR => WorkspaceFileKind::Directory,
+            libc::S_IFLNK => WorkspaceFileKind::Symlink,
+            _ => WorkspaceFileKind::File,
+        };
+        let name = name.into_string().map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Workspace entry name is not valid UTF-8",
+            )
+        })?;
+        let path = if parent.is_empty() {
+            name.clone()
+        } else {
+            format!("{parent}/{name}")
+        };
+        entries.push(WorkspaceFileEntry {
+            path,
+            name,
+            kind,
+            size_bytes: u64::try_from(metadata.st_size).unwrap_or_default(),
+            modified_at: None,
+        });
+    }
+    Ok(entries)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn clear_directory_errno() {
+    // SAFETY: libc exposes the calling thread's errno slot through this pointer.
+    unsafe { *libc::__errno_location() = 0 };
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn directory_errno() -> libc::c_int {
+    // SAFETY: libc exposes the calling thread's errno slot through this pointer.
+    unsafe { *libc::__errno_location() }
+}
+
+#[cfg(target_vendor = "apple")]
+fn clear_directory_errno() {
+    // SAFETY: libc exposes the calling thread's errno slot through this pointer.
+    unsafe { *libc::__error() = 0 };
+}
+
+#[cfg(target_vendor = "apple")]
+fn directory_errno() -> libc::c_int {
+    // SAFETY: libc exposes the calling thread's errno slot through this pointer.
+    unsafe { *libc::__error() }
+}
+
+#[cfg(all(
+    unix,
+    not(any(target_os = "linux", target_os = "android", target_vendor = "apple"))
+))]
+fn read_workspace_directory_handle(
+    _directory: &std::fs::File,
+    _parent: &str,
+) -> std::io::Result<Vec<WorkspaceFileEntry>> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "Workspace directory access requires descriptor-relative enumeration",
+    ))
+}
+
+#[cfg(unix)]
+fn open_workspace_component(
+    directory: &std::fs::File,
+    name: &std::ffi::OsStr,
+    flags: libc::c_int,
+) -> std::io::Result<std::fs::File> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    let name = CString::new(name.as_bytes()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Workspace file path contains a NUL byte",
+        )
+    })?;
+    // SAFETY: `directory` is live and `name` is a NUL-terminated component owned by
+    // this scope. `openat` does not retain the pointer.
+    let descriptor = unsafe { libc::openat(directory.as_raw_fd(), name.as_ptr(), flags) };
+    if descriptor < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `descriptor` is newly owned after the successful `openat`.
+    Ok(unsafe { std::fs::File::from_raw_fd(descriptor) })
+}
+
+#[cfg(not(unix))]
+fn open_workspace_file_handle(
+    _workspace: &StdPath,
+    _relative: &StdPath,
+) -> std::io::Result<std::fs::File> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "Workspace file access requires handle-relative confinement",
+    ))
+}
+
+#[cfg(not(unix))]
+fn open_workspace_directory_handle(
+    _workspace: &StdPath,
+    _relative: &StdPath,
+) -> std::io::Result<std::fs::File> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "Workspace directory access requires handle-relative confinement",
+    ))
+}
+
+#[cfg(not(unix))]
+fn read_workspace_directory_handle(
+    _directory: &std::fs::File,
+    _parent: &str,
+) -> std::io::Result<Vec<WorkspaceFileEntry>> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "Workspace directory access requires handle-relative confinement",
+    ))
+}
+
+fn is_runtime_private_workspace_path(path: &StdPath) -> bool {
+    matches!(
+        path.components().next(),
+        Some(Component::Normal(component))
+            if component == std::ffi::OsStr::new(RUNTIME_PRIVATE_WORKSPACE_DIRECTORY)
     )
 }
 
-fn system_time_millis(time: std::time::SystemTime) -> UnixMillis {
-    UnixMillis(
-        time.duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as i64,
+fn workspace_entry_is_public(parent: &str, name: &std::ffi::OsStr) -> bool {
+    !parent.is_empty() || name != std::ffi::OsStr::new(RUNTIME_PRIVATE_WORKSPACE_DIRECTORY)
+}
+
+fn workspace_resource_forbidden() -> (StatusCode, String) {
+    (
+        StatusCode::FORBIDDEN,
+        "Workspace resource access was denied".to_string(),
     )
 }
 
@@ -977,10 +1384,22 @@ fn bad_request(message: impl Into<String>) -> (StatusCode, String) {
 }
 
 fn io_error(error: std::io::Error) -> (StatusCode, String) {
-    let status = match error.kind() {
-        std::io::ErrorKind::NotFound => StatusCode::NOT_FOUND,
-        std::io::ErrorKind::PermissionDenied => StatusCode::FORBIDDEN,
-        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    #[cfg(unix)]
+    let rejected_path_shape = matches!(
+        error.raw_os_error(),
+        Some(libc::ELOOP) | Some(libc::ENOTDIR)
+    );
+    #[cfg(not(unix))]
+    let rejected_path_shape = false;
+    let status = if rejected_path_shape {
+        StatusCode::FORBIDDEN
+    } else {
+        match error.kind() {
+            std::io::ErrorKind::NotFound => StatusCode::NOT_FOUND,
+            std::io::ErrorKind::PermissionDenied => StatusCode::FORBIDDEN,
+            std::io::ErrorKind::FileTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            _ => StatusCode::INTERNAL_SERVER_ERROR,
+        }
     };
     let message = match status {
         StatusCode::NOT_FOUND => "requested Workspace resource was not found",
@@ -1141,41 +1560,80 @@ fn conversation_error(
 fn praxis_error(error: agent_client_protocol::Error) -> (StatusCode, String) {
     use agent_client_protocol::ErrorCode;
 
-    let praxis_code = error
-        .data
-        .as_ref()
-        .and_then(|data| data.get("code"))
-        .and_then(serde_json::Value::as_str);
-    let status = if praxis_code == Some("guard_unavailable") {
-        StatusCode::SERVICE_UNAVAILABLE
-    } else {
-        match error.code {
-            ErrorCode::InvalidParams | ErrorCode::InvalidRequest => StatusCode::BAD_REQUEST,
-            ErrorCode::ResourceNotFound => StatusCode::NOT_FOUND,
-            ErrorCode::AuthRequired => StatusCode::UNAUTHORIZED,
-            ErrorCode::RequestCancelled => StatusCode::CONFLICT,
-            _ => StatusCode::INTERNAL_SERVER_ERROR,
-        }
-    };
-    let detail = if status == StatusCode::INTERNAL_SERVER_ERROR {
-        "Runtime request failed".to_string()
-    } else {
-        error
-            .data
-            .as_ref()
-            .and_then(|data| {
-                data.as_str()
-                    .or_else(|| data.get("message").and_then(serde_json::Value::as_str))
-            })
-            .unwrap_or(&error.message)
-            .to_string()
-    };
-    (status, detail)
+    match error.code {
+        ErrorCode::InvalidParams | ErrorCode::InvalidRequest => (
+            StatusCode::BAD_REQUEST,
+            "Runtime rejected the request".to_owned(),
+        ),
+        ErrorCode::ResourceNotFound => (
+            StatusCode::NOT_FOUND,
+            "Runtime resource was not found".to_owned(),
+        ),
+        ErrorCode::AuthRequired => (
+            StatusCode::UNAUTHORIZED,
+            "Runtime authentication is required".to_owned(),
+        ),
+        ErrorCode::RequestCancelled => (
+            StatusCode::CONFLICT,
+            "Runtime request was cancelled".to_owned(),
+        ),
+        _ => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Runtime request failed".to_owned(),
+        ),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oauth_callback_accepts_only_canonical_authorization_code_response() {
+        let callback = validate_coding_agent_oauth_callback(
+            "code=code%2Bvalue&state=state-1&iss=https%3A%2F%2Fauth.openai.com",
+        )
+        .unwrap();
+
+        assert_eq!(callback.state, "state-1");
+        assert_eq!(
+            callback.forwarded_query,
+            "code=code%2Bvalue&state=state-1&iss=https%3A%2F%2Fauth.openai.com"
+        );
+    }
+
+    #[test]
+    fn oauth_callback_rejects_ambiguous_or_token_bearing_parameters() {
+        for query in [
+            "code=secret&state=state-1&%73tate=state-2",
+            "code=secret&state=state-1&access_token=token",
+            "code=secret&error=access_denied&state=state-1",
+            "code=secret&state=state-1&iss=https%3A%2F%2Fattacker.example",
+            "code=secret&state=state-1&unknown=value",
+            "code=secret&state=%0Astate-1",
+            "code=secret&state=state-1%",
+        ] {
+            assert!(
+                validate_coding_agent_oauth_callback(query).is_err(),
+                "query must be rejected without being reflected"
+            );
+        }
+    }
+
+    #[test]
+    fn oauth_callback_redacts_provider_error_detail_before_forwarding() {
+        let callback = validate_coding_agent_oauth_callback(
+            "error=access_denied&error_description=provider%20detail&state=state-1",
+        )
+        .unwrap();
+
+        assert_eq!(callback.state, "state-1");
+        assert_eq!(
+            callback.forwarded_query,
+            "error=access_denied&state=state-1"
+        );
+        assert!(!callback.forwarded_query.contains("provider"));
+    }
 
     #[test]
     fn conversation_revision_conflict_is_a_stable_redacted_json_error() {
@@ -1214,18 +1672,121 @@ mod tests {
     }
 
     #[test]
-    fn guard_infrastructure_failure_is_retryable_service_unavailable() {
+    fn admission_failure_is_retryable_redacted_service_unavailable() {
         let error = agent_client_protocol::Error::internal_error().data(serde_json::json!({
-            "code": "guard_unavailable",
-            "message": "Conversation Guard is unavailable; retry with the same message ID"
+            "code": "admission_unavailable",
+            "message": "service-token=must-not-cross-the-runtime-boundary"
+        }));
+
+        let (status, Json(response)) = conversation_praxis_error(error);
+
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.code, RuntimeErrorCode::AdmissionUnavailable);
+        assert!(response.retryable);
+        assert!(!response.message.contains("service-token"));
+    }
+
+    #[test]
+    fn non_conversation_error_does_not_reflect_upstream_detail() {
+        let error = agent_client_protocol::Error::invalid_params().data(serde_json::json!({
+            "message": "service-token=must-not-cross-the-runtime-boundary"
         }));
 
         let (status, detail) = praxis_error(error);
 
-        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(
-            detail,
-            "Conversation Guard is unavailable; retry with the same message ID"
-        );
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(detail, "Runtime rejected the request");
+        assert!(!detail.contains("service-token"));
+    }
+
+    #[test]
+    fn workspace_paths_reject_runtime_state() {
+        let public = normalize_workspace_path("source.rs").unwrap();
+        assert_eq!(public.1, "source.rs");
+
+        let direct = normalize_workspace_path(".praxis/state.db").unwrap_err();
+        assert_eq!(direct.0, StatusCode::FORBIDDEN);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    #[tokio::test]
+    async fn workspace_directory_listing_hides_runtime_state_and_does_not_follow_links() {
+        let workspace = tempfile::tempdir().unwrap();
+        let private = workspace.path().join(RUNTIME_PRIVATE_WORKSPACE_DIRECTORY);
+        std::fs::create_dir(&private).unwrap();
+        std::fs::write(private.join("state.db"), b"private").unwrap();
+        std::fs::write(workspace.path().join("source.rs"), b"public").unwrap();
+        std::os::unix::fs::symlink(&private, workspace.path().join("state-alias")).unwrap();
+
+        let (path, entries) = list_workspace_directory(workspace.path(), "")
+            .await
+            .unwrap();
+        assert!(path.is_empty());
+        assert!(!entries.iter().any(|entry| entry.name == ".praxis"));
+        assert!(entries.iter().any(|entry| {
+            entry.name == "state-alias" && entry.kind == WorkspaceFileKind::Symlink
+        }));
+
+        let alias = list_workspace_directory(workspace.path(), "state-alias")
+            .await
+            .unwrap_err();
+        assert_eq!(alias.0, StatusCode::FORBIDDEN);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn workspace_file_open_rejects_symbolic_and_hard_link_aliases() {
+        let workspace = tempfile::tempdir().unwrap();
+        let source = workspace.path().join("source.rs");
+        std::fs::write(&source, b"public").unwrap();
+        std::os::unix::fs::symlink(&source, workspace.path().join("symbolic.rs")).unwrap();
+        std::fs::hard_link(&source, workspace.path().join("hard.rs")).unwrap();
+
+        for path in ["symbolic.rs", "hard.rs"] {
+            let error = open_workspace_file(workspace.path(), path)
+                .await
+                .unwrap_err();
+            assert_eq!(error.0, StatusCode::FORBIDDEN);
+        }
+    }
+
+    #[test]
+    fn workspace_root_listing_hides_runtime_state_only() {
+        assert!(!workspace_entry_is_public(
+            "",
+            std::ffi::OsStr::new(".praxis")
+        ));
+        assert!(workspace_entry_is_public(
+            "",
+            std::ffi::OsStr::new("source")
+        ));
+        assert!(workspace_entry_is_public(
+            "nested",
+            std::ffi::OsStr::new(".praxis")
+        ));
+    }
+
+    #[test]
+    fn runtime_transport_exposes_no_unsandboxed_shell_route() {
+        let production_source = include_str!("praxis.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap();
+
+        assert!(!production_source.contains("/terminal"));
+        assert!(!production_source.contains("Command::new(\"sh\")"));
+    }
+
+    #[test]
+    fn runtime_monitoring_routes_are_mounted_behind_activity_auth() {
+        let production_source = include_str!("praxis.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap();
+
+        assert!(production_source.contains("DESCRIPTOR_PATH"));
+        assert!(production_source.contains("SNAPSHOT_PATH"));
+        assert!(production_source.contains("METRICS_PATH"));
+        assert!(production_source.contains("auth::check_activity_token"));
     }
 }

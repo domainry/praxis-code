@@ -68,17 +68,6 @@
     ]
   },
   {
-    "id": "autovisualiser",
-    "name": "Auto Visualiser",
-    "description": "Automatic data visualisation via MCP-UI",
-    "command": "",
-    "link": "https://github.com/aaif-goose/goose/tree/main/crates/goose-mcp/src/autovisualiser",
-    "installation_notes": "This is a built-in extension that comes with goose. No installation required.",
-    "is_builtin": true,
-    "endorsed": true,
-    "environmentVariables": []
-  },
-  {
     "id": "beads",
     "name": "Beads",
     "description": "Git-backed issue tracker for AI agent task management",
@@ -154,17 +143,6 @@
         "required": true
       }
     ]
-  },
-  {
-    "id": "computercontroller",
-    "name": "Computer Controller",
-    "description": "Built-in computer controls for webscraping, file caching, and automations",
-    "command": "",
-    "link": "https://github.com/aaif-goose/goose/tree/main/crates/goose-mcp/src/computercontroller",
-    "installation_notes": "This is a built-in extension that comes with goose. No installation required.",
-    "is_builtin": true,
-    "endorsed": true,
-    "environmentVariables": []
   },
   {
     "id": "container-use",

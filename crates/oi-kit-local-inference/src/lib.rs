@@ -925,7 +925,7 @@ impl Provider for LocalInferenceProvider {
                                 let mut state = model_slot.state.lock().await;
                                 *state = ModelSlotState::Empty;
                                 model_slot.notify.notify_waiters();
-                                let _ = log.error(&err);
+                                let _ = log.request_failed();
                                 let _ = tx.send(Err(err)).await;
                                 return;
                             }
@@ -934,7 +934,7 @@ impl Provider for LocalInferenceProvider {
                                 *state = ModelSlotState::Empty;
                                 model_slot.notify.notify_waiters();
                                 let err = ProviderError::ExecutionError(err.to_string());
-                                let _ = log.error(&err);
+                                let _ = log.request_failed();
                                 let _ = tx.send(Err(err)).await;
                                 return;
                             }
@@ -975,12 +975,7 @@ impl Provider for LocalInferenceProvider {
                 macro_rules! send_err {
                     ($err:expr) => {{
                         let err = $err;
-                        let msg = match &err {
-                            ProviderError::ExecutionError(s) => s.as_str(),
-                            ProviderError::ContextLengthExceeded(s) => s.as_str(),
-                            _ => "unknown error",
-                        };
-                        let _ = log.error(msg);
+                        let _ = log.request_failed();
                         let _ = tx.blocking_send(Err(err));
                         return;
                     }};
@@ -1018,12 +1013,7 @@ impl Provider for LocalInferenceProvider {
                 let result = backend.generate(loaded, request);
 
                 if let Err(err) = result {
-                    let msg = match &err {
-                        ProviderError::ExecutionError(s) => s.as_str(),
-                        ProviderError::ContextLengthExceeded(s) => s.as_str(),
-                        _ => "unknown error",
-                    };
-                    let _ = log.error(msg);
+                    let _ = log.request_failed();
                     let _ = tx.blocking_send(Err(err));
                 }
             });

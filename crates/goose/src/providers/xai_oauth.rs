@@ -4,7 +4,10 @@ use super::openai_compatible::OpenAiCompatibleProvider;
 use super::xai::{xai_known_model_info, XAI_API_HOST, XAI_DEFAULT_MODEL};
 use crate::config::paths::Paths;
 use crate::conversation::message::Message;
-use crate::providers::private_file::write_private_file;
+use crate::providers::oauth_transport::{
+    client_for_endpoints, parse_bounded_json, read_bounded_json_body, validate_oauth_credential,
+};
+use crate::providers::private_file::{read_private_credential_file, write_private_file};
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use axum::{extract::Query, response::Html, routing::get, Router};
@@ -33,6 +36,10 @@ const TOKEN_URL: &str = "https://auth.x.ai/oauth2/token";
 // /.well-known/openid-configuration as `device_authorization_endpoint`.
 const DEVICE_AUTHORIZATION_URL: &str = "https://auth.x.ai/oauth2/device/code";
 const DEVICE_CODE_GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:device_code";
+
+fn oauth_client() -> Result<reqwest::Client> {
+    client_for_endpoints(&[TOKEN_URL, DEVICE_AUTHORIZATION_URL], None)
+}
 
 const OAUTH_SCOPES: &[&str] = &[
     "openid",
@@ -88,7 +95,10 @@ impl XaiAuthState {
 static XAI_AUTH_STATE: LazyLock<Arc<XaiAuthState>> =
     LazyLock::new(|| Arc::new(XaiAuthState::new()));
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+const TOKEN_CACHE_VERSION: u32 = 1;
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TokenData {
     access_token: String,
     refresh_token: String,
@@ -97,9 +107,46 @@ struct TokenData {
     expires_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone)]
+impl std::fmt::Debug for TokenData {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("TokenData")
+            .field("access_token", &"[REDACTED]")
+            .field("refresh_token", &"[REDACTED]")
+            .field("id_token", &self.id_token.as_ref().map(|_| "[REDACTED]"))
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+fn validate_token_data(token: &TokenData) -> Result<()> {
+    validate_oauth_credential(&token.access_token)?;
+    validate_oauth_credential(&token.refresh_token)?;
+    if let Some(id_token) = token.id_token.as_deref() {
+        validate_oauth_credential(id_token)?;
+    }
+    Ok(())
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredTokenData {
+    version: u32,
+    token: TokenData,
+}
+
+#[derive(Clone)]
 pub(crate) struct TokenCache {
     cache_path: PathBuf,
+}
+
+impl std::fmt::Debug for TokenCache {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("TokenCache")
+            .field("cache_path", &"[REDACTED]")
+            .finish()
+    }
 }
 
 fn get_cache_path() -> PathBuf {
@@ -115,22 +162,40 @@ impl TokenCache {
         Self { cache_path }
     }
 
-    fn load(&self) -> Option<TokenData> {
-        let contents = std::fs::read_to_string(&self.cache_path).ok()?;
-        serde_json::from_str(&contents).ok()
+    fn load(&self) -> Result<Option<TokenData>> {
+        let contents = match read_private_credential_file(&self.cache_path) {
+            Ok(contents) => contents,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(anyhow!("xAI token cache could not be loaded")),
+        };
+        let stored: StoredTokenData = serde_json::from_str(&contents)?;
+        anyhow::ensure!(
+            stored.version == TOKEN_CACHE_VERSION,
+            "unsupported xAI token cache version"
+        );
+        validate_token_data(&stored.token)?;
+        Ok(Some(stored.token))
     }
     pub(crate) fn has_token(&self) -> bool {
-        self.load().is_some()
+        self.load().map(|token| token.is_some()).unwrap_or(true)
     }
 
     fn save(&self, token_data: &TokenData) -> Result<()> {
-        let contents = serde_json::to_string(token_data)?;
+        validate_token_data(token_data)?;
+        let contents = serde_json::to_string(&StoredTokenData {
+            version: TOKEN_CACHE_VERSION,
+            token: token_data.clone(),
+        })?;
         write_private_file(&self.cache_path, &contents)?;
         Ok(())
     }
 
-    fn clear(&self) {
-        let _ = std::fs::remove_file(&self.cache_path);
+    fn clear(&self) -> Result<()> {
+        match std::fs::remove_file(&self.cache_path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
     }
 }
 
@@ -183,7 +248,7 @@ fn build_authorize_url(pkce: &PkceChallenge, state: &str, nonce: &str) -> Result
     Ok(format!("{}?{}", AUTHORIZE_URL, query))
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct TokenResponse {
     access_token: String,
     refresh_token: String,
@@ -193,8 +258,20 @@ struct TokenResponse {
     expires_in: Option<i64>,
 }
 
+impl std::fmt::Debug for TokenResponse {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("TokenResponse")
+            .field("access_token", &"[REDACTED]")
+            .field("refresh_token", &"[REDACTED]")
+            .field("id_token", &self.id_token.as_ref().map(|_| "[REDACTED]"))
+            .field("expires_in", &self.expires_in)
+            .finish()
+    }
+}
+
 async fn exchange_code_for_tokens(code: &str, pkce: &PkceChallenge) -> Result<TokenResponse> {
-    let client = reqwest::Client::new();
+    let client = oauth_client()?;
     let redirect = redirect_uri();
     let params = [
         ("grant_type", "authorization_code"),
@@ -212,17 +289,17 @@ async fn exchange_code_for_tokens(code: &str, pkce: &PkceChallenge) -> Result<To
         .send()
         .await?;
 
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        return Err(anyhow!("xAI token exchange failed ({}): {}", status, text));
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(anyhow!("xAI token exchange failed ({status})"));
     }
-
-    Ok(resp.json().await?)
+    let (_, tokens) = parse_bounded_json(resp).await?;
+    Ok(tokens)
 }
 
 async fn refresh_access_token(refresh_token: &str) -> Result<TokenResponse, ProviderError> {
-    let client = reqwest::Client::new();
+    let client =
+        oauth_client().map_err(|error| ProviderError::ExecutionError(error.to_string()))?;
     let params = [
         ("grant_type", "refresh_token"),
         ("refresh_token", refresh_token),
@@ -238,20 +315,19 @@ async fn refresh_access_token(refresh_token: &str) -> Result<TokenResponse, Prov
         .await
         .map_err(ProviderError::from)?;
 
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        return Err(token_refresh_error(status, text));
-    }
-
-    resp.json()
+    let (status, body) = read_bounded_json_body(resp)
         .await
-        .map_err(|error| ProviderError::RequestFailed(error.to_string()))
+        .map_err(|error| ProviderError::RequestFailed(error.to_string()))?;
+    if !status.is_success() {
+        return Err(token_refresh_error(status, &body));
+    }
+    serde_json::from_slice(&body)
+        .map_err(|_| ProviderError::RequestFailed("OAuth response JSON is invalid".to_string()))
 }
 
-fn token_refresh_error(status: reqwest::StatusCode, body: String) -> ProviderError {
-    let details = format!("xAI token refresh failed ({status}): {body}");
-    let oauth_error = serde_json::from_str::<serde_json::Value>(&body)
+fn token_refresh_error(status: reqwest::StatusCode, body: &[u8]) -> ProviderError {
+    let details = format!("xAI token refresh failed ({status})");
+    let oauth_error = serde_json::from_slice::<serde_json::Value>(body)
         .ok()
         .and_then(|value| value.get("error")?.as_str().map(str::to_owned));
 
@@ -286,12 +362,10 @@ struct DeviceCodeResponse {
 struct DeviceTokenErrorBody {
     #[serde(default)]
     error: Option<String>,
-    #[serde(default)]
-    error_description: Option<String>,
 }
 
 async fn request_device_code() -> Result<DeviceCodeResponse> {
-    let client = reqwest::Client::new();
+    let client = oauth_client()?;
     let scopes = OAUTH_SCOPES.join(" ");
     let params = [("client_id", CLIENT_ID), ("scope", scopes.as_str())];
     let resp = client
@@ -301,16 +375,12 @@ async fn request_device_code() -> Result<DeviceCodeResponse> {
         .form(&params)
         .send()
         .await?;
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        return Err(anyhow!(
-            "xAI device code request failed ({}): {}",
-            status,
-            text
-        ));
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(anyhow!("xAI device code request failed ({status})"));
     }
-    Ok(resp.json().await?)
+    let (_, response) = parse_bounded_json(resp).await?;
+    Ok(response)
 }
 
 async fn poll_device_code_token(device: &DeviceCodeResponse) -> Result<TokenResponse> {
@@ -325,7 +395,7 @@ async fn poll_device_code_token(device: &DeviceCodeResponse) -> Result<TokenResp
         .unwrap_or(DEVICE_CODE_DEFAULT_INTERVAL_SECS)
         .max(DEVICE_CODE_MIN_INTERVAL_SECS);
 
-    let client = reqwest::Client::new();
+    let client = oauth_client()?;
     loop {
         if tokio::time::Instant::now() >= deadline {
             return Err(anyhow!("xAI device authorization timed out"));
@@ -342,11 +412,13 @@ async fn poll_device_code_token(device: &DeviceCodeResponse) -> Result<TokenResp
             .form(&params)
             .send()
             .await?;
-        if resp.status().is_success() {
-            return Ok(resp.json().await?);
+        let (status, body) = read_bounded_json_body(resp).await?;
+        if status.is_success() {
+            return serde_json::from_slice(&body)
+                .map_err(|_| anyhow!("OAuth response JSON is invalid"));
         }
-        let status = resp.status();
-        let body: DeviceTokenErrorBody = resp.json().await.unwrap_or_default();
+        let body: DeviceTokenErrorBody =
+            serde_json::from_slice(&body).map_err(|_| anyhow!("OAuth response JSON is invalid"))?;
         match body.error.as_deref() {
             Some("authorization_pending") => {
                 tokio::time::sleep(std::time::Duration::from_secs(interval_secs)).await;
@@ -364,15 +436,8 @@ async fn poll_device_code_token(device: &DeviceCodeResponse) -> Result<TokenResp
                 ));
             }
             other => {
-                let detail = body
-                    .error_description
-                    .or_else(|| other.map(String::from))
-                    .unwrap_or_default();
-                return Err(anyhow!(
-                    "xAI device token exchange failed ({}): {}",
-                    status,
-                    detail
-                ));
+                let _ = other;
+                return Err(anyhow!("xAI device token exchange failed ({status})"));
             }
         }
     }
@@ -630,7 +695,7 @@ impl XaiOAuthAuthProvider {
     }
 
     async fn get_valid_token(&self) -> Result<TokenData, ProviderError> {
-        if let Some(mut token_data) = self.cache.load() {
+        if let Some(mut token_data) = self.cache.load().map_err(ProviderError::from)? {
             if token_data.expires_at
                 > Utc::now() + chrono::Duration::seconds(ACCESS_TOKEN_REFRESH_SKEW_SECS)
             {
@@ -640,7 +705,7 @@ impl XaiOAuthAuthProvider {
             // Single-flight refresh: collapse concurrent fetches onto one
             // HTTP call so we don't replay a rotating refresh_token.
             let _refresh_guard = self.state.refresh_mutex.lock().await;
-            if let Some(reloaded) = self.cache.load() {
+            if let Some(reloaded) = self.cache.load().map_err(ProviderError::from)? {
                 if reloaded.expires_at
                     > Utc::now() + chrono::Duration::seconds(ACCESS_TOKEN_REFRESH_SKEW_SECS)
                 {
@@ -666,8 +731,8 @@ impl XaiOAuthAuthProvider {
                     return Ok(token_data);
                 }
                 Err(error @ ProviderError::Authentication(_)) => {
-                    tracing::warn!("xAI token refresh rejected: {}", error);
-                    self.cache.clear();
+                    tracing::warn!("xAI token refresh rejected");
+                    self.cache.clear().map_err(ProviderError::from)?;
                     return Err(error);
                 }
                 Err(error) => {
@@ -708,8 +773,7 @@ pub struct XaiOAuthProvider {
 
 impl XaiOAuthProvider {
     pub async fn cleanup() -> Result<()> {
-        TokenCache::new().clear();
-        Ok(())
+        TokenCache::new().clear()
     }
 }
 
@@ -740,8 +804,15 @@ impl Provider for XaiOAuthProvider {
     async fn configure_oauth(&self) -> Result<(), ProviderError> {
         // Preserve the previous token so a partially-completed sign-in
         // attempt (e.g. user closes the browser) doesn't sign them out.
-        let previous_token = self.auth_provider.cache.load();
-        self.auth_provider.cache.clear();
+        let previous_token = self
+            .auth_provider
+            .cache
+            .load()
+            .map_err(ProviderError::from)?;
+        self.auth_provider
+            .cache
+            .clear()
+            .map_err(ProviderError::from)?;
 
         let flow_result = match perform_loopback_oauth_flow(self.auth_provider.state.as_ref()).await
         {
@@ -760,7 +831,13 @@ impl Provider for XaiOAuthProvider {
 
         if let Err(e) = save_result {
             if let Some(previous_token) = previous_token.as_ref() {
-                if self.auth_provider.cache.load().is_none() {
+                if self
+                    .auth_provider
+                    .cache
+                    .load()
+                    .map_err(ProviderError::from)?
+                    .is_none()
+                {
                     let _ = self.auth_provider.cache.save(previous_token);
                 }
             }
@@ -809,9 +886,7 @@ impl ProviderDef for XaiOAuthProvider {
     ) -> BoxFuture<'static, Result<Self::Provider>> {
         Box::pin(async move {
             let config = crate::config::Config::global();
-            let host: String = config
-                .get_param("XAI_HOST")
-                .unwrap_or_else(|_| XAI_API_HOST.to_string());
+            let host: String = config.get_param_or("XAI_HOST", XAI_API_HOST.to_string())?;
 
             let auth_provider = Arc::new(XaiOAuthAuthProvider::new(XaiAuthState::instance()));
             let auth_for_client = Arc::clone(&auth_provider);
@@ -851,6 +926,59 @@ impl AuthProvider for SharedAuthProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn token_fixture() -> TokenData {
+        TokenData {
+            access_token: "access-secret".to_string(),
+            refresh_token: "refresh-secret".to_string(),
+            id_token: Some("id-secret".to_string()),
+            expires_at: Utc::now() + chrono::Duration::hours(1),
+        }
+    }
+
+    #[test]
+    fn token_debug_redacts_credentials() {
+        let debug = format!("{:?}", token_fixture());
+        for secret in ["access-secret", "refresh-secret", "id-secret"] {
+            assert!(!debug.contains(secret));
+        }
+    }
+
+    #[test]
+    fn token_response_debug_redacts_credentials() {
+        let debug = format!(
+            "{:?}",
+            TokenResponse {
+                access_token: "response-access-secret".to_string(),
+                refresh_token: "response-refresh-secret".to_string(),
+                id_token: Some("response-id-secret".to_string()),
+                expires_in: Some(3600),
+            }
+        );
+
+        for secret in [
+            "response-access-secret",
+            "response-refresh-secret",
+            "response-id-secret",
+        ] {
+            assert!(!debug.contains(secret));
+        }
+        assert!(debug.contains("[REDACTED]"));
+    }
+
+    #[tokio::test]
+    async fn corrupt_cache_is_not_treated_as_signed_out() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache_path = directory.path().join("tokens.json");
+        write_private_file(&cache_path, "{}").unwrap();
+        let auth_provider = XaiOAuthAuthProvider {
+            cache: TokenCache { cache_path },
+            state: XaiAuthState::instance(),
+        };
+
+        let error = auth_provider.get_valid_token().await.unwrap_err();
+        assert_ne!(error, ProviderError::NotConfigured);
+    }
 
     #[test]
     fn pkce_challenge_is_url_safe_base64_of_sha256_of_verifier() {
@@ -952,30 +1080,27 @@ mod tests {
         assert!(matches!(
             token_refresh_error(
                 reqwest::StatusCode::BAD_REQUEST,
-                r#"{"error":"invalid_grant"}"#.to_string()
+                br#"{"error":"invalid_grant"}"#
             ),
             ProviderError::Authentication(_)
         ));
         assert!(matches!(
             token_refresh_error(
                 reqwest::StatusCode::UNAUTHORIZED,
-                r#"{"error":"invalid_client"}"#.to_string()
+                br#"{"error":"invalid_client"}"#
             ),
             ProviderError::RequestFailed(_)
         ));
         assert!(matches!(
-            token_refresh_error(
-                reqwest::StatusCode::FORBIDDEN,
-                "request rejected by proxy".to_string()
-            ),
+            token_refresh_error(reqwest::StatusCode::FORBIDDEN, b"request rejected by proxy"),
             ProviderError::RequestFailed(_)
         ));
         assert!(matches!(
-            token_refresh_error(reqwest::StatusCode::TOO_MANY_REQUESTS, String::new()),
+            token_refresh_error(reqwest::StatusCode::TOO_MANY_REQUESTS, b""),
             ProviderError::RateLimitExceeded { .. }
         ));
         assert!(matches!(
-            token_refresh_error(reqwest::StatusCode::SERVICE_UNAVAILABLE, String::new()),
+            token_refresh_error(reqwest::StatusCode::SERVICE_UNAVAILABLE, b""),
             ProviderError::ServerError(_)
         ));
     }

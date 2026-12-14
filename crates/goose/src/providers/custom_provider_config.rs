@@ -18,4 +18,8 @@ impl<'a> KeyResolver for ConfigKeyResolver<'a> {
     fn resolve_key(&self, key: &str) -> std::result::Result<String, Self::Error> {
         self.config.get_secret(key)
     }
+
+    fn resolve_optional_key(&self, key: &str) -> std::result::Result<Option<String>, Self::Error> {
+        self.config.get_optional_secret(key)
+    }
 }

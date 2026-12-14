@@ -12,10 +12,13 @@ pub(crate) mod tool_call_notifier;
 #[cfg(feature = "acp-http")]
 pub mod transport;
 
+pub use crate::providers::external_agent_authentication::{
+    CodingAgentAuthenticationChallenge, CodingAgentAuthenticationDecision,
+    CodingAgentAuthenticationState, CodingAgentAuthenticationStatus,
+    ExternalAgentAuthenticationSession,
+};
 pub use coding_agent_authentication::{
-    install_runtime_authentication_manager, remove_runtime_authentication_manager,
-    runtime_authentication_manager, runtime_browser_open_socket_path, runtime_codex_home,
-    CodingAgentAuthenticationManager,
+    runtime_browser_open_socket_path, runtime_codex_home, CodingAgentAuthenticationManager,
 };
 pub use common::{map_permission_response, PermissionDecision};
 pub use goose_acp_types::{custom_notifications, custom_requests};
@@ -34,13 +37,15 @@ pub(crate) const TURN_FAILED_REASON: &str = "turn_failed";
 pub(crate) fn configured_model_for_provider(
     config: &crate::config::Config,
     provider_name: &str,
-) -> String {
-    if config.get_goose_provider().ok().as_deref() == Some(provider_name) {
-        config
-            .get_goose_model()
-            .unwrap_or_else(|_| ACP_CURRENT_MODEL.to_string())
-    } else {
-        ACP_CURRENT_MODEL.to_string()
+) -> Result<String, crate::config::ConfigError> {
+    match config.get_goose_provider() {
+        Ok(active_provider) if active_provider == provider_name => match config.get_goose_model() {
+            Ok(model) => Ok(model),
+            Err(crate::config::ConfigError::NotFound(_)) => Ok(ACP_CURRENT_MODEL.to_string()),
+            Err(error) => Err(error),
+        },
+        Ok(_) | Err(crate::config::ConfigError::NotFound(_)) => Ok(ACP_CURRENT_MODEL.to_string()),
+        Err(error) => Err(error),
     }
 }
 
@@ -67,7 +72,7 @@ mod tests {
         config.set_goose_model("gpt-5").unwrap();
 
         assert_eq!(
-            configured_model_for_provider(&config, "copilot-acp"),
+            configured_model_for_provider(&config, "copilot-acp").unwrap(),
             ACP_CURRENT_MODEL
         );
     }
@@ -81,9 +86,20 @@ mod tests {
         config.set_goose_model("anthropic/claude-sonnet-4").unwrap();
 
         assert_eq!(
-            configured_model_for_provider(&config, "pi-acp"),
+            configured_model_for_provider(&config, "pi-acp").unwrap(),
             "anthropic/claude-sonnet-4"
         );
+    }
+
+    #[test]
+    fn corrupt_active_provider_model_does_not_fall_back_to_current() {
+        let directory = tempfile::tempdir().unwrap();
+        let config =
+            crate::config::Config::new(directory.path().join("config.yaml"), "test").unwrap();
+        config.set_goose_provider("pi-acp").unwrap();
+        config.set_param("providers", "invalid").unwrap();
+
+        assert!(configured_model_for_provider(&config, "pi-acp").is_err());
     }
 
     #[test]

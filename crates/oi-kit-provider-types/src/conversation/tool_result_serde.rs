@@ -1,5 +1,5 @@
 use crate::conversation::message::ToolResult;
-use rmcp::model::{CallToolRequestParams, ErrorCode, ErrorData, JsonObject};
+use rmcp::model::{CallToolRequestParams, ErrorCode, ErrorData};
 use serde::ser::SerializeStruct;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
@@ -28,26 +28,18 @@ where
 
 #[derive(Deserialize)]
 struct StoredToolError {
-    error: String,
-    error_data: Option<StoredErrorData>,
+    #[serde(rename = "error")]
+    _error: String,
+    error_data: StoredErrorData,
 }
 
 impl StoredToolError {
     fn into_error(self) -> ErrorData {
-        if let Some(error) = self.error_data {
-            return ErrorData::new(error.code, error.message, error.data);
-        }
-
-        let legacy = self.error.split_once(": ").and_then(|(code, message)| {
-            code.parse::<i32>()
-                .ok()
-                .map(|code| (ErrorCode(code), message))
-        });
-        match legacy {
-            // A formatted data suffix cannot be distinguished from the legacy message.
-            Some((code, message)) => ErrorData::new(code, message.to_owned(), None),
-            None => ErrorData::internal_error(self.error, None),
-        }
+        let Self {
+            _error: _,
+            error_data,
+        } = self;
+        ErrorData::new(error_data.code, error_data.message, error_data.data)
     }
 }
 
@@ -67,33 +59,6 @@ where
     Value::deserialize(deserializer).map(Some)
 }
 
-#[derive(Deserialize)]
-struct ToolCallWithValueArguments {
-    name: String,
-    arguments: serde_json::Value,
-}
-
-impl ToolCallWithValueArguments {
-    fn into_call_tool_request_param(self) -> CallToolRequestParams {
-        let arguments = match self.arguments {
-            serde_json::Value::Object(map) => Some(map),
-            serde_json::Value::Null => None,
-            other => {
-                let mut map = JsonObject::new();
-                map.insert("value".to_string(), other);
-                Some(map)
-            }
-        };
-        {
-            let mut params = CallToolRequestParams::new(self.name);
-            if let Some(args) = arguments {
-                params = params.with_arguments(args);
-            }
-            params
-        }
-    }
-}
-
 pub fn deserialize<'de, D>(deserializer: D) -> Result<ToolResult<CallToolRequestParams>, D::Error>
 where
     D: Deserializer<'de>,
@@ -104,10 +69,6 @@ where
         SuccessWithCallToolRequestParams {
             status: String,
             value: CallToolRequestParams,
-        },
-        SuccessWithToolCallValueArguments {
-            status: String,
-            value: ToolCallWithValueArguments,
         },
         Error {
             status: String,
@@ -122,16 +83,6 @@ where
         ResultFormat::SuccessWithCallToolRequestParams { status, value } => {
             if status == "success" {
                 Ok(Ok(value))
-            } else {
-                Err(serde::de::Error::custom(format!(
-                    "Expected status 'success', got '{}'",
-                    status
-                )))
-            }
-        }
-        ResultFormat::SuccessWithToolCallValueArguments { status, value } => {
-            if status == "success" {
-                Ok(Ok(value.into_call_tool_request_param()))
             } else {
                 Err(serde::de::Error::custom(format!(
                     "Expected status 'success', got '{}'",
@@ -155,7 +106,7 @@ where
 pub mod call_tool_result {
     use super::*;
     use crate::conversation::message::sanitize_tool_result_in_place;
-    use rmcp::model::{CallToolResult, ContentBlock};
+    use rmcp::model::CallToolResult;
 
     pub fn serialize<S>(
         value: &ToolResult<CallToolResult>,
@@ -178,10 +129,6 @@ pub mod call_tool_result {
                 status: String,
                 value: CallToolResult,
             },
-            SuccessWithContentVec {
-                status: String,
-                value: Vec<ContentBlock>,
-            },
             Error {
                 status: String,
                 #[serde(flatten)]
@@ -195,16 +142,6 @@ pub mod call_tool_result {
             ResultFormat::SuccessWithCallToolResult { status, value } => {
                 if status == "success" {
                     Ok(value)
-                } else {
-                    return Err(serde::de::Error::custom(format!(
-                        "Expected status 'success', got '{}'",
-                        status
-                    )));
-                }
-            }
-            ResultFormat::SuccessWithContentVec { status, value } => {
-                if status == "success" {
-                    Ok(CallToolResult::success(value))
                 } else {
                     return Err(serde::de::Error::custom(format!(
                         "Expected status 'success', got '{}'",

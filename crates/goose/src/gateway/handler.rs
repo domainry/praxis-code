@@ -38,6 +38,35 @@ fn resolve_gateway_max_turns(gateway_override: Option<u32>, global_max_turns: Op
         .unwrap_or(DEFAULT_GATEWAY_MAX_TURNS)
 }
 
+fn configured_gateway_max_turns(config: &Config) -> anyhow::Result<u32> {
+    let gateway_override = config
+        .get_optional_param::<u32>("GOOSE_GATEWAY_MAX_TURNS")
+        .map_err(|_| anyhow::anyhow!("Gateway turn limit configuration is invalid"))?;
+    let global_max_turns = config
+        .get_optional_param::<u32>("GOOSE_MAX_TURNS")
+        .map_err(|_| anyhow::anyhow!("Gateway turn limit configuration is invalid"))?;
+    let max_turns = resolve_gateway_max_turns(gateway_override, global_max_turns);
+    anyhow::ensure!(
+        max_turns > 0,
+        "Gateway turn limit must be greater than zero"
+    );
+    Ok(max_turns)
+}
+
+fn configured_gateway_provider(
+    config: &Config,
+) -> anyhow::Result<(String, oi_kit_providers::model::ModelConfig)> {
+    let provider = config
+        .get_goose_provider()
+        .map_err(|_| anyhow::anyhow!("Gateway provider configuration is invalid"))?;
+    let model = config
+        .get_goose_model()
+        .map_err(|_| anyhow::anyhow!("Gateway model configuration is invalid"))?;
+    let model_config = crate::model_config::model_config_from_user_config(&provider, &model)
+        .map_err(|_| anyhow::anyhow!("Gateway model configuration is invalid"))?;
+    Ok((provider, model_config))
+}
+
 struct PendingConfirmation {
     services: Arc<StateMachineServices>,
     session_id: String,
@@ -93,11 +122,12 @@ impl GatewayHandler {
                 cancel_token,
             } = pending;
             for request_id in request_ids {
-                if let Err(error) = services
+                if services
                     .submit_tool_confirmation(&session_id, &request_id, Permission::DenyOnce)
                     .await
+                    .is_err()
                 {
-                    tracing::error!(%error, %request_id, "failed to deny pending gateway confirmation");
+                    tracing::error!("Failed to deny pending gateway confirmation");
                     cancel_token.cancel();
                 }
             }
@@ -125,11 +155,7 @@ impl GatewayHandler {
 
     pub async fn handle_message(&self, message: IncomingMessage) -> anyhow::Result<()> {
         if !is_user_allowed(&self.allowed_user_ids, &message.user) {
-            tracing::info!(
-                platform = %message.user.platform,
-                user_id = %message.user.user_id,
-                "gateway allowlist denied unlisted user"
-            );
+            tracing::info!("Gateway allowlist denied unlisted user");
             return Ok(());
         }
 
@@ -216,9 +242,7 @@ impl GatewayHandler {
         let text = message.text.trim().to_lowercase();
         let permission = match text.as_str() {
             "approve" | "yes" | "y" => Some(Permission::AllowOnce),
-            "approve always" => Some(Permission::AlwaysAllow),
             "deny" | "no" | "n" => Some(Permission::DenyOnce),
-            "deny always" => Some(Permission::AlwaysDeny),
             _ => None,
         };
 
@@ -227,8 +251,7 @@ impl GatewayHandler {
                 .send_message(
                     &message.user,
                     OutgoingMessage::Text {
-                        body: "Please reply with: approve, approve always, deny, or deny always."
-                            .into(),
+                        body: "Please reply with: approve or deny.".into(),
                     },
                 )
                 .await?;
@@ -311,44 +334,38 @@ impl GatewayHandler {
         );
 
         let config = Config::global();
+        let mode = config
+            .resolve_goose_mode()
+            .map_err(|_| anyhow::anyhow!("Goose mode configuration is invalid"))?;
+        let (provider, model_config) = configured_gateway_provider(config)?;
         let session = self
             .services
             .session_manager
-            .create_session(
-                working_dir,
-                session_name,
-                SessionType::Gateway,
-                config.get_goose_mode().unwrap_or_default(),
-            )
+            .create_session(working_dir, session_name, SessionType::Gateway, mode)
             .await?;
 
         let manager = &self.services.session_manager;
 
         // Store the current provider and model config on the session so the agent
         // can be restored after LRU eviction, matching the start_agent flow.
-        let mut update = manager.update(&session.id);
-        let provider = config.get_goose_provider().ok();
-        if let Some(ref provider) = provider {
-            update = update.provider_name(provider);
-        }
-        if let (Some(ref provider), Ok(model_name)) = (&provider, config.get_goose_model()) {
-            if let Ok(model_config) =
-                crate::model_config::model_config_from_user_config(provider, &model_name)
-            {
-                update = update.model_config(model_config);
-            }
-        }
+        let update = manager
+            .update(&session.id)
+            .provider_name(&provider)
+            .model_config(model_config);
 
-        let mut extensions = get_enabled_extensions();
+        let mut extensions = get_enabled_extensions()?;
         extensions.extend(crate::plugins::mcp_servers::enabled_plugin_mcp_servers(
+            config,
             Some(&session.working_dir),
-        ));
+        )?);
         update.apply().await?;
-        if let Err(e) = manager
+        if manager
             .update_enabled_extensions(&session.id, |selected| *selected = extensions)
             .await
+            .is_err()
         {
-            tracing::warn!(error = %e, "failed to initialize gateway session extensions");
+            let _ = manager.delete_session(&session.id).await;
+            anyhow::bail!("Failed to initialize gateway session extensions");
         }
 
         let now = chrono::Utc::now().timestamp();
@@ -382,22 +399,25 @@ impl GatewayHandler {
         let manager = &self.services.session_manager;
 
         // --- current global config ---
-        let current_provider = config.get_goose_provider().ok();
-        let current_model_name = config.get_goose_model().ok();
-        let mut current_extensions = get_enabled_extensions();
+        let (current_provider, current_model_config) = configured_gateway_provider(config)?;
+        let current_model_name = current_model_config.model_name.as_str();
+        let mut current_extensions = get_enabled_extensions()?;
         current_extensions.extend(crate::plugins::mcp_servers::enabled_plugin_mcp_servers(
+            config,
             Some(&session.working_dir),
-        ));
-        let current_mode = config.get_goose_mode().unwrap_or_default();
+        )?);
+        let current_mode = config
+            .resolve_goose_mode()
+            .map_err(|_| anyhow::anyhow!("Goose mode configuration is invalid"))?;
 
         // --- what the session has ---
         let session_extensions: Vec<ExtensionConfig> =
-            EnabledExtensionsState::from_extension_data(&session.extension_data)
+            EnabledExtensionsState::from_extension_data(&session.extension_data)?
                 .map(|s| s.extensions)
-                .unwrap_or_default();
+                .ok_or_else(|| anyhow::anyhow!("Gateway session extensions are invalid"))?;
 
-        let provider_changed = current_provider.as_deref() != session.provider_name.as_deref();
-        let model_changed = current_model_name.as_deref()
+        let provider_changed = Some(current_provider.as_str()) != session.provider_name.as_deref();
+        let model_changed = Some(current_model_name)
             != session.model_config.as_ref().map(|m| m.model_name.as_str());
         let extensions_changed = current_extensions != session_extensions;
         let mode_changed = current_mode != session.goose_mode;
@@ -407,7 +427,6 @@ impl GatewayHandler {
         }
 
         tracing::info!(
-            session_id = %session.id,
             provider_changed,
             model_changed,
             extensions_changed,
@@ -417,16 +436,10 @@ impl GatewayHandler {
 
         let mut update = manager.update(&session.id);
 
-        if let Some(ref provider) = current_provider {
-            update = update.provider_name(provider);
-        }
-        if let (Some(ref provider), Some(ref model_name)) = (&current_provider, &current_model_name)
-        {
-            if let Ok(model_config) =
-                crate::model_config::model_config_from_user_config(provider, model_name)
-            {
-                update = update.model_config(model_config);
-            }
+        if provider_changed || model_changed {
+            update = update
+                .provider_name(&current_provider)
+                .model_config(current_model_config);
         }
 
         if mode_changed {
@@ -435,15 +448,11 @@ impl GatewayHandler {
 
         update.apply().await?;
         if extensions_changed {
-            match manager
+            manager
                 .update_enabled_extensions(&session.id, |selected| *selected = current_extensions)
                 .await
-            {
-                Ok(_) => self.services.providers.release(&session.id),
-                Err(e) => {
-                    tracing::warn!(error = %e, "failed to update gateway session extensions");
-                }
-            }
+                .map_err(|_| anyhow::anyhow!("Failed to update gateway session extensions"))?;
+            self.services.providers.release(&session.id);
         }
         Ok(())
     }
@@ -476,12 +485,16 @@ impl GatewayHandler {
             .await?;
 
         // Ensure provider is configured (handles first use and LRU eviction).
-        if let Err(e) = services.restore_provider_from_session(&session).await {
+        if services
+            .restore_provider_from_session(&session)
+            .await
+            .is_err()
+        {
             self.gateway
                 .send_message(
                     &message.user,
                     OutgoingMessage::Text {
-                        body: format!("⚠️ Failed to configure provider: {e}"),
+                        body: "⚠️ Failed to configure the coding provider".to_string(),
                     },
                 )
                 .await?;
@@ -500,11 +513,7 @@ impl GatewayHandler {
         // Honors `GOOSE_GATEWAY_MAX_TURNS` (gateway-specific override) and
         // `GOOSE_MAX_TURNS` (global), falling back to a conservative default
         // so the limit is configurable without editing the source.
-        let config = Config::global();
-        let max_turns = resolve_gateway_max_turns(
-            config.get_param::<u32>("GOOSE_GATEWAY_MAX_TURNS").ok(),
-            config.get_param::<u32>("GOOSE_MAX_TURNS").ok(),
-        );
+        let max_turns = configured_gateway_max_turns(Config::global())?;
 
         let session_config = SessionConfig {
             id: session_id.to_string(),
@@ -517,12 +526,12 @@ impl GatewayHandler {
             .await
         {
             Ok(s) => s,
-            Err(e) => {
+            Err(_) => {
                 self.gateway
                     .send_message(
                         &message.user,
                         OutgoingMessage::Text {
-                            body: format!("⚠️ Failed to start agent: {e}"),
+                            body: "⚠️ Failed to start the coding agent".to_string(),
                         },
                     )
                     .await?;
@@ -544,11 +553,12 @@ impl GatewayHandler {
                     tokio::select! {
                         _ = cancel.cancelled() => break,
                         _ = interval.tick() => {
-                            if let Err(e) = typing_gateway
+                            if typing_gateway
                                 .send_message(&typing_user, OutgoingMessage::Typing)
                                 .await
+                                .is_err()
                             {
-                                tracing::debug!(error = %e, "failed to re-send typing indicator");
+                                tracing::debug!("Failed to re-send typing indicator");
                                 break;
                             }
                         }
@@ -571,7 +581,6 @@ impl GatewayHandler {
             match event {
                 Ok(AgentEvent::Message(ref msg)) => {
                     tracing::debug!(
-                        session_id,
                         role = ?msg.role,
                         content_items = msg.content.len(),
                         "gateway stream: message event #{event_count}"
@@ -585,7 +594,8 @@ impl GatewayHandler {
                                     }
                                 }
                                 MessageContent::Error(error) => {
-                                    pending_text.push_str(&error.message);
+                                    let _ = error;
+                                    pending_text.push_str("Coding Agent request failed");
                                 }
                                 MessageContent::ToolRequest(req) => {
                                     // Flush any accumulated text before
@@ -604,11 +614,8 @@ impl GatewayHandler {
                                         sent_any = true;
                                     }
                                     if let Ok(call) = &req.tool_call {
-                                        tracing::debug!(
-                                            session_id,
-                                            tool = %call.name,
-                                            "gateway stream: tool request"
-                                        );
+                                        let _ = call;
+                                        tracing::debug!("Gateway stream received tool request");
                                         let _ = self
                                             .gateway
                                             .send_message(&message.user, OutgoingMessage::Typing)
@@ -617,8 +624,6 @@ impl GatewayHandler {
                                 }
                                 MessageContent::ToolResponse(resp) => {
                                     tracing::debug!(
-                                        session_id,
-                                        id = %resp.id,
                                         success = resp.tool_result.is_ok(),
                                         "gateway stream: tool response"
                                     );
@@ -627,8 +632,8 @@ impl GatewayHandler {
                                     if let ActionRequiredData::ToolConfirmation {
                                         id,
                                         tool_name,
-                                        arguments,
-                                        prompt,
+                                        arguments: _,
+                                        prompt: _,
                                     } = &action_required.data
                                     {
                                         // Flush pending text so the user sees context first.
@@ -644,20 +649,10 @@ impl GatewayHandler {
                                                 .await;
                                         }
 
-                                        let args_display = serde_json::to_string_pretty(arguments)
-                                            .unwrap_or_default();
-                                        let mut approval_text = format!(
-                                            "🔐 Approval required\n\nTool: {tool_name}\nArguments:\n{args_display}"
-                                        );
-                                        if let Some(p) = prompt {
-                                            approval_text.push_str(&format!("\n\n{p}"));
-                                        }
-                                        approval_text.push_str(
-                                            "\n\nReply with:\n\
-                                             • approve — allow once\n\
-                                             • approve always — always allow\n\
-                                             • deny — deny once\n\
-                                             • deny always — always deny",
+                                        let approval_text = format!(
+                                            "🔐 Approval required\n\nTool: {tool_name}\n\
+                                             Tool arguments are hidden on external gateways.\n\n\
+                                             Reply with approve to allow once or deny to deny once."
                                         );
 
                                         self.pending_confirmations
@@ -684,11 +679,9 @@ impl GatewayHandler {
                                             )
                                             .await;
 
-                                        if let Err(e) = send_result {
+                                        if send_result.is_err() {
                                             tracing::error!(
-                                                session_id,
-                                                error = %e,
-                                                "failed to deliver tool approval prompt; denying tool call"
+                                                "Failed to deliver tool approval prompt; denying tool call"
                                             );
                                             let mut pending =
                                                 self.pending_confirmations.lock().await;
@@ -704,19 +697,17 @@ impl GatewayHandler {
                                                 pending.remove(&message.user);
                                             }
                                             drop(pending);
-                                            if let Err(error) = services
+                                            if services
                                                 .submit_tool_confirmation(
                                                     session_id,
                                                     id,
                                                     Permission::DenyOnce,
                                                 )
                                                 .await
+                                                .is_err()
                                             {
                                                 tracing::error!(
-                                                    session_id,
-                                                    request_id = %id,
-                                                    %error,
-                                                    "failed to deny undeliverable tool approval"
+                                                    "Failed to deny undeliverable tool approval"
                                                 );
                                                 cancel.cancel();
                                                 self.pending_confirmations
@@ -738,19 +729,13 @@ impl GatewayHandler {
                 Ok(AgentEvent::Usage(_)) => {}
                 Ok(AgentEvent::MessageUsage { .. }) => {}
                 Ok(AgentEvent::McpNotification(_)) => {
-                    tracing::debug!(
-                        session_id,
-                        "gateway stream: mcp notification #{event_count}"
-                    );
+                    tracing::debug!("Gateway stream received MCP notification");
                 }
                 Ok(AgentEvent::HistoryReplaced(_)) => {
-                    tracing::debug!(
-                        session_id,
-                        "gateway stream: history replaced #{event_count}"
-                    );
+                    tracing::debug!("Gateway stream history was replaced");
                 }
-                Err(e) => {
-                    tracing::error!(session_id, error = %e, "gateway stream: error at event #{event_count}");
+                Err(_) => {
+                    tracing::error!("Gateway stream failed");
                     // Stop typing indicator before sending error.
                     typing_cancel.cancel();
                     let _ = typing_handle.await;
@@ -758,7 +743,7 @@ impl GatewayHandler {
                         .send_message(
                             &message.user,
                             OutgoingMessage::Text {
-                                body: format!("⚠️ Agent error: {e}"),
+                                body: "⚠️ Coding Agent request failed".to_string(),
                             },
                         )
                         .await?;
@@ -772,7 +757,6 @@ impl GatewayHandler {
         let _ = typing_handle.await;
 
         tracing::debug!(
-            session_id,
             event_count,
             pending_text_len = pending_text.len(),
             sent_any,

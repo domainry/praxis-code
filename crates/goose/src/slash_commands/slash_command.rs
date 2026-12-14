@@ -203,16 +203,9 @@ mod tests {
     fn skill_runs_regardless_of_case() {
         let tmp = TempDir::new().unwrap();
         write_skill(tmp.path(), "precedence-skill");
-        write_skill(tmp.path(), "Résumé-Écrire");
         let _guard = env_lock::lock_env([("SLASH_COMMANDS", Some("[]"))]);
 
-        for command in [
-            "precedence-skill",
-            "PRECEDENCE-SKILL",
-            "Résumé-Écrire",
-            "résumé-écrire",
-            "RÉSUMÉ-ÉCRIRE",
-        ] {
+        for command in ["precedence-skill", "PRECEDENCE-SKILL", "Precedence-Skill"] {
             assert!(runs_as_skill(command, tmp.path()), "{command}");
         }
         assert!(!runs_as_skill("precedence-missing", tmp.path()));

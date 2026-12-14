@@ -1,12 +1,14 @@
 use crate::config::paths::Paths;
-use crate::providers::private_file::write_private_file;
+use crate::providers::oauth_transport::{
+    client_for_endpoints, parse_bounded_json, validate_endpoint, validate_oauth_credential,
+};
+use crate::providers::private_file::{read_private_credential_file, write_private_file};
 use crate::utils::bytes_to_hex;
 use anyhow::Result;
 use axum::{extract::Query, response::Html, routing::get, Router};
 use base64::Engine;
 use chrono::{DateTime, Utc};
 use once_cell::sync::Lazy;
-use reqwest::{redirect::Policy, Client};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::Digest;
@@ -21,7 +23,7 @@ use std::{
     },
 };
 use tokio::sync::{oneshot, Mutex as TokioMutex};
-use url::{Host, Url};
+use url::Url;
 
 /// Serializes OAuth token reads, refreshes and saves. It holds the `FORCED_REFRESHES` generation
 /// each token cache was last read or refreshed at.
@@ -34,63 +36,11 @@ static FORCED_REFRESHES: AtomicU64 = AtomicU64::new(0);
 // `expires_at` is computed from when the token response arrived, which is later than when the
 // server issued the token, so refresh early rather than send a token the server already rejects.
 const TOKEN_EXPIRY_MARGIN: chrono::TimeDelta = chrono::TimeDelta::minutes(5);
+const TOKEN_CACHE_VERSION: u32 = 1;
 
-// Token requests run while `OAUTH_MUTEX` is held, and every provider request waits on that lock.
-// Without a limit, one stalled OIDC or token request blocks every model call in the process.
-const OAUTH_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
-const OAUTH_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-
-#[derive(Clone, Copy)]
-enum EndpointTransport {
-    Https,
-    LoopbackHttp,
-}
-
-fn endpoint_transport(url: &Url) -> Result<EndpointTransport> {
-    if url.scheme() == "https" {
-        return Ok(EndpointTransport::Https);
-    }
-
-    let is_loopback = match url.host() {
-        Some(Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
-        Some(Host::Ipv4(address)) => address.is_loopback(),
-        Some(Host::Ipv6(address)) => address.is_loopback(),
-        None => false,
-    };
-
-    if url.scheme() == "http" && is_loopback {
-        Ok(EndpointTransport::LoopbackHttp)
-    } else {
-        anyhow::bail!("OAuth endpoint must use HTTPS unless it targets loopback")
-    }
-}
-
-fn secure_client_for_endpoint(endpoint: &Url) -> Result<Client> {
-    let builder = Client::builder()
-        .connect_timeout(OAUTH_CONNECT_TIMEOUT)
-        .timeout(OAUTH_REQUEST_TIMEOUT);
-    match endpoint_transport(endpoint)? {
-        EndpointTransport::Https => Ok(builder.https_only(true).build()?),
-        EndpointTransport::LoopbackHttp => Ok(builder
-            .no_proxy()
-            .redirect(Policy::custom(|attempt| {
-                if attempt.previous().len() >= 10 {
-                    return attempt.error("too many redirects");
-                }
-
-                if endpoint_transport(attempt.url()).is_ok() {
-                    attempt.follow()
-                } else {
-                    attempt.error("redirect violates the OAuth endpoint transport policy")
-                }
-            }))
-            .build()?),
-    }
-}
-
-fn secure_endpoint(raw_endpoint: &str) -> Result<(Url, Client)> {
-    let endpoint = Url::parse(raw_endpoint)?;
-    let client = secure_client_for_endpoint(&endpoint)?;
+fn secure_endpoint(raw_endpoint: &str) -> Result<(Url, reqwest::Client)> {
+    let endpoint = validate_endpoint(raw_endpoint)?;
+    let client = client_for_endpoints(&[raw_endpoint], None)?;
     Ok((endpoint, client))
 }
 
@@ -101,6 +51,7 @@ struct OidcEndpoints {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TokenData {
     /// The access token used to authenticate API requests
     access_token: String,
@@ -112,6 +63,13 @@ struct TokenData {
     /// When the access token expires (if known)
     /// Used to determine when a token needs to be refreshed
     expires_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredTokenData {
+    version: u32,
+    token: TokenData,
 }
 
 impl TokenData {
@@ -162,65 +120,83 @@ impl TokenCache {
         Self { cache_path }
     }
 
-    fn load_token(&self) -> Option<TokenData> {
-        if let Ok(contents) = fs::read_to_string(&self.cache_path) {
-            if let Ok(token_data) = serde_json::from_str::<TokenData>(&contents) {
-                // Only return tokens that have a refresh token
-                if token_data.refresh_token.is_some() {
-                    // If token is not expired, return it for immediate use
-                    if let Some(expires_at) = token_data.expires_at {
-                        if expires_at > Utc::now() {
-                            return Some(token_data);
-                        }
-                        // If token is expired but has refresh token, return it so we can refresh
-                        return Some(token_data);
-                    }
-                    // No expiration time but has refresh token, return it
-                    return Some(token_data);
-                }
-                // Token doesn't have a refresh token, ignore it to force a new OAuth flow
-            }
-        }
-        None
+    fn load_token(&self) -> Result<Option<TokenData>> {
+        let contents = match read_private_credential_file(&self.cache_path) {
+            Ok(contents) => contents,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(anyhow::anyhow!("OAuth token cache could not be loaded")),
+        };
+        let stored: StoredTokenData = serde_json::from_str(&contents)
+            .map_err(|_| anyhow::anyhow!("OAuth token cache could not be loaded"))?;
+        anyhow::ensure!(
+            stored.version == TOKEN_CACHE_VERSION,
+            "OAuth token cache version is unsupported"
+        );
+        anyhow::ensure!(
+            stored
+                .token
+                .refresh_token
+                .as_deref()
+                .is_some_and(|token| validate_oauth_credential(token).is_ok()),
+            "OAuth token cache is invalid"
+        );
+        anyhow::ensure!(
+            validate_oauth_credential(&stored.token.access_token).is_ok(),
+            "OAuth token cache is invalid"
+        );
+        Ok(Some(stored.token))
     }
 
     fn save_token(&self, token_data: &TokenData) -> Result<()> {
-        let contents = serde_json::to_string(token_data)?;
+        anyhow::ensure!(
+            validate_oauth_credential(&token_data.access_token).is_ok()
+                && token_data
+                    .refresh_token
+                    .as_deref()
+                    .is_some_and(|token| validate_oauth_credential(token).is_ok()),
+            "OAuth token response is invalid"
+        );
+        let contents = serde_json::to_string(&StoredTokenData {
+            version: TOKEN_CACHE_VERSION,
+            token: TokenData {
+                access_token: token_data.access_token.clone(),
+                refresh_token: token_data.refresh_token.clone(),
+                expires_at: token_data.expires_at,
+            },
+        })?;
         write_private_file(&self.cache_path, &contents)?;
         Ok(())
     }
 }
 
 async fn get_workspace_endpoints(host: &str) -> Result<OidcEndpoints> {
-    let base_url = Url::parse(host)?;
+    let base_url = validate_endpoint(host)?;
     let oidc_url = base_url
         .join("oidc/.well-known/oauth-authorization-server")
         .map_err(|error| anyhow::anyhow!("Invalid OIDC URL: {error}"))?;
 
-    let client = secure_client_for_endpoint(&oidc_url)?;
+    let oidc_url = validate_endpoint(oidc_url.as_str())?;
+    let client = client_for_endpoints(&[oidc_url.as_str()], None)?;
     let resp = client.get(oidc_url.clone()).send().await?;
-
-    if !resp.status().is_success() {
-        return Err(anyhow::anyhow!(
-            "Failed to get OIDC configuration from {}",
-            oidc_url
-        ));
-    }
-
-    let oidc_config: Value = resp.json().await?;
+    let (status, oidc_config) = parse_bounded_json::<Value>(resp).await?;
+    anyhow::ensure!(
+        status.is_success(),
+        "OIDC discovery request failed ({status})"
+    );
 
     let authorization_endpoint = oidc_config
         .get("authorization_endpoint")
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow::anyhow!("authorization_endpoint not found in OIDC configuration"))?
         .to_string();
+    validate_endpoint(&authorization_endpoint)?;
 
     let token_endpoint = oidc_config
         .get("token_endpoint")
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow::anyhow!("token_endpoint not found in OIDC configuration"))?
         .to_string();
-    secure_endpoint(&token_endpoint)?;
+    validate_endpoint(&token_endpoint)?;
 
     Ok(OidcEndpoints {
         authorization_endpoint,
@@ -354,15 +330,12 @@ impl OAuthFlow {
             .send()
             .await?;
 
-        if !resp.status().is_success() {
-            let err_text = resp.text().await?;
+        let (status, token_response) = parse_bounded_json::<Value>(resp).await?;
+        if !status.is_success() {
             return Err(anyhow::anyhow!(
-                "Failed to exchange code for token: {}",
-                err_text
+                "Failed to exchange code for token ({status})"
             ));
         }
-
-        let token_response: Value = resp.json().await?;
         self.extract_token_data(&token_response, None)
     }
 
@@ -383,12 +356,10 @@ impl OAuthFlow {
             .send()
             .await?;
 
-        if !resp.status().is_success() {
-            let err_text = resp.text().await?;
-            return Err(anyhow::anyhow!("Failed to refresh token: {}", err_text));
+        let (status, token_response) = parse_bounded_json::<Value>(resp).await?;
+        if !status.is_success() {
+            return Err(anyhow::anyhow!("Failed to refresh token ({status})"));
         }
-
-        let token_response: Value = resp.json().await?;
         self.extract_token_data(&token_response, Some(refresh_token))
     }
 
@@ -437,9 +408,8 @@ impl OAuthFlow {
 
         // If no port is specified (or port is explicitly 0), let the OS assign one
         // Otherwise, use the requested port
-        let env_port: Option<u16> = std::env::var("GOOSE_OAUTH_CALLBACK_PORT")
-            .ok()
-            .and_then(|p| p.parse().ok());
+        let env_port = crate::config::Config::global()
+            .get_optional_param::<u16>("GOOSE_OAUTH_CALLBACK_PORT")?;
         let bind_port = requested_port.or(env_port).unwrap_or(0);
         let addr = SocketAddr::from(([127, 0, 0, 1], bind_port));
         let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -537,7 +507,7 @@ async fn get_oauth_token_with_cache(
     force_refresh: bool,
 ) -> Result<String> {
     // Try cache first
-    if let Some(token) = token_cache.load_token() {
+    if let Some(token) = token_cache.load_token()? {
         // A token refreshed early, inside the expiry margin, still works if the refresh fails.
         let mut fallback_token = None;
         if force_refresh {
@@ -579,23 +549,20 @@ async fn get_oauth_token_with_cache(
                             // NOTE: Per OAuth 2.0 RFC 6749, the authorization server MAY issue
                             // a new refresh_token. We save the entire token response so that we
                             // capture all updated token data, even if no new refresh_token is returned.
-                            if let Err(e) = token_cache.save_token(&new_token) {
-                                tracing::warn!("Failed to save refreshed token: {}", e);
+                            if token_cache.save_token(&new_token).is_err() {
+                                tracing::warn!("Failed to save refreshed token");
                             }
                             tracing::info!("Successfully refreshed token");
                             return Ok(new_token.access_token);
                         }
-                        Err(e) => {
-                            tracing::warn!(
-                                "Failed to refresh token, will try new auth flow: {}",
-                                e
-                            );
+                        Err(_) => {
+                            tracing::warn!("Failed to refresh token; starting a new auth flow");
                             // Continue to new auth flow
                         }
                     }
                 }
-                Err(e) => {
-                    tracing::warn!("Failed to get endpoints for token refresh: {}", e);
+                Err(_) => {
+                    tracing::warn!("Failed to resolve token refresh endpoints");
                     // Continue to new auth flow
                 }
             }
@@ -674,7 +641,7 @@ mod tests {
 
         cache.save_token(&token_data)?;
 
-        let loaded_token = cache.load_token().unwrap();
+        let loaded_token = cache.load_token().unwrap().unwrap();
         assert_eq!(loaded_token.access_token, token_data.access_token);
         assert_eq!(loaded_token.refresh_token, token_data.refresh_token);
         assert!(loaded_token.expires_at.is_some());
@@ -688,7 +655,7 @@ mod tests {
 
         cache.save_token(&token_data_no_expiry)?;
 
-        let loaded_token = cache.load_token().unwrap();
+        let loaded_token = cache.load_token().unwrap().unwrap();
         assert_eq!(loaded_token.access_token, token_data_no_expiry.access_token);
         assert_eq!(
             loaded_token.refresh_token,
@@ -697,6 +664,28 @@ mod tests {
         assert!(loaded_token.expires_at.is_none());
 
         Ok(())
+    }
+
+    #[test]
+    fn token_cache_rejects_unversioned_or_header_unsafe_credentials() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache = TokenCache {
+            cache_path: directory.path().join("token.json"),
+        };
+
+        write_private_file(
+            &cache.cache_path,
+            r#"{"access_token":"access","refresh_token":"refresh","expires_at":null}"#,
+        )
+        .unwrap();
+        assert!(cache.load_token().is_err());
+
+        write_private_file(
+            &cache.cache_path,
+            r#"{"version":1,"token":{"access_token":"access\r\ninjected","refresh_token":"refresh","expires_at":null}}"#,
+        )
+        .unwrap();
+        assert!(cache.load_token().is_err());
     }
 
     #[cfg(unix)]

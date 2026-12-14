@@ -351,10 +351,10 @@ impl OAuthStepUpClient {
                 Some(challenge),
             )
             .await
-            .map_err(|e| {
+            .map_err(|_| {
                 crate::mcp::client::Error::McpError(ErrorData::new(
                     ErrorCode::INTERNAL_ERROR,
-                    format!("step-up authorization failed: {e}"),
+                    "step-up authorization failed",
                     None,
                 ))
             })?;
@@ -365,10 +365,10 @@ impl OAuthStepUpClient {
             params.ctx.clone(),
         )
         .await
-        .map_err(|e| {
+        .map_err(|_| {
             crate::mcp::client::Error::McpError(ErrorData::new(
                 ErrorCode::INTERNAL_ERROR,
-                format!("reconnect after step-up authorization failed: {e}"),
+                "reconnect after step-up authorization failed",
                 None,
             ))
         })?;

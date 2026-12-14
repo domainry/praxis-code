@@ -263,12 +263,12 @@ extensions:
 
 #### Extension environment variables
 
-Extensions can declare the names of required environment variables in `env_keys`. goose resolves these values when the extension starts, using an environment variable first and then goose secret storage (the system keyring, or `secrets.yaml` when the keyring is disabled).
+Extensions can declare the names of required environment variables in `env_keys`. goose resolves these values when the extension starts, using an environment variable first and then goose secret storage. Recipes cannot embed environment values or header credentials; they may persist only declared secret references.
 
 Recipe loading does not prompt for missing values. Configure them before starting the recipe; if a required value is unavailable, the extension reports an initialization error.
 
 :::info
-`env_keys` can include secrets such as API keys as well as non-secret configuration such as API endpoints.
+`env_keys` can include secrets such as API keys as well as non-secret configuration such as API endpoints. A custom HTTP header must be one exact declared reference whose secret contains the complete wire value. Credential-bearing command arguments are rejected because process arguments are externally visible; pass credentials through declared environment keys.
 :::
 
 ### Parameters

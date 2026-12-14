@@ -15,6 +15,7 @@ use rmcp::transport::auth::{
 use rmcp::transport::AuthorizationManager;
 use serde::Deserialize;
 use std::collections::BTreeSet;
+use std::fmt;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -29,12 +30,42 @@ const OAUTH_CALLBACK_TIMEOUT_ENV: &str = "GOOSE_OAUTH_CALLBACK_TIMEOUT_SECONDS";
 /// Pre-registered OAuth client supplied by a probe script, for servers whose
 /// authorization server supports neither Dynamic Client Registration nor
 /// Client ID Metadata Documents.
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OAuthFlowConfig {
     pub client_id: Option<String>,
     pub client_secret: Option<String>,
     pub client_metadata_url: Option<String>,
+}
+
+impl OAuthFlowConfig {
+    pub fn static_client(&self) -> Result<Option<StaticOAuthClientConfig>, anyhow::Error> {
+        let Some(client_id) = self.client_id.as_ref() else {
+            if self.client_secret.is_some() {
+                anyhow::bail!("OAuth clientSecret requires clientId");
+            }
+            return Ok(None);
+        };
+        Ok(Some(StaticOAuthClientConfig {
+            client_id: client_id.clone(),
+            client_secret: self.client_secret.clone(),
+            scopes: Vec::new(),
+        }))
+    }
+}
+
+impl fmt::Debug for OAuthFlowConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("OAuthFlowConfig")
+            .field("client_id", &self.client_id)
+            .field(
+                "client_secret",
+                &self.client_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("client_metadata_url", &self.client_metadata_url)
+            .finish()
+    }
 }
 
 #[derive(Clone)]
@@ -49,17 +80,19 @@ struct CallbackParams {
     iss: Option<String>,
 }
 
-fn resolve_oauth_callback_timeout(value: Option<&str>) -> Duration {
-    value
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .filter(|seconds| *seconds > 0)
-        .map(Duration::from_secs)
-        .unwrap_or_else(|| Duration::from_secs(DEFAULT_OAUTH_CALLBACK_TIMEOUT_SECS))
+fn resolve_oauth_callback_timeout(value: Option<u64>) -> Result<Duration, anyhow::Error> {
+    let seconds = value.unwrap_or(DEFAULT_OAUTH_CALLBACK_TIMEOUT_SECS);
+    anyhow::ensure!(
+        (1..=900).contains(&seconds),
+        "OAuth callback timeout is outside the supported range"
+    );
+    Ok(Duration::from_secs(seconds))
 }
 
-fn oauth_callback_timeout() -> Duration {
-    let timeout = std::env::var(OAUTH_CALLBACK_TIMEOUT_ENV).ok();
-    resolve_oauth_callback_timeout(timeout.as_deref())
+fn oauth_callback_timeout() -> Result<Duration, anyhow::Error> {
+    let timeout =
+        crate::config::Config::global().get_optional_param::<u64>(OAUTH_CALLBACK_TIMEOUT_ENV)?;
+    resolve_oauth_callback_timeout(timeout)
 }
 
 fn render_oauth_callback(name: &str) -> String {
@@ -72,22 +105,14 @@ fn render_oauth_callback(name: &str) -> String {
         .expect("failed to render OAuth callback")
 }
 
-fn announce_authorization_url(name: &str, authorization_url: &str) {
-    warn!(
-        "[OAuth:{}] If the browser did not open, authorize manually at: {}",
-        name, authorization_url
-    );
-    eprintln!(
-        "If the browser did not open, authorize {} at:\n  {}",
-        name, authorization_url
-    );
-}
-
 async fn complete_automatic_authorization(
     authorization_url: &str,
     redirect_uri: &str,
 ) -> Result<Option<String>, anyhow::Error> {
-    if std::env::var_os("GOOSE_OAUTH_AUTOMATIC_CALLBACK").is_none() {
+    let automatic_callback = crate::config::Config::global()
+        .get_optional_param::<bool>("GOOSE_OAUTH_AUTOMATIC_CALLBACK")?
+        .unwrap_or(false);
+    if !automatic_callback {
         return Ok(None);
     }
 
@@ -117,44 +142,22 @@ async fn complete_automatic_authorization(
 async fn wait_for_callback(
     callback_receiver: oneshot::Receiver<String>,
     timeout_duration: Duration,
-    name: &str,
-    authorization_url: &str,
 ) -> Result<String, anyhow::Error> {
     match tokio::time::timeout(timeout_duration, callback_receiver).await {
         Ok(Ok(callback_url)) => Ok(callback_url),
-        Ok(Err(e)) => Err(anyhow::anyhow!(
-            "OAuth authorization for {} ended before the callback was received: {}",
-            name,
-            e
+        Ok(Err(_)) => Err(anyhow::anyhow!(
+            "OAuth authorization ended before the callback was received"
         )),
-        Err(_) => {
-            let message = format!(
-                "OAuth authorization for {} timed out waiting for the local callback. \
-                 Start the OAuth flow again and open this URL manually if the browser does not open: {}",
-                name, authorization_url
-            );
-            warn!("[OAuth:{}] {}", name, message);
-            Err(anyhow::anyhow!(message))
-        }
+        Err(_) => Err(anyhow::anyhow!(
+            "OAuth authorization timed out waiting for the local callback"
+        )),
     }
 }
 
 pub use crate::agents::extension_runtime::StaticOAuthClientConfig;
 
-/// Pre-registered client supplied through the environment, used by tools that
-/// drive the flow without an extension config (`goose mcp-probe`, conformance
-/// driver).
-fn env_static_oauth_client() -> Option<StaticOAuthClientConfig> {
-    Some(StaticOAuthClientConfig {
-        client_id: std::env::var("GOOSE_MCP_OAUTH_CLIENT_ID").ok()?,
-        client_secret: std::env::var("GOOSE_MCP_OAUTH_CLIENT_SECRET").ok(),
-        scopes: Vec::new(),
-    })
-}
-
-fn client_metadata_url() -> String {
-    std::env::var("GOOSE_MCP_OAUTH_CLIENT_METADATA_URL")
-        .unwrap_or_else(|_| CLIENT_METADATA_URL.to_string())
+fn client_metadata_url(configured: Option<&str>) -> String {
+    configured.unwrap_or(CLIENT_METADATA_URL).to_string()
 }
 
 fn scope_set(scopes: &[String]) -> BTreeSet<&str> {
@@ -243,6 +246,7 @@ fn restore_omitted_scopes(
 fn build_authorization_request(
     redirect_uri: String,
     static_client: Option<&StaticOAuthClientConfig>,
+    configured_client_metadata_url: Option<&str>,
     challenge: Option<String>,
     mcp_server_url: &str,
     previously_granted_scopes: &[String],
@@ -259,7 +263,8 @@ fn build_authorization_request(
             }
         }
         None => {
-            request = request.with_client_metadata_url(client_metadata_url());
+            request = request
+                .with_client_metadata_url(client_metadata_url(configured_client_metadata_url));
         }
     }
 
@@ -292,7 +297,7 @@ fn build_authorization_request(
 
 pub async fn oauth_flow(
     mcp_server_url: &String,
-    name: &String,
+    name: &str,
     static_client: Option<&StaticOAuthClientConfig>,
 ) -> Result<AuthorizationManager, anyhow::Error> {
     oauth_flow_with_challenge(mcp_server_url, name, static_client, None).await
@@ -300,13 +305,21 @@ pub async fn oauth_flow(
 
 pub async fn oauth_flow_with_challenge(
     mcp_server_url: &String,
-    name: &String,
+    name: &str,
     static_client: Option<&StaticOAuthClientConfig>,
     challenge: Option<String>,
 ) -> Result<AuthorizationManager, anyhow::Error> {
-    let env_client = env_static_oauth_client();
-    let static_client = static_client.or(env_client.as_ref());
-    let credential_store = GooseCredentialStore::new(name.clone());
+    oauth_flow_with_config(mcp_server_url, name, static_client, None, challenge).await
+}
+
+pub async fn oauth_flow_with_config(
+    mcp_server_url: &String,
+    name: &str,
+    static_client: Option<&StaticOAuthClientConfig>,
+    configured_client_metadata_url: Option<&str>,
+    challenge: Option<String>,
+) -> Result<AuthorizationManager, anyhow::Error> {
+    let credential_store = GooseCredentialStore::new(name.to_owned());
     let mut auth_manager = AuthorizationManager::new(mcp_server_url).await?;
     auth_manager.set_credential_store(credential_store.clone());
 
@@ -383,17 +396,14 @@ pub async fn oauth_flow_with_challenge(
                     }
                     return Ok(auth_manager);
                 }
-                Err(e) => {
-                    warn!(
-                        "[OAuth:{}] Token refresh failed: {} - clearing stored credentials and falling back to browser auth",
-                        name, e
-                    );
+                Err(_) => {
+                    warn!("OAuth token refresh failed; starting browser authorization");
                 }
             }
         }
 
-        if let Err(e) = credential_store.clear().await {
-            warn!("[OAuth:{}] error clearing bad credentials: {}", name, e);
+        if credential_store.clear().await.is_err() {
+            warn!("Failed to clear rejected OAuth credentials");
         }
     }
 
@@ -425,15 +435,14 @@ pub async fn oauth_flow_with_challenge(
         .route("/oauth_callback", get(handler))
         .with_state(app_state);
 
-    let port = std::env::var("GOOSE_OAUTH_CALLBACK_PORT")
-        .ok()
-        .and_then(|p| p.parse().ok())
+    let port = crate::config::Config::global()
+        .get_optional_param::<u16>("GOOSE_OAUTH_CALLBACK_PORT")?
         .unwrap_or(0);
     let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port))).await?;
     let used_addr = listener.local_addr()?;
     let server_handle = tokio::spawn(async move {
-        if let Err(e) = axum::serve(listener, app).await {
-            eprintln!("Callback server error: {}", e);
+        if axum::serve(listener, app).await.is_err() {
+            eprintln!("OAuth callback server failed");
         }
     });
 
@@ -443,6 +452,7 @@ pub async fn oauth_flow_with_challenge(
         .start_authorization(build_authorization_request(
             redirect_uri.clone(),
             static_client,
+            configured_client_metadata_url,
             challenge,
             mcp_server_url,
             &previously_granted_scopes,
@@ -456,20 +466,10 @@ pub async fn oauth_flow_with_challenge(
         {
             Ok(callback_url)
         } else {
-            announce_authorization_url(name, authorization_url.as_str());
-            if let Err(e) = webbrowser::open(authorization_url.as_str()) {
-                warn!(
-                    "[OAuth:{}] Failed to open browser automatically: {}",
-                    name, e
-                );
+            if webbrowser::open(authorization_url.as_str()).is_err() {
+                warn!("OAuth browser launch failed");
             }
-            wait_for_callback(
-                callback_receiver,
-                oauth_callback_timeout(),
-                name,
-                authorization_url.as_str(),
-            )
-            .await
+            wait_for_callback(callback_receiver, oauth_callback_timeout()?).await
         }
     }
     .await;
@@ -510,25 +510,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resolve_oauth_callback_timeout_uses_default_for_missing_or_invalid_values() {
+    fn resolve_oauth_callback_timeout_uses_default_only_for_missing_value() {
         assert_eq!(
-            resolve_oauth_callback_timeout(None),
+            resolve_oauth_callback_timeout(None).unwrap(),
             Duration::from_secs(DEFAULT_OAUTH_CALLBACK_TIMEOUT_SECS)
         );
-        assert_eq!(
-            resolve_oauth_callback_timeout(Some("not-a-number")),
-            Duration::from_secs(DEFAULT_OAUTH_CALLBACK_TIMEOUT_SECS)
-        );
-        assert_eq!(
-            resolve_oauth_callback_timeout(Some("0")),
-            Duration::from_secs(DEFAULT_OAUTH_CALLBACK_TIMEOUT_SECS)
-        );
+        assert!(resolve_oauth_callback_timeout(Some(0)).is_err());
+        assert!(resolve_oauth_callback_timeout(Some(901)).is_err());
     }
 
     #[test]
     fn resolve_oauth_callback_timeout_uses_positive_values() {
         assert_eq!(
-            resolve_oauth_callback_timeout(Some("42")),
+            resolve_oauth_callback_timeout(Some(42)).unwrap(),
             Duration::from_secs(42)
         );
     }
@@ -557,14 +551,9 @@ mod tests {
         let expected = "http://callback/oauth_callback?code=auth-code&state=csrf-state";
         sender.send(expected.to_string()).unwrap();
 
-        let callback_url = wait_for_callback(
-            receiver,
-            Duration::from_secs(1),
-            "test-server",
-            "https://auth.example/authorize",
-        )
-        .await
-        .unwrap();
+        let callback_url = wait_for_callback(receiver, Duration::from_secs(1))
+            .await
+            .unwrap();
 
         assert_eq!(callback_url, expected);
     }
@@ -643,7 +632,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_grant_reauthorizes_once_only_when_scopes_are_missing() {
+    fn dynamic_grant_without_requested_scopes_uses_granted_scope_subset() {
         let static_client = StaticOAuthClientConfig {
             client_id: "registered-client".to_string(),
             client_secret: None,
@@ -712,6 +701,7 @@ mod tests {
             "http://127.0.0.1:1234/oauth_callback".to_string(),
             None,
             None,
+            None,
             "https://mcp.example",
             &[],
         );
@@ -726,6 +716,45 @@ mod tests {
     }
 
     #[test]
+    fn authorization_request_uses_in_memory_client_metadata_url() {
+        let request = build_authorization_request(
+            "http://127.0.0.1:1234/oauth_callback".to_string(),
+            None,
+            Some("https://client.example/metadata.json"),
+            None,
+            "https://mcp.example",
+            &[],
+        );
+
+        assert_eq!(
+            request.client_metadata_url.as_deref(),
+            Some("https://client.example/metadata.json")
+        );
+    }
+
+    #[test]
+    fn probe_oauth_config_keeps_secret_out_of_debug_and_requires_client_id() {
+        let secret = "MCP_OAUTH_SECRET_SENTINEL";
+        let invalid = OAuthFlowConfig {
+            client_id: None,
+            client_secret: Some(secret.to_string()),
+            client_metadata_url: None,
+        };
+        assert!(invalid.static_client().is_err());
+        assert!(!format!("{invalid:?}").contains(secret));
+
+        let valid = OAuthFlowConfig {
+            client_id: Some("probe-client".to_string()),
+            client_secret: Some(secret.to_string()),
+            client_metadata_url: None,
+        };
+        let client = valid.static_client().unwrap().unwrap();
+        assert_eq!(client.client_id, "probe-client");
+        assert_eq!(client.client_secret.as_deref(), Some(secret));
+        assert!(!format!("{valid:?}").contains(secret));
+    }
+
+    #[test]
     fn authorization_request_prefers_static_client_over_client_metadata_url() {
         let static_client = StaticOAuthClientConfig {
             client_id: "registered-client".to_string(),
@@ -736,6 +765,7 @@ mod tests {
         let request = build_authorization_request(
             "http://127.0.0.1:1234/oauth_callback".to_string(),
             Some(&static_client),
+            None,
             None,
             "https://mcp.example",
             &[],
@@ -759,6 +789,7 @@ mod tests {
             "http://127.0.0.1:1234/oauth_callback".to_string(),
             Some(&static_client),
             None,
+            None,
             "https://mcp.example",
             &[],
         );
@@ -773,6 +804,7 @@ mod tests {
     fn challenge_request_asks_for_the_union_of_granted_and_challenged_scopes() {
         let request = build_authorization_request(
             "http://127.0.0.1:1234/oauth_callback".to_string(),
+            None,
             None,
             Some(
                 r#"Bearer error="insufficient_scope", scope="scope.write scope.admin""#.to_string(),
@@ -799,6 +831,7 @@ mod tests {
         let request = build_authorization_request(
             "http://127.0.0.1:1234/oauth_callback".to_string(),
             Some(&static_client),
+            None,
             Some(r#"Bearer error="insufficient_scope", scope="scope.write""#.to_string()),
             "https://mcp.example",
             &[],
@@ -847,21 +880,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wait_for_callback_times_out_with_authorization_url() {
+    async fn wait_for_callback_timeout_does_not_expose_authorization_context() {
         let (_sender, receiver) = oneshot::channel();
 
-        let error = wait_for_callback(
-            receiver,
-            Duration::from_millis(1),
-            "test-server",
-            "https://auth.example/authorize",
-        )
-        .await
-        .unwrap_err();
+        let error = wait_for_callback(receiver, Duration::from_millis(1))
+            .await
+            .unwrap_err();
         let message = error.to_string();
 
-        assert!(message.contains("test-server"));
         assert!(message.contains("timed out"));
-        assert!(message.contains("https://auth.example/authorize"));
+        assert!(!message.contains("test-server"));
+        assert!(!message.contains("https://auth.example/authorize"));
     }
 }

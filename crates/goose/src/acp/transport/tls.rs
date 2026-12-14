@@ -1,5 +1,6 @@
 use crate::config::paths::Paths;
-use anyhow::{bail, Result};
+use crate::providers::private_file::write_private_file;
+use anyhow::{bail, Context, Result};
 use rcgen::{CertificateParams, DnType, KeyPair, SanType};
 use std::path::Path;
 
@@ -89,64 +90,67 @@ fn tls_cache_dir() -> std::path::PathBuf {
     Paths::config_dir().join("tls")
 }
 
-fn write_private_key(path: &std::path::Path, contents: &[u8]) {
+async fn load_cached_tls() -> Result<Option<TlsSetup>> {
+    let dir = tls_cache_dir();
+    let cert_path = dir.join("server.pem");
+    let key_path = dir.join("server.key");
+    let cert_exists = cert_path.try_exists()?;
+    let key_exists = key_path.try_exists()?;
+    match (cert_exists, key_exists) {
+        (false, false) => return Ok(None),
+        (true, true) => {}
+        _ => bail!("TLS cache is incomplete; remove both cached TLS files before retrying"),
+    }
+
     #[cfg(unix)]
     {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-
-        let result = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path);
-        if let Ok(mut file) = result {
-            let _ = file.write_all(contents);
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&key_path)?.permissions().mode();
+        if mode & 0o077 != 0 {
+            bail!("TLS private key permissions are too broad");
         }
     }
 
-    #[cfg(not(unix))]
-    {
-        let _ = std::fs::write(path, contents);
+    let cert_pem = std::fs::read(&cert_path).context("Failed to read cached TLS certificate")?;
+    let key_pem = std::fs::read(&key_path).context("Failed to read cached TLS private key")?;
+    if cert_pem.len() > 1024 * 1024 || key_pem.len() > 1024 * 1024 {
+        bail!("Cached TLS material exceeds the size limit");
     }
-}
 
-async fn load_cached_tls() -> Option<TlsSetup> {
-    let dir = tls_cache_dir();
-    let cert_pem = std::fs::read(dir.join("server.pem")).ok()?;
-    let key_pem = std::fs::read(dir.join("server.key")).ok()?;
-
-    let der = pem::parse(&cert_pem).ok()?.into_contents();
+    let der = pem::parse(&cert_pem)
+        .context("Cached TLS certificate is invalid")?
+        .into_contents();
     let fingerprint = sha256_fingerprint(&der);
 
     #[cfg(feature = "rustls-tls")]
     let config = axum_server::tls_rustls::RustlsConfig::from_pem(cert_pem, key_pem)
         .await
-        .ok()?;
+        .context("Cached TLS certificate and key are invalid")?;
     #[cfg(feature = "native-tls")]
-    let config = axum_server::tls_openssl::OpenSSLConfig::from_pem(&cert_pem, &key_pem).ok()?;
+    let config = axum_server::tls_openssl::OpenSSLConfig::from_pem(&cert_pem, &key_pem)
+        .context("Cached TLS certificate and key are invalid")?;
 
-    Some(TlsSetup {
+    Ok(Some(TlsSetup {
         config,
         fingerprint,
-    })
+    }))
 }
 
-fn try_save_tls_to_cache(cert_pem: &str, key_pem: &str) {
+fn save_tls_to_cache(cert_pem: &str, key_pem: &str) -> Result<()> {
     let dir = tls_cache_dir();
-    if std::fs::create_dir_all(&dir).is_err() {
-        return;
-    }
-    let _ = std::fs::write(dir.join("server.pem"), cert_pem);
-    write_private_key(&dir.join("server.key"), key_pem.as_bytes());
+    std::fs::create_dir_all(&dir).context("Failed to create TLS cache directory")?;
+    write_private_file(&dir.join("server.pem"), cert_pem)
+        .context("Failed to save TLS certificate")?;
+    write_private_file(&dir.join("server.key"), key_pem)
+        .context("Failed to save TLS private key")?;
+    Ok(())
 }
 
 pub async fn self_signed_config() -> Result<TlsSetup> {
     #[cfg(feature = "rustls-tls")]
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
-    if let Some(cached) = load_cached_tls().await {
+    if let Some(cached) = load_cached_tls().await? {
         println!("GOOSED_CERT_FINGERPRINT={}", cached.fingerprint);
         return Ok(cached);
     }
@@ -159,7 +163,7 @@ pub async fn self_signed_config() -> Result<TlsSetup> {
     let cert_pem = cert.pem();
     let key_pem = key_pair.serialize_pem();
 
-    try_save_tls_to_cache(&cert_pem, &key_pem);
+    save_tls_to_cache(&cert_pem, &key_pem)?;
 
     #[cfg(feature = "rustls-tls")]
     let config = axum_server::tls_rustls::RustlsConfig::from_pem(

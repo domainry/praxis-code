@@ -133,29 +133,17 @@ fn attach_operation_logs(message: &mut Message, logs: &mut Vec<String>) {
     }
 }
 
-pub fn chat_span(
-    provider: &dyn Provider,
-    model_config: &ModelConfig,
-    session_id: &str,
-    purpose: &'static str,
-) -> tracing::Span {
+pub fn chat_span(model_config: &ModelConfig, purpose: &'static str) -> tracing::Span {
     let span = tracing::info_span!(
         target: "goose::state_machine",
         "chat",
         "gen_ai.operation.name" = "chat",
-        "gen_ai.provider.name" = %provider.get_name(),
-        "gen_ai.request.model" = %model_config.model_name,
         "gen_ai.request.temperature" = tracing::field::Empty,
         "gen_ai.request.max_tokens" = tracing::field::Empty,
-        "gen_ai.response.model" = tracing::field::Empty,
-        "gen_ai.response.finish_reasons" = tracing::field::Empty,
-        "gen_ai.response.id" = tracing::field::Empty,
-        "gen_ai.request.id" = tracing::field::Empty,
         "gen_ai.usage.input_tokens" = tracing::field::Empty,
         "gen_ai.usage.output_tokens" = tracing::field::Empty,
         "goose.chat.purpose" = purpose,
         "error.type" = tracing::field::Empty,
-        session.id = %session_id,
     );
     record_request_params(&span, model_config);
     span
@@ -200,7 +188,6 @@ fn record_request_params(span: &tracing::Span, model_config: &ModelConfig) {
 }
 
 pub fn record_chat_usage(span: &tracing::Span, usage: &ProviderUsage) {
-    span.record("gen_ai.response.model", usage.model.as_str());
     if let Some(tokens) = usage.usage.input_tokens {
         span.record("gen_ai.usage.input_tokens", tokens);
     }
@@ -212,16 +199,6 @@ pub fn record_chat_usage(span: &tracing::Span, usage: &ProviderUsage) {
     }
     if let Some(tokens) = usage.usage.cache_write_input_tokens {
         span.record("gen_ai.usage.cache_creation.input_tokens", tokens);
-    }
-    if let Some(reasons) = &usage.finish_reasons {
-        let reasons_json = serde_json::to_string(reasons).unwrap_or_default();
-        span.record("gen_ai.response.finish_reasons", reasons_json.as_str());
-    }
-    if let Some(id) = &usage.response_id {
-        span.record("gen_ai.response.id", id.as_str());
-    }
-    if let Some(id) = &usage.request_id {
-        span.record("gen_ai.request.id", id.as_str());
     }
 }
 
@@ -361,19 +338,13 @@ fn should_infer(conversation: &Conversation, turn: &[Message]) -> bool {
     ends_with_provider_turn(&messages_for_provider(conversation, turn, false))
 }
 
-fn inference_span(provider: &dyn Provider, model_config: &ModelConfig) -> tracing::Span {
+fn inference_span(model_config: &ModelConfig) -> tracing::Span {
     let span = tracing::info_span!(
         target: "goose::state_machine",
         "chat",
         "gen_ai.operation.name" = "chat",
-        "gen_ai.provider.name" = %provider.get_name(),
-        "gen_ai.request.model" = %model_config.model_name,
         "gen_ai.request.temperature" = tracing::field::Empty,
         "gen_ai.request.max_tokens" = tracing::field::Empty,
-        "gen_ai.response.model" = tracing::field::Empty,
-        "gen_ai.response.finish_reasons" = tracing::field::Empty,
-        "gen_ai.response.id" = tracing::field::Empty,
-        "gen_ai.request.id" = tracing::field::Empty,
         "gen_ai.usage.input_tokens" = tracing::field::Empty,
         "gen_ai.usage.output_tokens" = tracing::field::Empty,
         "error.type" = tracing::field::Empty,
@@ -442,7 +413,10 @@ impl<'a, S: MaybeSync, E: InferenceEffect> InferenceRunner<'a, S, E> {
             self.answer_unadvertised_tool_calls(tools, emit);
         }
         tracing::Span::current().record("error.type", err.telemetry_type());
-        tracing::error!("LLM provider error: {err}");
+        tracing::error!(
+            error_type = err.telemetry_type(),
+            "LLM provider request failed"
+        );
         let mut message = Message::from_provider_error(err);
         attach_operation_logs(&mut message, operation_logs);
         if hide_response {
@@ -516,7 +490,7 @@ impl<S: MachineSession, E: InferenceEffect> Inference<S, E> for InferenceRunner<
             .thinking_effort()
             .map(|effort| self.model_config.clone().with_thinking_effort(effort))
             .unwrap_or_else(|| self.model_config.clone());
-        let span = inference_span(self.provider.as_ref(), &model_config);
+        let span = inference_span(&model_config);
 
         async {
             let PreparedInferenceRequest {
@@ -536,12 +510,8 @@ impl<S: MachineSession, E: InferenceEffect> Inference<S, E> for InferenceRunner<
             let provider_name = self.provider.get_name();
             drop_foreign_signed_thinking(&mut messages_for_provider, provider_name);
             if let Some(session_id) = latest_provider_session_id(conversation, provider_name) {
-                if let Err(error) = self.provider.resume(session_id).await {
-                    tracing::warn!(
-                        provider = provider_name,
-                        %error,
-                        "Could not resume provider session; continuing with a handoff"
-                    );
+                if self.provider.resume(session_id).await.is_err() {
+                    tracing::warn!("Could not resume provider session; continuing with a handoff");
                 }
             }
 

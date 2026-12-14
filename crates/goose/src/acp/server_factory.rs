@@ -7,6 +7,7 @@ use crate::acp::server::{RuntimeApplication, RuntimeApplicationConfig};
 use crate::agents::GoosePlatform;
 use crate::agents::StateMachineServices;
 use crate::config::paths::Paths;
+use crate::providers::base::ProviderCreationContext;
 use crate::session::SessionManager;
 use crate::source_roots::SourceRoot;
 use anyhow::{ensure, Result};
@@ -25,6 +26,7 @@ pub struct AcpServerFactoryConfig {
     pub session_cwd: Option<std::path::PathBuf>,
     pub enable_scheduler: bool,
     pub message_admission: Option<Arc<dyn crate::message_admission::MessageAdmission>>,
+    pub provider_creation_context: ProviderCreationContext,
 }
 
 pub struct AcpServer {
@@ -94,16 +96,6 @@ impl AcpServer {
                 });
                 #[cfg(not(feature = "acp-http"))]
                 let session_manager = Arc::new(SessionManager::new(self.data_dir.clone()));
-                let recovered_runs = session_manager
-                    .storage()
-                    .fail_incomplete_runs_after_restart()
-                    .await?;
-                if !recovered_runs.is_empty() {
-                    warn!(
-                        run_count = recovered_runs.len(),
-                        "Marked interrupted Runs as failed after Runtime restart"
-                    );
-                }
                 #[cfg(feature = "scheduler")]
                 let scheduler: Option<
                     Arc<dyn crate::scheduler_trait::SchedulerTrait>,
@@ -120,20 +112,33 @@ impl AcpServer {
                 };
                 #[cfg(not(feature = "scheduler"))]
                 let scheduler = None;
-                let config = acp_services_config(
+                let disable_session_naming =
+                    crate::config::Config::global().get_goose_disable_session_naming()?;
+                let mut config = acp_services_config(
                     session_manager,
                     self.config.config_dir.clone(),
-                    crate::config::Config::global()
-                        .get_goose_disable_session_naming()
-                        .unwrap_or(false),
+                    disable_session_naming,
                     self.config.goose_platform.clone(),
                 );
-                anyhow::Ok(StateMachineServices::with_config(
-                    crate::agents::StateMachineServicesConfig {
+                config.apply_configured_limits()?;
+                config.providers = Arc::new(
+                    crate::agents::provider_manager::ProviderManager::with_creation_context(
+                        self.config.provider_creation_context.clone(),
+                    ),
+                );
+                let services =
+                    StateMachineServices::with_config(crate::agents::StateMachineServicesConfig {
                         scheduler_service: scheduler,
                         ..config
-                    },
-                ))
+                    });
+                let recovered_runs = services.local_state.recover_incomplete_runs().await?;
+                if !recovered_runs.is_empty() {
+                    warn!(
+                        run_count = recovered_runs.len(),
+                        "Marked interrupted Runs as failed after Runtime restart"
+                    );
+                }
+                anyhow::Ok(services)
             })
             .await
             .cloned()
@@ -195,7 +200,6 @@ impl AcpServer {
         let connection = AcpConnection::new(AcpConnectionOptions {
             provider_factory,
             builtin_selection: self.config.builtins.clone(),
-            config_dir: self.config.config_dir.clone(),
             additional_source_roots: self.config.additional_source_roots.clone(),
             session_cwd,
             live_voice: Arc::clone(self.live_voice.get_or_init(|| {
@@ -242,6 +246,7 @@ mod tests {
                 session_cwd: None,
                 enable_scheduler,
                 message_admission: None,
+                provider_creation_context: ProviderCreationContext::default(),
             },
             data_dir,
         )

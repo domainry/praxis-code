@@ -11,7 +11,8 @@ use rmcp::model::{Annotations, ContentBlock, ErrorCode, ErrorData, Role, TextCon
 use crate::conversation::Conversation;
 use crate::recipe::validate_recipe::{recipe_file_format, validate_recipe_for_scheduling};
 use crate::scheduler::{
-    open_regular_schedule_recipe, ValidatedScheduleRecipe, MAX_SCHEDULE_RECIPE_BYTES,
+    open_regular_schedule_recipe, schedule_origin_key, ValidatedScheduleRecipe,
+    MAX_SCHEDULE_RECIPE_BYTES,
 };
 use crate::scheduler_trait::SchedulerTrait;
 use crate::session::SessionManager;
@@ -21,10 +22,9 @@ fn recipe_file_error(message: &str) -> ErrorData {
 }
 
 fn read_schedule_recipe(path: &Path) -> Result<(String, PathBuf), ErrorData> {
-    let canonical_path = path
-        .canonicalize()
-        .map_err(|_| recipe_file_error("Cannot read recipe file"))?;
-    let file = open_regular_schedule_recipe(&canonical_path).map_err(|error| {
+    let absolute_path =
+        std::path::absolute(path).map_err(|_| recipe_file_error("Cannot read recipe file"))?;
+    let file = open_regular_schedule_recipe(&absolute_path).map_err(|error| {
         if error.kind() == std::io::ErrorKind::InvalidInput {
             recipe_file_error("Recipe path must reference a regular file")
         } else {
@@ -57,7 +57,7 @@ fn read_schedule_recipe(path: &Path) -> Result<(String, PathBuf), ErrorData> {
 
     let content = String::from_utf8(bytes)
         .map_err(|_| recipe_file_error("Recipe file must be valid UTF-8"))?;
-    Ok((content, canonical_path))
+    Ok((content, absolute_path))
 }
 
 pub struct ScheduleTool {
@@ -130,10 +130,24 @@ impl ScheduleTool {
         scheduler: Arc<dyn SchedulerTrait>,
     ) -> ToolResult<Vec<ContentBlock>> {
         let jobs = scheduler.list_scheduled_jobs().await;
-        let jobs_json = serde_json::to_string_pretty(&jobs).map_err(|e| {
+        let summaries: Vec<_> = jobs
+            .into_iter()
+            .map(|job| {
+                serde_json::json!({
+                    "id": job.id,
+                    "cron": job.cron,
+                    "last_run": job.last_run,
+                    "currently_running": job.currently_running,
+                    "paused": job.paused,
+                    "current_session_id": job.current_session_id,
+                    "process_start_time": job.process_start_time,
+                })
+            })
+            .collect();
+        let jobs_json = serde_json::to_string_pretty(&summaries).map_err(|_| {
             ErrorData::new(
                 ErrorCode::INTERNAL_ERROR,
-                format!("Failed to serialize jobs: {}", e),
+                "Failed to serialize jobs".to_string(),
                 None,
             )
         })?;
@@ -177,22 +191,12 @@ impl ScheduleTool {
             .unwrap_or("background");
 
         let (content, canonical_recipe_path) = read_schedule_recipe(Path::new(recipe_path))?;
-        let recipe_dir = canonical_recipe_path
-            .parent()
-            .map(|path| path.to_string_lossy().into_owned());
-        validate_recipe_for_scheduling(
-            &content,
-            recipe_dir,
-            recipe_file_format(&canonical_recipe_path),
-        )
-        .map_err(|error| recipe_file_error(&error.to_string()))?;
+        validate_recipe_for_scheduling(&content, None, recipe_file_format(&canonical_recipe_path))
+            .map_err(|error| recipe_file_error(&error.to_string()))?;
 
         // Generate unique job ID
         let job_id = format!("agent_created_{}", uuid::Uuid::new_v4());
 
-        let recipe_base_dir = canonical_recipe_path
-            .parent()
-            .map(|path| path.to_string_lossy().into_owned());
         let job = crate::scheduler::ScheduledJob {
             id: job_id.clone(),
             source: canonical_recipe_path.to_string_lossy().into_owned(),
@@ -203,7 +207,11 @@ impl ScheduleTool {
             current_session_id: None,
             process_start_time: None,
             parameters: vec![],
-            recipe_base_dir,
+            origin_key: Some(
+                schedule_origin_key(&canonical_recipe_path)
+                    .map_err(|_| recipe_file_error("Recipe path is invalid"))?,
+            ),
+            recipe_sha256: String::new(),
         };
 
         match scheduler
@@ -332,7 +340,7 @@ impl ScheduleTool {
                 )
             })?;
 
-        match scheduler.remove_scheduled_job(job_id, false).await {
+        match scheduler.remove_scheduled_job(job_id).await {
             Ok(()) => Ok(vec![ContentBlock::text(format!(
                 "Successfully removed schedule for job '{}'",
                 job_id

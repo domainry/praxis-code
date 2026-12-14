@@ -1,14 +1,19 @@
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::fs::{File, OpenOptions};
+use std::io;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::config::paths::Paths;
+use crate::providers::private_file::write_private_file;
 
 pub(crate) const MAX_SCHEDULE_RECIPE_BYTES: u64 = 1024 * 1024;
+#[cfg_attr(not(feature = "scheduler"), allow(dead_code))]
+pub(crate) const MAX_SCHEDULER_STATE_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const MAX_SCHEDULE_ID_BYTES: usize = 128;
 
 #[cfg_attr(not(feature = "scheduler"), allow(dead_code))]
 pub struct ValidatedScheduleRecipe {
@@ -29,7 +34,22 @@ impl ValidatedScheduleRecipe {
 
 #[cfg_attr(not(feature = "scheduler"), allow(dead_code))]
 pub(crate) fn open_regular_schedule_recipe(path: &Path) -> io::Result<File> {
-    let metadata = fs::metadata(path)?;
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_CLOEXEC | libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use winapi::um::winbase::FILE_FLAG_OPEN_REPARSE_POINT;
+
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
     if !metadata.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -37,19 +57,31 @@ pub(crate) fn open_regular_schedule_recipe(path: &Path) -> io::Result<File> {
         ));
     }
 
-    let mut options = OpenOptions::new();
-    options.read(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+        use std::os::unix::fs::MetadataExt;
+
+        if metadata.uid() != unsafe { libc::geteuid() }
+            || metadata.mode() & 0o022 != 0
+            || metadata.nlink() != 1
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Recipe file ownership or permissions are invalid",
+            ));
+        }
     }
-    let file = options.open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Recipe path must reference a regular file",
-        ));
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use winapi::um::winnt::FILE_ATTRIBUTE_REPARSE_POINT;
+
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Recipe path must not reference a reparse point",
+            ));
+        }
     }
     Ok(file)
 }
@@ -64,51 +96,59 @@ pub(super) fn write_schedule_recipe_bytes(
             "Recipe file exceeds the {MAX_SCHEDULE_RECIPE_BYTES} byte limit"
         )));
     }
-
-    let result = (|| {
-        let mut options = OpenOptions::new();
-        options.write(true).create(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-
-        let mut file = options.open(destination)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(fs::Permissions::from_mode(0o600))?;
-        }
-        file.set_len(0)?;
-        file.write_all(bytes)
-    })();
-    if let Err(error) = result {
-        let _ = fs::remove_file(destination);
-        return Err(SchedulerError::StorageError(error));
-    }
-
-    Ok(())
+    let contents = std::str::from_utf8(bytes).map_err(|_| {
+        SchedulerError::RecipeLoadError("Recipe file must be valid UTF-8".to_string())
+    })?;
+    write_private_file(destination, contents).map_err(SchedulerError::StorageError)
 }
 
 pub fn get_default_scheduler_storage_path() -> Result<PathBuf, io::Error> {
-    let data_dir = Paths::data_dir();
-    fs::create_dir_all(&data_dir)?;
-    Ok(data_dir.join("schedule.json"))
+    Ok(Paths::data_dir().join("schedule.json"))
 }
 
 pub fn get_default_scheduled_recipes_dir() -> Result<PathBuf, SchedulerError> {
-    let data_dir = Paths::data_dir();
-    let recipes_dir = data_dir.join("scheduled_recipes");
-    fs::create_dir_all(&recipes_dir).map_err(SchedulerError::StorageError)?;
-    Ok(recipes_dir)
+    Ok(Paths::data_dir().join("scheduled_recipes"))
+}
+
+pub(crate) fn schedule_origin_key(path: &Path) -> io::Result<String> {
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Recipe path is invalid"))?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .canonicalize()?;
+    let identity = parent.join(file_name);
+    let mut digest = Sha256::new();
+    digest.update(b"praxis-schedule-origin-v1\0");
+    digest.update(identity.to_string_lossy().as_bytes());
+    let mut encoded = String::with_capacity(64);
+    for byte in digest.finalize() {
+        use std::fmt::Write as _;
+        write!(encoded, "{byte:02x}").expect("writing to a string cannot fail");
+    }
+    Ok(encoded)
+}
+
+pub(crate) fn validate_schedule_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_SCHEDULE_ID_BYTES
+        && id.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | ' ')
+        })
 }
 
 #[derive(Debug)]
 pub enum SchedulerError {
     JobIdExists(String),
     JobNotFound(String),
+    JobAlreadyRunning,
+    JobRunning,
+    JobNotRunning,
+    JobCancelled,
     StorageError(io::Error),
+    ScheduleValidationError(String),
     RecipeLoadError(String),
     AgentSetupError(String),
     PersistError(String),
@@ -120,17 +160,24 @@ pub enum SchedulerError {
 impl std::fmt::Display for SchedulerError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            SchedulerError::JobIdExists(id) => write!(f, "Job ID '{}' already exists.", id),
-            SchedulerError::JobNotFound(id) => write!(f, "Job ID '{}' not found.", id),
-            SchedulerError::StorageError(e) => write!(f, "Storage error: {}", e),
-            SchedulerError::RecipeLoadError(e) => write!(f, "Recipe load error: {}", e),
-            SchedulerError::AgentSetupError(e) => write!(f, "Agent setup error: {}", e),
-            SchedulerError::PersistError(e) => write!(f, "Failed to persist schedules: {}", e),
-            SchedulerError::CronParseError(e) => write!(f, "Invalid cron string: {}", e),
-            SchedulerError::SchedulerInternalError(e) => {
-                write!(f, "Scheduler internal error: {}", e)
+            SchedulerError::JobIdExists(_) => write!(f, "Schedule already exists"),
+            SchedulerError::JobNotFound(_) => write!(f, "Schedule was not found"),
+            SchedulerError::JobAlreadyRunning => write!(f, "Schedule is already running"),
+            SchedulerError::JobRunning => write!(f, "Schedule is currently running"),
+            SchedulerError::JobNotRunning => write!(f, "Schedule is not running"),
+            SchedulerError::JobCancelled => write!(f, "Schedule was cancelled"),
+            SchedulerError::StorageError(_) => write!(f, "Scheduler storage failed"),
+            SchedulerError::ScheduleValidationError(_) => {
+                write!(f, "Schedule definition is invalid")
             }
-            SchedulerError::AnyhowError(e) => write!(f, "Scheduler operation failed: {}", e),
+            SchedulerError::RecipeLoadError(_) => write!(f, "Schedule recipe is invalid"),
+            SchedulerError::AgentSetupError(_) => write!(f, "Scheduler agent setup failed"),
+            SchedulerError::PersistError(_) => write!(f, "Schedule persistence failed"),
+            SchedulerError::CronParseError(_) => write!(f, "Cron expression is invalid"),
+            SchedulerError::SchedulerInternalError(_) => {
+                write!(f, "Scheduler internal operation failed")
+            }
+            SchedulerError::AnyhowError(_) => write!(f, "Scheduler operation failed"),
         }
     }
 }
@@ -164,24 +211,17 @@ impl From<anyhow::Error> for SchedulerError {
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
+#[serde(deny_unknown_fields)]
 pub struct ScheduledJob {
     pub id: String,
     pub source: String,
     pub cron: String,
     pub last_run: Option<DateTime<Utc>>,
-    #[serde(default)]
     pub currently_running: bool,
-    #[serde(default)]
     pub paused: bool,
-    #[serde(default)]
     pub current_session_id: Option<String>,
-    #[serde(default)]
     pub process_start_time: Option<DateTime<Utc>>,
-    #[serde(default)]
     pub parameters: Vec<(String, String)>,
-    /// Original directory of the recipe file before it was copied to scheduled_recipes/.
-    /// Preserved so that relative paths (sub-recipes, template includes) resolve correctly
-    /// against the source tree rather than the scheduler's internal storage directory.
-    #[serde(default)]
-    pub recipe_base_dir: Option<String>,
+    pub origin_key: Option<String>,
+    pub recipe_sha256: String,
 }

@@ -14,22 +14,22 @@ fn resolve_huggingface_token() -> BoxFuture<'static, Result<Option<String>>> {
 }
 
 fn resolve_string_param(key: &'static str) -> Result<Option<String>> {
-    Ok(crate::config::Config::global()
-        .get_param::<String>(key)
-        .ok())
+    Ok(crate::config::Config::global().get_optional_param::<String>(key)?)
 }
 
 fn resolve_bool_param(key: &'static str) -> Result<Option<bool>> {
-    Ok(crate::config::Config::global().get_param::<bool>(key).ok())
+    Ok(crate::config::Config::global().get_optional_param::<bool>(key)?)
 }
 
 fn resolve_model_settings(
     model_id: &str,
 ) -> Result<Option<oi_kit_providers::local_inference::model::ModelSettings>> {
     let settings = crate::config::Config::global()
-        .get_param::<HashMap<String, oi_kit_providers::local_inference::model::ModelSettings>>(
+        .get_optional_param::<
+            HashMap<String, oi_kit_providers::local_inference::model::ModelSettings>,
+        >(
             LOCAL_MODEL_SETTINGS_KEY,
-        )
+        )?
         .unwrap_or_default();
     Ok(settings.get(model_id).cloned())
 }
@@ -43,7 +43,7 @@ fn write_model_settings(
         oi_kit_providers::local_inference::model::ModelSettings,
     >, _, _>(LOCAL_MODEL_SETTINGS_KEY, |mut all_settings| {
         all_settings.insert(model_id.to_string(), settings.clone());
-        all_settings
+        Ok(all_settings)
     })?;
     Ok(())
 }

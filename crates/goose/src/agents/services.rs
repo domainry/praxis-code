@@ -9,7 +9,6 @@ use futures::{FutureExt, StreamExt, TryStreamExt};
 use oi_kit_agent::steer::SteerQueue;
 use tracing_futures::Instrument;
 
-use super::gen_ai_telemetry;
 use super::tool_confirmation_coordinator::{ActiveTurnGuard, ConfirmationAnswer};
 use crate::action_required_manager::ElicitationOutcome;
 use crate::agents::extension::{ExtensionConfig, ExtensionError, ExtensionResult};
@@ -40,10 +39,9 @@ use crate::permission::permission_inspector::PermissionInspector;
 use crate::permission::{Permission, PermissionConfirmation};
 use crate::providers::base::{PermissionRouting, Provider};
 use crate::scheduler_trait::SchedulerTrait;
-use crate::security::adversary_inspector::AdversaryInspector;
 use crate::security::egress_inspector::EgressInspector;
 use crate::security::security_inspector::SecurityInspector;
-use crate::session::{Session, SessionManager};
+use crate::session::{RuntimeLocalState, Session, SessionManager};
 use crate::tool_inspection::ToolInspectionManager;
 use crate::tool_monitor::RepetitionInspector;
 use oi_kit_providers::api_client::{ApiClient, AuthMethod};
@@ -140,63 +138,89 @@ impl TurnSettings {
     pub fn from_config(
         provider: &dyn Provider,
         model_config: &oi_kit_providers::model::ModelConfig,
-    ) -> Self {
+    ) -> Result<Self> {
         let config = Config::global();
-        Self {
-            max_turns: config.default_max_turns(),
-            retry_timeout: std::time::Duration::from_secs(
-                config
-                    .get_param::<u64>("GOOSE_RECIPE_RETRY_TIMEOUT_SECONDS")
-                    .unwrap_or(DEFAULT_RETRY_TIMEOUT_SECONDS),
-            ),
-            on_failure_timeout: std::time::Duration::from_secs(
-                config
-                    .get_param::<u64>("GOOSE_RECIPE_ON_FAILURE_TIMEOUT_SECONDS")
-                    .unwrap_or(DEFAULT_ON_FAILURE_TIMEOUT_SECONDS),
-            ),
+        let max_turns = config.default_max_turns()?;
+        let retry_timeout = config.get_param_or(
+            "GOOSE_RECIPE_RETRY_TIMEOUT_SECONDS",
+            DEFAULT_RETRY_TIMEOUT_SECONDS,
+        )?;
+        let on_failure_timeout = config.get_param_or(
+            "GOOSE_RECIPE_ON_FAILURE_TIMEOUT_SECONDS",
+            DEFAULT_ON_FAILURE_TIMEOUT_SECONDS,
+        )?;
+        anyhow::ensure!(retry_timeout > 0, "Recipe retry timeout must be positive");
+        anyhow::ensure!(
+            on_failure_timeout > 0,
+            "Recipe failure timeout must be positive"
+        );
+
+        let defer_tools = match config
+            .get_optional_param::<String>("GOOSE_TOOL_DEFERRAL")?
+            .as_deref()
+        {
+            None => false,
+            Some("lookup") => true,
+            Some(_) => anyhow::bail!("Tool deferral configuration is invalid"),
+        };
+        let always_load_tools = config
+            .get_optional_param::<String>("GOOSE_TOOL_DEFERRAL_ALWAYS_LOAD")?
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_string)
+            .collect();
+        let compaction_threshold = config.get_param_or(
+            "GOOSE_AUTO_COMPACT_THRESHOLD",
+            crate::context_mgmt::DEFAULT_COMPACTION_THRESHOLD,
+        )?;
+        anyhow::ensure!(
+            compaction_threshold.is_finite() && (0.0..=1.0).contains(&compaction_threshold),
+            "Auto-compaction threshold must be between 0 and 1"
+        );
+        let compaction_token_limit = config.get_param_or(
+            "GOOSE_AUTO_COMPACT_TOKEN_LIMIT",
+            crate::context_mgmt::DEFAULT_AUTO_COMPACT_TOKEN_LIMIT,
+        )?;
+        anyhow::ensure!(
+            compaction_token_limit > 0,
+            "Auto-compaction token limit must be positive"
+        );
+        let tool_call_cutoff = config.get_optional_param::<usize>("GOOSE_TOOL_CALL_CUTOFF")?;
+        anyhow::ensure!(
+            tool_call_cutoff.is_none_or(|cutoff| cutoff > 0),
+            "Tool call cutoff must be positive"
+        );
+
+        Ok(Self {
+            max_turns,
+            retry_timeout: std::time::Duration::from_secs(retry_timeout),
+            on_failure_timeout: std::time::Duration::from_secs(on_failure_timeout),
             stop_hook_block_cap: config
-                .get_param::<u32>("GOOSE_STOP_HOOK_BLOCK_CAP")
-                .unwrap_or(DEFAULT_BLOCK_CAP),
-            tool_pair_summarization: crate::context_mgmt::tool_pair_summarization_enabled(),
-            defer_tools: config
-                .get_param::<String>("GOOSE_TOOL_DEFERRAL")
-                .is_ok_and(|value| value == "lookup"),
-            always_load_tools: config
-                .get_param::<String>("GOOSE_TOOL_DEFERRAL_ALWAYS_LOAD")
-                .unwrap_or_default()
-                .split(',')
-                .map(str::trim)
-                .filter(|name| !name.is_empty())
-                .map(str::to_string)
-                .collect(),
-            compaction_threshold: config
-                .get_param::<f64>("GOOSE_AUTO_COMPACT_THRESHOLD")
-                .unwrap_or(crate::context_mgmt::DEFAULT_COMPACTION_THRESHOLD),
-            compaction_token_limit: config
-                .get_param::<usize>("GOOSE_AUTO_COMPACT_TOKEN_LIMIT")
-                .unwrap_or(crate::context_mgmt::DEFAULT_AUTO_COMPACT_TOKEN_LIMIT),
-            standalone_compaction: config
-                .get_param::<bool>("GOOSE_STANDALONE_COMPACTION")
-                .unwrap_or(false),
-            tool_call_cutoff: config.get_param::<usize>("GOOSE_TOOL_CALL_CUTOFF").ok(),
-            auto_effort: auto_effort_from_config(provider, model_config),
+                .get_param_or("GOOSE_STOP_HOOK_BLOCK_CAP", DEFAULT_BLOCK_CAP)?,
+            tool_pair_summarization: config.get_param_or("GOOSE_TOOL_PAIR_SUMMARIZATION", false)?,
+            defer_tools,
+            always_load_tools,
+            compaction_threshold,
+            compaction_token_limit,
+            standalone_compaction: config.get_param_or("GOOSE_STANDALONE_COMPACTION", false)?,
+            tool_call_cutoff,
+            auto_effort: auto_effort_from_config(provider, model_config)?,
             context_relevance: crate::agents::state_machine_builder::context_relevance_provider(
                 config, provider,
-            ),
-        }
+            )?,
+        })
     }
 }
 
 fn auto_effort_from_config(
     provider: &dyn Provider,
     model_config: &oi_kit_providers::model::ModelConfig,
-) -> Option<Arc<dyn Operation<Session, GooseEffect>>> {
+) -> Result<Option<Arc<dyn Operation<Session, GooseEffect>>>> {
     let config = Config::global();
-    if !config
-        .get_param::<bool>("GOOSE_AUTO_EFFORT_ENABLED")
-        .unwrap_or(false)
-    {
-        return None;
+    if !config.get_param_or("GOOSE_AUTO_EFFORT_ENABLED", false)? {
+        return Ok(None);
     }
 
     let efforts = available_auto_efforts(
@@ -205,42 +229,40 @@ fn auto_effort_from_config(
         provider.thinking_effort_support(),
     );
     if efforts.is_empty() {
-        return None;
+        return Ok(None);
     }
 
     let api_key = config
         .get_secret::<String>("TYPESAFE_API_KEY")
-        .ok()?
+        .context("Auto effort credential is unavailable")?
         .trim()
         .to_string();
-    if api_key.is_empty() {
-        return None;
-    }
+    anyhow::ensure!(!api_key.is_empty(), "Auto effort credential is unavailable");
 
-    let tls_config = crate::config::tls::provider_tls_config_from_config(config).ok()?;
+    let tls_config = crate::config::tls::provider_tls_config_from_config(config)
+        .context("Auto effort TLS configuration is invalid")?;
     let api_client = ApiClient::with_timeout_and_tls(
         TYPESAFE_DEFAULT_HOST.to_string(),
         AuthMethod::BearerToken(api_key),
         Duration::from_secs(2),
         tls_config,
     )
-    .ok()?;
-    Some(Arc::new(AutoEffortOperation::new(
+    .context("Auto effort provider is unavailable")?;
+    Ok(Some(Arc::new(AutoEffortOperation::new(
         Arc::new(TypeSafeProvider::new(api_client)),
         TYPESAFE_DEFAULT_MODEL.to_string(),
         efforts,
-    )))
+    ))))
 }
 
-fn provider_creation_error(error: anyhow::Error, context: impl fmt::Display) -> anyhow::Error {
-    let message = format!("{context}: {error}");
-    error.context(message)
+fn provider_creation_error(error: anyhow::Error, context: &'static str) -> anyhow::Error {
+    error.context(context)
 }
 
 fn normalize_legacy_provider_thinking_effort(
     mut model_config: oi_kit_providers::model::ModelConfig,
     effort_support: &ThinkingEffortSupport,
-) -> oi_kit_providers::model::ModelConfig {
+) -> Result<oi_kit_providers::model::ModelConfig> {
     let has_raw_effort = model_config
         .request_params
         .as_ref()
@@ -249,13 +271,13 @@ fn normalize_legacy_provider_thinking_effort(
         || !has_raw_effort
         || model_config.thinking_effort().is_some()
     {
-        return model_config;
+        return Ok(model_config);
     }
 
     if let Some(params) = model_config.request_params.as_mut() {
         params.remove("thinking_effort");
     }
-    model_config.with_default_thinking_effort(Config::global().get_goose_thinking_effort())
+    Ok(model_config.with_default_thinking_effort(Config::global().get_goose_thinking_effort()?))
 }
 
 #[derive(Clone, Debug)]
@@ -284,6 +306,7 @@ pub struct StateMachineServicesConfig {
     pub goose_platform: GoosePlatform,
     pub elicitation_handler: Option<oi_kit_agent::mcp::client::ElicitationHandler>,
     pub mcp_protocol_version: Option<rmcp::model::ProtocolVersion>,
+    pub mcp_oauth: crate::oauth::OAuthFlowConfig,
     pub providers: Arc<ProviderManager>,
     /// Sessions kept loaded before the least recently used idle one is released.
     pub max_sessions: usize,
@@ -295,16 +318,16 @@ pub struct StateMachineServicesConfig {
 
 impl StateMachineServicesConfig {
     /// What a CLI process runs on: the process's session store and permissions.
-    pub fn cli() -> Self {
-        Self::new(
+    pub fn cli() -> Result<Self> {
+        let mut config = Self::new(
             Arc::new(SessionManager::instance()),
             PermissionManager::instance(),
             None,
-            Config::global()
-                .get_goose_disable_session_naming()
-                .unwrap_or(false),
+            Config::global().get_goose_disable_session_naming()?,
             GoosePlatform::GooseCli,
-        )
+        );
+        config.apply_configured_limits()?;
+        Ok(config)
     }
 
     pub fn new(
@@ -322,13 +345,21 @@ impl StateMachineServicesConfig {
             goose_platform,
             elicitation_handler: None,
             mcp_protocol_version: None,
+            mcp_oauth: crate::oauth::OAuthFlowConfig::default(),
             providers: Arc::default(),
-            max_sessions: Config::global()
-                .get_goose_max_active_agents()
-                .unwrap_or(DEFAULT_MAX_SESSIONS),
+            max_sessions: DEFAULT_MAX_SESSIONS,
             turn_settings: None,
             hooks: None,
         }
+    }
+
+    pub(crate) fn apply_configured_limits(&mut self) -> Result<()> {
+        let max_sessions = Config::global()
+            .get_optional_param::<usize>("GOOSE_MAX_ACTIVE_AGENTS")?
+            .unwrap_or(DEFAULT_MAX_SESSIONS);
+        anyhow::ensure!(max_sessions > 0, "GOOSE_MAX_ACTIVE_AGENTS must be positive");
+        self.max_sessions = max_sessions;
+        Ok(())
     }
 }
 
@@ -336,6 +367,7 @@ const DEFAULT_MAX_SESSIONS: usize = 100;
 
 pub struct StateMachineServices {
     pub session_manager: Arc<SessionManager>,
+    pub(crate) local_state: RuntimeLocalState,
     pub permission_manager: Arc<PermissionManager>,
     pub providers: Arc<ProviderManager>,
     pub scheduler: Option<Arc<dyn SchedulerTrait>>,
@@ -450,7 +482,7 @@ impl StateMachineServices {
             .session_manager
             .get_session(scope_id, false)
             .await
-            .map(|session| selection(&session))
+            .and_then(|session| selection(&session))
             .unwrap_or_default();
         let configs: Vec<_> = configs
             .into_iter()
@@ -478,7 +510,7 @@ impl StateMachineServices {
                 Err(_) => false,
             },
         };
-        let extensions = selection(session)
+        let extensions = selection(session)?
             .into_iter()
             .filter(|config| !self.is_extension_disabled(config))
             .filter(|config| {
@@ -504,9 +536,15 @@ impl StateMachineServices {
     ) -> ExtensionResult<()> {
         match mutation {
             ExtensionMutation::Enable { name } => {
-                let config = get_extension_by_name(&name).ok_or_else(|| {
-                    ExtensionError::ConfigError(format!("Extension '{}' not found", name))
-                })?;
+                let config = get_extension_by_name(&name)
+                    .map_err(|_| {
+                        ExtensionError::ConfigError(
+                            "Extension configuration is invalid".to_string(),
+                        )
+                    })?
+                    .ok_or_else(|| {
+                        ExtensionError::ConfigError(format!("Extension '{}' not found", name))
+                    })?;
                 self.enable_extension(session_id, config).await
             }
             ExtensionMutation::Disable { name } => {
@@ -557,9 +595,9 @@ impl StateMachineServices {
         ))
     }
 
-    pub fn for_cli_resume() -> Arc<Self> {
+    pub fn for_cli_resume() -> Result<Arc<Self>> {
         let disabled_extension_keys = Arc::new(
-            crate::config::extensions::get_all_extensions()
+            crate::config::extensions::get_all_extensions()?
                 .into_iter()
                 .filter(|entry| !entry.enabled)
                 .map(|entry| entry.config.key())
@@ -569,9 +607,9 @@ impl StateMachineServices {
             providers: Arc::new(ProviderManager::with_disabled_extensions(Arc::clone(
                 &disabled_extension_keys,
             ))),
-            ..StateMachineServicesConfig::cli()
+            ..StateMachineServicesConfig::cli()?
         };
-        Self::build(config, disabled_extension_keys)
+        Ok(Self::build(config, disabled_extension_keys))
     }
 
     pub fn with_config(config: StateMachineServicesConfig) -> Arc<Self> {
@@ -585,18 +623,19 @@ impl StateMachineServices {
         let mut default_client = client_context(&config.goose_platform, None);
         default_client.capabilities.elicitation_handler = config.elicitation_handler;
         default_client.capabilities.protocol_version = config.mcp_protocol_version;
+        let local_state = RuntimeLocalState::new(Arc::clone(config.session_manager.storage()));
         let services = Arc::new(Self {
             extension_manager: Arc::new(ExtensionManager::new(
                 config.session_manager.clone(),
                 default_client,
+                config.mcp_oauth,
             )),
             platform_extensions: PlatformExtensions::default(),
             tool_inspection_manager: Self::create_tool_inspection_manager(
                 config.permission_manager.clone(),
-                config.providers.clone(),
-                config.session_manager.clone(),
             ),
             session_manager: config.session_manager,
+            local_state,
             permission_manager: config.permission_manager,
             providers: config.providers,
             scheduler: config.scheduler_service,
@@ -696,27 +735,23 @@ impl StateMachineServices {
                 .start_prompt_run(session_id, run_id.clone(), cancel_token)?;
             let session = match self.session_manager.get_session(session_id, false).await {
                 Ok(session) => session,
-                Err(error) => {
+                Err(_) => {
                     self.runtime.runs.remove_agent_run(session_id, &run_id);
-                    return Err(super::active_run::StartRunError::Persistence {
-                        message: error.to_string(),
-                    });
+                    return Err(super::active_run::StartRunError::Persistence);
                 }
             };
-            if let Err(error) = self
-                .session_manager
-                .storage()
+            if self
+                .local_state
                 .create_run(
                     &session.workspace_id,
                     &praxis_protocol::SessionId(session_id.to_string()),
                     &praxis_protocol::RunId(run_id.clone()),
                 )
                 .await
+                .is_err()
             {
                 self.runtime.runs.remove_agent_run(session_id, &run_id);
-                return Err(super::active_run::StartRunError::Persistence {
-                    message: error.to_string(),
-                });
+                return Err(super::active_run::StartRunError::Persistence);
             }
             self.extension_manager
                 .attach_client(session_id, attachment.client.clone());
@@ -785,8 +820,6 @@ impl StateMachineServices {
     /// Create a tool inspection manager with default inspectors
     fn create_tool_inspection_manager(
         permission_manager: Arc<PermissionManager>,
-        providers: Arc<ProviderManager>,
-        session_manager: Arc<SessionManager>,
     ) -> ToolInspectionManager {
         let mut tool_inspection_manager = ToolInspectionManager::new();
 
@@ -794,18 +827,9 @@ impl StateMachineServices {
         tool_inspection_manager.add_inspector(Box::new(SecurityInspector::new()));
         tool_inspection_manager.add_inspector(Box::new(EgressInspector::new()));
 
-        // Add adversary inspector (LLM-based review, enabled by ~/.config/goose/adversary.md)
-        tool_inspection_manager.add_inspector(Box::new(AdversaryInspector::new(
-            providers.clone(),
-            session_manager.clone(),
-        )));
-
         // Add permission inspector (medium-high priority)
-        tool_inspection_manager.add_inspector(Box::new(PermissionInspector::new(
-            permission_manager,
-            providers,
-            session_manager,
-        )));
+        tool_inspection_manager
+            .add_inspector(Box::new(PermissionInspector::new(permission_manager)));
 
         // Add repetition inspector (lower priority - basic repetition checking)
         tool_inspection_manager.add_inspector(Box::new(RepetitionInspector::new(None)));
@@ -838,20 +862,10 @@ impl StateMachineServices {
             Some((bound_provider, bound_session)) if bound_provider == provider.get_name() => {
                 if let Err(error) = provider.resume(&bound_session).await {
                     if matches!(&self.goose_platform, GoosePlatform::PraxisRuntime) {
-                        return Err(anyhow!(
-                            "Could not restore external Agent Session {} for Workspace Session {}: {}",
-                            bound_session,
-                            session_id,
-                            error
-                        ));
+                        return Err(anyhow!("Could not restore external Coding Agent session"));
                     }
-                    warn!(
-                        provider = provider.get_name(),
-                        workspace_session = session_id,
-                        saved_provider_session = %bound_session,
-                        %error,
-                        "Could not resume provider session; replacing the local Goose binding"
-                    );
+                    drop(error);
+                    warn!("Could not resume provider session; replacing the local binding");
                     storage
                         .bind_external_agent_session(
                             session_id,
@@ -865,11 +879,7 @@ impl StateMachineServices {
                         anyhow!("external Agent stopped reporting its Session after resume")
                     })?;
                     if resumed_id != bound_session {
-                        return Err(anyhow!(
-                            "external Agent resumed Session {} as {}",
-                            bound_session,
-                            resumed_id
-                        ));
+                        return Err(anyhow!("External Coding Agent resumed a different session"));
                     }
                 }
             }
@@ -909,12 +919,9 @@ impl StateMachineServices {
     ) -> Result<oi_kit_providers::model::ModelConfig> {
         let model_config = self.model_config_for_session(session_id).await?;
         let provider_name = self.provider(session_id).await?.get_name().to_string();
-        match crate::providers::get_from_registry(&provider_name).await {
-            Ok(entry) => Ok(entry
-                .normalize_model_config(model_config.clone())
-                .unwrap_or(model_config)),
-            Err(_) => Ok(model_config),
-        }
+        crate::providers::get_from_registry(&provider_name)
+            .await?
+            .normalize_model_config(model_config)
     }
 
     pub async fn list_tools(
@@ -1057,7 +1064,7 @@ impl StateMachineServices {
     ) -> Result<StateMachine<'_, Session, GooseEffect>> {
         let settings = match &self.turn_settings {
             Some(settings) => settings.clone(),
-            None => TurnSettings::from_config(provider.as_ref(), &model_config),
+            None => TurnSettings::from_config(provider.as_ref(), &model_config)?,
         };
         let max_turns = session_config.max_turns.unwrap_or(settings.max_turns);
         let compaction_threshold = crate::context_mgmt::capped_compaction_threshold(
@@ -1099,14 +1106,8 @@ impl StateMachineServices {
     #[instrument(
         skip(self, user_message, session_config, cancel_token),
         fields(
-            user_message,
-            trace_input,
-            trace_output = tracing::field::Empty,
-            session.id = %session_config.id,
             gen_ai.operation.name = "invoke_agent",
             gen_ai.agent.name = tracing::field::Empty,
-            gen_ai.input.messages = tracing::field::Empty,
-            gen_ai.output.messages = tracing::field::Empty,
             gen_ai.usage.input_tokens = tracing::field::Empty,
             gen_ai.usage.output_tokens = tracing::field::Empty,
         )
@@ -1147,16 +1148,6 @@ impl StateMachineServices {
         let session_manager = self.session_manager.clone();
         let session_id = session_config.id.clone();
 
-        let message_text_for_trace = agent_visible_message_text(&user_message);
-        if gen_ai_telemetry::capture_message_content() {
-            tracing::Span::current().record("user_message", message_text_for_trace.as_str());
-            tracing::Span::current().record("trace_input", message_text_for_trace.as_str());
-            tracing::Span::current().record(
-                "gen_ai.input.messages",
-                gen_ai_telemetry::simple_input_json(&message_text_for_trace).as_str(),
-            );
-        }
-
         for content in &user_message.content {
             if let MessageContent::ActionRequired(action_required) = content {
                 if let ActionRequiredData::ElicitationResponse {
@@ -1186,8 +1177,9 @@ impl StateMachineServices {
                     )
                     .await
                     .map_err(|e| {
-                        error!("Failed to submit elicitation response: {}", e);
-                        e.context("Failed to submit elicitation response")
+                        drop(e);
+                        error!("Failed to submit elicitation response");
+                        anyhow!("Failed to submit elicitation response")
                     })?;
                     return Ok(Box::pin(futures::stream::empty()));
                 }
@@ -1235,7 +1227,7 @@ impl StateMachineServices {
                         }
                     }
                     Ok(None) => {}
-                    Err(e) => tracing::warn!("Failed to generate session description: {}", e),
+                    Err(_) => tracing::warn!("Failed to generate session description"),
                 }
             });
         }
@@ -1272,7 +1264,7 @@ impl StateMachineServices {
         let conversation = session
             .conversation
             .as_ref()
-            .ok_or_else(|| anyhow!("Session {} has no conversation", session_config.id))?;
+            .ok_or_else(|| anyhow!("Session has no conversation"))?;
         let pending_confirmations = pending_tool_confirmations(conversation);
         let resume_from_persisted_response = pending_confirmations.is_empty()
             && has_unapplied_tool_confirmation_response(conversation);
@@ -1394,13 +1386,10 @@ impl StateMachineServices {
         let provider = self.provider(&session_id).await?;
         let model_config = self.effective_model_config_for_session(&session_id).await?;
 
-        if let Err(error) = provider.apply_model_selection(&model_config).await {
-            warn!(
-                provider = provider.get_name(),
-                %error,
-                "Could not apply model selection before building state machine"
-            );
-        }
+        provider
+            .apply_model_selection(&model_config)
+            .await
+            .context("Provider rejected model selection")?;
 
         let context_limit =
             crate::context_limit::get_context_limit(provider.as_ref(), &model_config.model_name)
@@ -1483,15 +1472,9 @@ impl StateMachineServices {
         model_config: oi_kit_providers::model::ModelConfig,
     ) -> Result<()> {
         let mut session = self.session_manager.get_session(session_id, false).await?;
-        let registry_entry = crate::providers::get_from_registry(provider_name)
-            .await
-            .ok();
-        let model_config = if registry_entry.is_some() {
-            crate::model_config::materialize_model_config(provider_name, model_config.clone())
-                .unwrap_or(model_config)
-        } else {
-            model_config
-        };
+        let registry_entry = crate::providers::get_from_registry(provider_name).await?;
+        let model_config =
+            crate::model_config::materialize_model_config(provider_name, model_config)?;
 
         session.provider_name = Some(provider_name.to_string());
         session.model_config = Some(model_config.clone());
@@ -1504,23 +1487,15 @@ impl StateMachineServices {
         let model_config = normalize_legacy_provider_thinking_effort(
             model_config,
             &provider.thinking_effort_support(),
-        );
-        let effective_model_config = match registry_entry {
-            Some(entry) => entry
-                .normalize_model_config(model_config.clone())
-                .unwrap_or_else(|_| model_config.clone()),
-            None => model_config.clone(),
-        };
+        )?;
+        let effective_model_config = registry_entry.normalize_model_config(model_config.clone())?;
 
-        // A provider that manages its own model has to be told about the
-        // selection before the next config snapshot is built. Failures are not
-        // fatal here: the selection is re-applied at stream time.
-        if let Err(e) = provider
+        // A provider that manages its own model has to accept the selection
+        // before the session persists it.
+        provider
             .apply_model_selection(&effective_model_config)
             .await
-        {
-            warn!("Failed to apply model selection to provider: {e}");
-        }
+            .context("Provider rejected model selection")?;
 
         self.session_manager
             .clone()
@@ -1537,7 +1512,7 @@ impl StateMachineServices {
             provider
                 .update_mode(session_id, mode)
                 .await
-                .map_err(|e| anyhow::anyhow!("Provider rejected mode update: {e}"))?;
+                .context("Provider rejected mode update")?;
         }
         self.session_manager
             .clone()
@@ -1579,9 +1554,9 @@ impl StateMachineServices {
         }
 
         let effort = effort.parse::<ThinkingEffort>().map_err(|_| {
-            anyhow::Error::new(ProviderError::InvalidValue(format!(
-                "Invalid thinking effort: {effort}"
-            )))
+            anyhow::Error::new(ProviderError::InvalidValue(
+                "Thinking effort value is invalid".to_string(),
+            ))
         })?;
         let provider_name = current_provider.get_name().to_string();
         self.switch_provider(
@@ -1592,87 +1567,35 @@ impl StateMachineServices {
         .await
     }
 
-    /// Points the session at its stored provider, falling back to the global
-    /// provider when the stored one no longer exists. Returns true if it fell
-    /// back.
-    pub async fn restore_provider_from_session(&self, session: &Session) -> Result<bool> {
-        let config = Config::global();
+    /// Restores the provider selected by the session without changing its
+    /// outbound data destination.
+    pub async fn restore_provider_from_session(&self, session: &Session) -> Result<()> {
         let provider_name = crate::agents::provider_manager::provider_name_for(session)?;
+        let registry_entry = crate::providers::get_from_registry(&provider_name)
+            .await
+            .map_err(|_| anyhow!("Session provider is unavailable"))?;
 
-        let mut model_config = match session.model_config.clone() {
-            Some(saved_config) => crate::model_config::with_rederived_cache_ttl(saved_config)
-                .map_err(|e| anyhow!("Could not configure agent: {}", e))?,
-            None => {
-                let model_name = config
-                    .get_goose_model()
-                    .ok()
-                    .ok_or_else(|| anyhow!("Could not configure agent: missing model"))?;
-                crate::model_config::model_config_from_user_config(&provider_name, &model_name)
-                    .map_err(|e| anyhow!("Could not configure agent: invalid model {}", e))?
-            }
-        };
+        let saved_model_config = session
+            .model_config
+            .clone()
+            .ok_or_else(|| anyhow!("Session model configuration is unavailable"))?;
+        let mut model_config = crate::model_config::with_rederived_cache_ttl(saved_model_config)
+            .context("Could not configure Coding Agent")?;
 
         // if the saved model is the ACP sentinel "current", only preserve this if the provider
         // uses this sentinel to indicate it's an ACP provider that manages its model
-        if model_config.model_name == crate::acp::ACP_CURRENT_MODEL {
-            if let Ok(entry) = crate::providers::get_from_registry(&provider_name).await {
-                if entry.metadata().default_model != crate::acp::ACP_CURRENT_MODEL {
-                    model_config = crate::model_config::model_config_from_user_config(
-                        &provider_name,
-                        &entry.metadata().default_model,
-                    )
-                    .map_err(|e| anyhow!("Could not resolve default model: {}", e))?;
-                }
-            }
-        }
-
-        if crate::providers::get_from_registry(&provider_name)
-            .await
-            .is_ok()
+        if model_config.model_name == crate::acp::ACP_CURRENT_MODEL
+            && registry_entry.metadata().default_model != crate::acp::ACP_CURRENT_MODEL
         {
-            self.switch_provider(&session.id, &provider_name, model_config)
-                .await?;
-            return Ok(false);
+            model_config = crate::model_config::model_config_from_user_config(
+                &provider_name,
+                &registry_entry.metadata().default_model,
+            )
+            .context("Could not resolve default model")?;
         }
 
-        let fallback_provider_name = config
-            .get_goose_provider()
-            .ok()
-            .filter(|name| name != &provider_name)
-            .ok_or_else(|| {
-                anyhow!(
-                    "Could not create provider: provider '{}' not found",
-                    provider_name
-                )
-            })?;
-
-        tracing::warn!(
-            "Session provider '{}' unavailable, falling back to '{}'",
-            provider_name,
-            fallback_provider_name
-        );
-
-        let fallback_model_name = config
-            .get_goose_model()
-            .ok()
-            .ok_or_else(|| anyhow!("Could not configure fallback provider: missing model"))?;
-        let fallback_model_config = crate::model_config::model_config_from_user_config(
-            &fallback_provider_name,
-            &fallback_model_name,
-        )
-        .map_err(|e| anyhow!("Could not configure fallback provider: invalid model {}", e))?;
-
-        self.switch_provider(&session.id, &fallback_provider_name, fallback_model_config)
+        self.switch_provider(&session.id, &provider_name, model_config)
             .await
-            .map_err(|error| {
-                provider_creation_error(
-                    error,
-                    format!(
-                        "Could not create provider '{provider_name}' or fallback '{fallback_provider_name}'"
-                    ),
-                )
-            })?;
-        Ok(true)
     }
 }
 
@@ -1702,10 +1625,12 @@ impl Drop for TurnEnd {
     }
 }
 
-fn selection(session: &Session) -> Vec<ExtensionConfig> {
-    crate::session::EnabledExtensionsState::from_extension_data(&session.extension_data)
-        .map(|state| state.extensions)
-        .unwrap_or_default()
+fn selection(session: &Session) -> Result<Vec<ExtensionConfig>> {
+    Ok(
+        crate::session::EnabledExtensionsState::from_extension_data(&session.extension_data)?
+            .map(|state| state.extensions)
+            .unwrap_or_default(),
+    )
 }
 
 #[cfg(test)]
@@ -2107,10 +2032,7 @@ mod tests {
 
         let error = provider_creation_error(source, "Could not create provider");
 
-        assert_eq!(
-            error.to_string(),
-            "Could not create provider: ACP session/new failed: Authentication required"
-        );
+        assert_eq!(error.to_string(), "Could not create provider");
         assert!(error.chain().any(|source| {
             source
                 .downcast_ref::<agent_client_protocol::Error>()
@@ -2141,7 +2063,7 @@ mod tests {
     #[async_trait::async_trait]
     impl crate::providers::base::Provider for SessionContextProvider {
         fn get_name(&self) -> &str {
-            "session-context"
+            "openai"
         }
 
         async fn resume(&self, _session_id: &str) -> Result<(), ProviderError> {
@@ -2172,6 +2094,23 @@ mod tests {
                 ProviderUsage::new("mock-model".to_string(), Usage::default()),
             ))
         }
+    }
+
+    #[test]
+    fn turn_settings_reject_zero_max_turns_instead_of_using_a_default() {
+        let _guard = env_lock::lock_env([("GOOSE_MAX_TURNS", Some("0"))]);
+        let provider = SessionContextProvider::default();
+
+        let error = TurnSettings::from_config(
+            &provider,
+            &oi_kit_providers::model::ModelConfig::new("test-model"),
+        )
+        .err()
+        .expect("zero max turns must be rejected");
+
+        assert!(error
+            .to_string()
+            .contains("GOOSE_MAX_TURNS must be greater than 0"));
     }
 
     async fn session_context_agent() -> (
@@ -2318,6 +2257,77 @@ mod tests {
         (services, session, data_dir)
     }
 
+    #[tokio::test]
+    async fn restore_provider_rejects_an_unavailable_saved_provider_without_mutating_session() {
+        let (services, session, _data_dir) = tracing_test_agent_and_session().await;
+        services
+            .session_manager
+            .clone()
+            .update(&session.id)
+            .provider_name("unavailable-provider-for-restore-test")
+            .model_config(oi_kit_providers::model::ModelConfig::new("saved-model"))
+            .apply()
+            .await
+            .unwrap();
+        let saved = services
+            .session_manager
+            .get_session(&session.id, false)
+            .await
+            .unwrap();
+
+        let error = services
+            .restore_provider_from_session(&saved)
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.to_string(), "Session provider is unavailable");
+        let persisted = services
+            .session_manager
+            .get_session(&session.id, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            persisted.provider_name.as_deref(),
+            Some("unavailable-provider-for-restore-test")
+        );
+        assert_eq!(persisted.model_config.unwrap().model_name, "saved-model");
+    }
+
+    #[tokio::test]
+    async fn restore_provider_rejects_a_missing_saved_model_without_using_global_config() {
+        let (services, session, _data_dir) = tracing_test_agent_and_session().await;
+        services
+            .session_manager
+            .clone()
+            .update(&session.id)
+            .provider_name("openai")
+            .apply()
+            .await
+            .unwrap();
+        let saved = services
+            .session_manager
+            .get_session(&session.id, false)
+            .await
+            .unwrap();
+
+        let error = services
+            .restore_provider_from_session(&saved)
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "Session model configuration is unavailable"
+        );
+        let persisted = services
+            .session_manager
+            .get_session(&session.id, false)
+            .await
+            .unwrap();
+        assert_eq!(persisted.provider_name.as_deref(), Some("openai"));
+        assert!(persisted.model_config.is_none());
+    }
+
     #[test]
     fn agent_visible_message_text_excludes_user_only_blocks() {
         use rmcp::model::{Annotations, Role, TextContent};
@@ -2374,7 +2384,7 @@ mod tests {
     #[async_trait::async_trait]
     impl crate::providers::base::Provider for ActionRequiredProvider {
         fn get_name(&self) -> &str {
-            "test-action-required"
+            "openai"
         }
         async fn stream(
             &self,
@@ -2472,7 +2482,7 @@ mod tests {
     #[async_trait::async_trait]
     impl crate::providers::base::Provider for EffortProvider {
         fn get_name(&self) -> &str {
-            "test-effort"
+            "openai"
         }
         fn thinking_effort_support(&self) -> ThinkingEffortSupport {
             if self.applies_effort {
@@ -2566,7 +2576,12 @@ mod tests {
     async fn provider_toolshim_is_effective_without_being_persisted() {
         let (services, session, _data_dir) = tracing_test_agent_and_session().await;
         let provider_root = TempDir::new().unwrap();
-        let provider_root_path = provider_root.path().display().to_string();
+        let provider_root_path = provider_root
+            .path()
+            .canonicalize()
+            .unwrap()
+            .display()
+            .to_string();
         let _guard = env_lock::lock_env([
             ("GOOSE_PATH_ROOT", Some(provider_root_path.as_str())),
             ("GOOSE_TOOLSHIM", None),
@@ -2700,6 +2715,7 @@ mod tests {
 
     #[tokio::test]
     async fn update_thinking_effort_persists_the_raw_value_when_the_provider_applies_it() {
+        let _guard = env_lock::lock_env([("GOOSE_THINKING_EFFORT", None::<&str>)]);
         let (services, session_id, provider, _data_dir) =
             effort_test_agent(EffortOutcome::Applied).await;
 
@@ -2716,15 +2732,21 @@ mod tests {
                 .as_deref(),
             Some("xhigh")
         );
-        // The unregistered test provider was not respawned.
-        assert_eq!(
-            services.provider(&session_id).await.unwrap().get_name(),
-            "test-effort"
-        );
+        // The pinned test provider was not respawned.
+        assert_eq!(provider.model_selections(), ["mock-model"]);
+        services
+            .provider(&session_id)
+            .await
+            .unwrap()
+            .set_thinking_effort(&session_id, "verify-same-instance")
+            .await
+            .unwrap();
+        assert_eq!(provider.effort_calls(), ["xhigh", "verify-same-instance"]);
     }
 
     #[tokio::test]
     async fn update_thinking_effort_rejects_an_unparseable_value_on_the_legacy_path() {
+        let _guard = env_lock::lock_env([("GOOSE_THINKING_EFFORT", None::<&str>)]);
         let (services, session_id, provider, _data_dir) =
             effort_test_agent(EffortOutcome::Unhandled).await;
 
@@ -2737,7 +2759,7 @@ mod tests {
             err.downcast_ref::<ProviderError>(),
             Some(ProviderError::InvalidValue(_))
         ));
-        assert!(err.to_string().contains("Invalid thinking effort"));
+        assert!(err.to_string().contains("Thinking effort value is invalid"));
         assert_eq!(provider.effort_calls(), ["bogus"]);
         assert!(persisted_thinking_effort(&services, &session_id)
             .await
@@ -2746,6 +2768,7 @@ mod tests {
 
     #[tokio::test]
     async fn update_thinking_effort_surfaces_a_provider_rejection() {
+        let _guard = env_lock::lock_env([("GOOSE_THINKING_EFFORT", None::<&str>)]);
         let (services, session_id, _provider, _data_dir) =
             effort_test_agent(EffortOutcome::Rejected).await;
 
@@ -2943,7 +2966,7 @@ echo start >> "$PLUGIN_ROOT/hook.log"
         }
 
         fn get_name(&self) -> &str {
-            "counting-text"
+            "openai"
         }
     }
 
@@ -2969,7 +2992,7 @@ echo start >> "$PLUGIN_ROOT/hook.log"
         }
 
         fn get_name(&self) -> &str {
-            "chunked-text"
+            "openai"
         }
     }
 
@@ -3018,7 +3041,7 @@ echo start >> "$PLUGIN_ROOT/hook.log"
         }
 
         fn get_name(&self) -> &str {
-            "output-limit-marker"
+            "openai"
         }
     }
 
@@ -3045,7 +3068,7 @@ echo start >> "$PLUGIN_ROOT/hook.log"
         }
 
         fn get_name(&self) -> &str {
-            "refusing"
+            "openai"
         }
     }
 
@@ -3150,7 +3173,7 @@ echo start >> "$PLUGIN_ROOT/hook.log"
                 ..TurnSettings::from_config(
                     provider.as_ref(),
                     &oi_kit_providers::model::ModelConfig::new("stop-hook-test"),
-                )
+                )?
             }),
         )
         .await?;
@@ -3406,7 +3429,8 @@ echo start >> "$PLUGIN_ROOT/hook.log"
 
     #[tokio::test]
     async fn test_tool_inspection_manager_has_all_inspectors() -> Result<()> {
-        let services = StateMachineServices::with_config(StateMachineServicesConfig::cli());
+        let services =
+            StateMachineServices::with_config(StateMachineServicesConfig::cli().unwrap());
 
         // Verify that the tool inspection manager has all expected inspectors
         let inspector_names = services.tool_inspection_manager.inspector_names();
@@ -3423,10 +3447,7 @@ echo start >> "$PLUGIN_ROOT/hook.log"
             inspector_names.contains(&"security"),
             "Tool inspection manager should contain security inspector"
         );
-        assert!(
-            inspector_names.contains(&"adversary"),
-            "Tool inspection manager should contain adversary inspector"
-        );
+        assert!(!inspector_names.contains(&"adversary"));
 
         Ok(())
     }

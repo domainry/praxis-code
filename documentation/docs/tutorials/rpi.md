@@ -22,16 +22,16 @@ This tutorial walks through how RPI works via a real demonstration. By the end, 
 Copy the snippet below and paste it in your terminal. This will download the main RPI recipes and their subrecipes and save them into the global recipe directory.
 
 ```sh
-mkdir -p ~/.config/goose/recipes/subrecipes
+mkdir -p ~/.agents/recipes/subrecipes
 
-curl -sL https://raw.githubusercontent.com/aaif-goose/goose/main/documentation/src/pages/recipes/data/recipes/rpi-research.yaml -o ~/.config/goose/recipes/rpi-research.yaml
-curl -sL https://raw.githubusercontent.com/aaif-goose/goose/main/documentation/src/pages/recipes/data/recipes/rpi-plan.yaml -o ~/.config/goose/recipes/rpi-plan.yaml
-curl -sL https://raw.githubusercontent.com/aaif-goose/goose/main/documentation/src/pages/recipes/data/recipes/rpi-implement.yaml -o ~/.config/goose/recipes/rpi-implement.yaml
-curl -sL https://raw.githubusercontent.com/aaif-goose/goose/main/documentation/src/pages/recipes/data/recipes/rpi-iterate.yaml -o ~/.config/goose/recipes/rpi-iterate.yaml
+curl -sL https://raw.githubusercontent.com/domainry/praxis-code/main/documentation/src/pages/recipes/data/recipes/rpi-research.yaml -o ~/.agents/recipes/rpi-research.yaml
+curl -sL https://raw.githubusercontent.com/domainry/praxis-code/main/documentation/src/pages/recipes/data/recipes/rpi-plan.yaml -o ~/.agents/recipes/rpi-plan.yaml
+curl -sL https://raw.githubusercontent.com/domainry/praxis-code/main/documentation/src/pages/recipes/data/recipes/rpi-implement.yaml -o ~/.agents/recipes/rpi-implement.yaml
+curl -sL https://raw.githubusercontent.com/domainry/praxis-code/main/documentation/src/pages/recipes/data/recipes/rpi-iterate.yaml -o ~/.agents/recipes/rpi-iterate.yaml
 
-curl -sL https://raw.githubusercontent.com/aaif-goose/goose/main/documentation/src/pages/recipes/data/recipes/subrecipes/rpi-codebase-locator.yaml -o ~/.config/goose/recipes/subrecipes/rpi-codebase-locator.yaml
-curl -sL https://raw.githubusercontent.com/aaif-goose/goose/main/documentation/src/pages/recipes/data/recipes/subrecipes/rpi-codebase-analyzer.yaml -o ~/.config/goose/recipes/subrecipes/rpi-codebase-analyzer.yaml
-curl -sL https://raw.githubusercontent.com/aaif-goose/goose/main/documentation/src/pages/recipes/data/recipes/subrecipes/rpi-pattern-finder.yaml -o ~/.config/goose/recipes/subrecipes/rpi-pattern-finder.yaml
+curl -sL https://raw.githubusercontent.com/domainry/praxis-code/main/documentation/src/pages/recipes/data/recipes/subrecipes/rpi-codebase-locator.yaml -o ~/.agents/recipes/subrecipes/rpi-codebase-locator.yaml
+curl -sL https://raw.githubusercontent.com/domainry/praxis-code/main/documentation/src/pages/recipes/data/recipes/subrecipes/rpi-codebase-analyzer.yaml -o ~/.agents/recipes/subrecipes/rpi-codebase-analyzer.yaml
+curl -sL https://raw.githubusercontent.com/domainry/praxis-code/main/documentation/src/pages/recipes/data/recipes/subrecipes/rpi-pattern-finder.yaml -o ~/.agents/recipes/subrecipes/rpi-pattern-finder.yaml
 ```
 </details>
 

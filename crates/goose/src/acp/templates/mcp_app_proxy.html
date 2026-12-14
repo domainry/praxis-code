@@ -3,6 +3,7 @@
   <head>
     <meta charset="utf-8"/>
     <meta name="referrer" content="no-referrer"/>
+    <meta http-equiv="x-dns-prefetch-control" content="off"/>
     <meta name="color-scheme" content="light dark"/>
     <meta http-equiv="Content-Security-Policy" content="{{OUTER_CSP}}"/>
     <title>MCP App Sandbox</title>
@@ -27,78 +28,21 @@
       (function () {
         'use strict';
 
-        var GUEST_HOSTS = { '127.0.0.1': 'http://127.0.0.1' };
-        var GUEST_PATH = '/mcp-app-guest';
-        var NONCE_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-        var PORT_PATTERN = /^[0-9]{1,5}$/;
+        var UPLOAD_TICKET = {{UPLOAD_TICKET_JSON}};
+        var CONFIGURED_COLOR_SCHEME = {{COLOR_SCHEME_JSON}};
+        var MAX_BRIDGE_MESSAGE_BYTES = 1024 * 1024;
+        var MAX_RESOURCE_MESSAGE_BYTES = 2 * 1024 * 1024 + 64 * 1024;
+        var GUEST_PATH = '/mcp-app-proxy/guest';
+        var TICKET_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
         let guestIframe = null;
-        let guestOrigin = null;
+        let guestGeneration = 0;
 
         function getProxyParams() {
-          var params = new URLSearchParams(window.location.search);
-          var colorScheme = params.get('color_scheme');
           return {
-            secret: params.get('secret') || '',
-            baseUrl: getProxyBaseUrl(),
-            colorScheme: colorScheme === 'light' || colorScheme === 'dark' ? colorScheme : null
-          };
-        }
-
-        function getProxyBaseUrl() {
-          var marker = '/mcp-app-proxy';
-          var path = window.location.pathname || '';
-          var markerIndex = path.lastIndexOf(marker);
-          var prefix = markerIndex === -1 ? '' : path.slice(0, markerIndex);
-          return window.location.origin + prefix;
-        }
-
-        function buildGuestTarget(rawUrl) {
-          var parsed;
-          try {
-            parsed = new URL(rawUrl);
-          } catch (e) {
-            throw new Error('Invalid guest URL');
-          }
-
-          if (parsed.protocol !== 'http:') {
-            throw new Error('Disallowed guest URL scheme: ' + parsed.protocol);
-          }
-
-          var hostBase = Object.prototype.hasOwnProperty.call(GUEST_HOSTS, parsed.hostname)
-            ? GUEST_HOSTS[parsed.hostname]
-            : null;
-          if (!hostBase) {
-            throw new Error('Guest URL is not on a loopback host');
-          }
-
-          if (!PORT_PATTERN.test(parsed.port)) {
-            throw new Error('Guest URL has no valid port');
-          }
-          var port = Number(parsed.port);
-          if (port < 1 || port > 65535) {
-            throw new Error('Guest URL port out of range');
-          }
-
-          if (parsed.pathname !== GUEST_PATH || parsed.hash || parsed.username || parsed.password) {
-            throw new Error('Unexpected guest URL layout');
-          }
-
-          var keys = Array.from(parsed.searchParams.keys());
-          var nonce = parsed.searchParams.get('nonce');
-          if (keys.length !== 1 || keys[0] !== 'nonce' || !nonce || !NONCE_PATTERN.test(nonce)) {
-            throw new Error('Unexpected guest URL query');
-          }
-
-          var origin = hostBase + ':' + String(port);
-
-          if (origin === window.location.origin) {
-            throw new Error('Guest must not share the proxy origin');
-          }
-
-          return {
-            origin: origin,
-            src: origin + GUEST_PATH + '?nonce=' + encodeURIComponent(nonce)
+            colorScheme: CONFIGURED_COLOR_SCHEME === 'light' || CONFIGURED_COLOR_SCHEME === 'dark'
+              ? CONFIGURED_COLOR_SCHEME
+              : null
           };
         }
 
@@ -112,55 +56,11 @@
           }
         }
 
-        function createColorSchemePrelude(colorScheme) {
-          var hostColorScheme = colorScheme === 'dark' ? 'dark' : 'light';
-          var matchMediaScript = [
-            '<scr' + 'ipt>',
-            '(function(){',
-            'var nativeMatchMedia=window.matchMedia&&window.matchMedia.bind(window);',
-            'function normalizeColorScheme(value){return value==="dark"?"dark":"light";}',
-            'function setHostColorScheme(value){window.__mcpHostColorScheme=normalizeColorScheme(value);document.documentElement.style.colorScheme=window.__mcpHostColorScheme;if(document.body){document.body.style.colorScheme=window.__mcpHostColorScheme;}var meta=document.querySelector("meta[name=\\"color-scheme\\"]");if(meta){meta.setAttribute("content",window.__mcpHostColorScheme);}}',
-            'setHostColorScheme(' + JSON.stringify(hostColorScheme) + ');',
-            'document.addEventListener("DOMContentLoaded",function(){setHostColorScheme(window.__mcpHostColorScheme);});',
-            'if(nativeMatchMedia){window.matchMedia=function(query){var normalized=String(query).replace(/\\s+/g," ").trim().toLowerCase();var isDark=normalized==="(prefers-color-scheme: dark)";var isLight=normalized==="(prefers-color-scheme: light)";if(!isDark&&!isLight){return nativeMatchMedia(query);}return {matches:isDark?window.__mcpHostColorScheme==="dark":window.__mcpHostColorScheme==="light",media:String(query),onchange:null,addListener:function(){},removeListener:function(){},addEventListener:function(){},removeEventListener:function(){},dispatchEvent:function(){return false;}};};}',
-            'window.addEventListener("message",function(event){var data=event.data;if(!data||data.method!=="ui/notifications/host-context-changed"){return;}var theme=data.params&&data.params.theme;if(theme==="light"||theme==="dark"){setHostColorScheme(theme);}});',
-            '})();',
-            '</scr' + 'ipt>'
-          ].join('');
-
-          return '<meta name="color-scheme" content="' + hostColorScheme + '"><style id="mcp-app-host-color-scheme">:root{color-scheme:' + hostColorScheme + ';}html,body{background-color:transparent;}</style>' + matchMediaScript;
-        }
-
-        function injectGuestColorScheme(html, colorScheme) {
-          if (!colorScheme) {
-            return html;
-          }
-
-          var prelude = createColorSchemePrelude(colorScheme);
-          var cleanedHtml = html.replace(/<meta\s+[^>]*name\s*=\s*["']color-scheme["'][^>]*>/gi, '');
-
-          if (/<head\b[^>]*>/i.test(cleanedHtml)) {
-            return cleanedHtml.replace(/<head\b[^>]*>/i, function (match) {
-              return match + prelude;
-            });
-          }
-
-          if (/<html\b[^>]*>/i.test(cleanedHtml)) {
-            return cleanedHtml.replace(/<html\b[^>]*>/i, function (match) {
-              return match + '<head>' + prelude + '</head>';
-            });
-          }
-
-          return prelude + cleanedHtml;
-        }
-
         function renderSandboxError(message) {
           if (guestIframe) {
             guestIframe.remove();
             guestIframe = null;
           }
-          guestOrigin = null;
-
           document.body.textContent = '';
           var errorElement = document.createElement('div');
           errorElement.setAttribute('role', 'alert');
@@ -169,74 +69,102 @@
           document.body.appendChild(errorElement);
         }
 
-        async function storeGuestHtml(html) {
-          var proxyParams = getProxyParams();
-          var cspMeta = document.querySelector('meta[http-equiv="Content-Security-Policy"]');
-          var response = await fetch(proxyParams.baseUrl + '/mcp-app-guest', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              secret: proxyParams.secret,
-              html: html,
-              csp: cspMeta ? cspMeta.content : ''
-            })
-          });
-
-          if (!response.ok) {
-            throw new Error('Failed to store guest HTML: ' + response.status);
+        function bridgeMessageAllowed(data, fromGuest, maximumBytes) {
+          if (!data || typeof data !== 'object' || data.jsonrpc !== '2.0') {
+            return false;
           }
 
-          var data = await response.json();
-          if (typeof data.guestUrl !== 'string') {
-            throw new Error('Guest URL missing from store response');
+          if (typeof data.method === 'string') {
+            var sandboxMethod = data.method.indexOf('ui/notifications/sandbox-') === 0;
+            if (data.method.length > 128 ||
+                (sandboxMethod && (fromGuest || data.method !== 'ui/notifications/sandbox-resource-ready')) ||
+                data.method.indexOf('_goose/') === 0 ||
+                data.method.indexOf('_praxis/') === 0) {
+              return false;
+            }
           }
-          return buildGuestTarget(data.guestUrl);
+
+          try {
+            return new TextEncoder().encode(JSON.stringify(data)).byteLength <= maximumBytes;
+          } catch (e) {
+            return false;
+          }
         }
 
-        async function createGuestIframe(html, permissions) {
+        function buildGuestTarget(rawUrl) {
+          var parsed;
+          try {
+            parsed = new URL(rawUrl, window.location.origin);
+          } catch (e) {
+            throw new Error('Invalid guest URL');
+          }
+          var keys = Array.from(parsed.searchParams.keys());
+          var ticket = parsed.searchParams.get('ticket');
+          if (parsed.origin !== window.location.origin ||
+              parsed.pathname !== GUEST_PATH || parsed.hash ||
+              parsed.username || parsed.password ||
+              keys.length !== 1 || keys[0] !== 'ticket' ||
+              !ticket || !TICKET_PATTERN.test(ticket)) {
+            throw new Error('Invalid guest URL');
+          }
+          return parsed.pathname + parsed.search;
+        }
+
+        async function storeGuestHtml(html) {
+          if (!UPLOAD_TICKET) {
+            throw new Error('Guest upload ticket is unavailable');
+          }
+          var ticket = UPLOAD_TICKET;
+          UPLOAD_TICKET = '';
+          var response = await fetch('/mcp-app-proxy/guests', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'text/html; charset=utf-8',
+              'X-MCP-App-Ticket': ticket
+            },
+            body: html,
+            cache: 'no-store',
+            credentials: 'omit',
+            redirect: 'error',
+            referrerPolicy: 'no-referrer'
+          });
+          if (!response.ok) {
+            throw new Error('Guest upload failed');
+          }
+          var result = await response.json();
+          if (!result || typeof result.guestUrl !== 'string') {
+            throw new Error('Guest URL missing');
+          }
+          return buildGuestTarget(result.guestUrl);
+        }
+
+        async function createGuestIframe(html) {
+          var generation = ++guestGeneration;
           if (guestIframe) {
             guestIframe.remove();
           }
-          guestOrigin = null;
 
           var iframe = document.createElement('iframe');
           guestIframe = iframe;
-          iframe.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms');
+          iframe.setAttribute('sandbox', 'allow-scripts');
           iframe.referrerPolicy = 'no-referrer';
-
-          var allowList = [];
-          if (permissions && permissions.camera) allowList.push('camera');
-          if (permissions && permissions.microphone) allowList.push('microphone');
-          if (permissions && permissions.geolocation) allowList.push('geolocation');
-          if (permissions && permissions.clipboardWrite) allowList.push('clipboard-write');
-          if (allowList.length > 0) {
-            iframe.setAttribute('allow', allowList.join('; '));
-          }
 
           var proxyParams = getProxyParams();
           var colorScheme = proxyParams.colorScheme || 'light dark';
           iframe.style.cssText = 'width:100%; height:100%; border:none; background-color:transparent;';
           iframe.style.setProperty('color-scheme', colorScheme);
-          var guestHtml = injectGuestColorScheme(html, proxyParams.colorScheme);
 
-          var guestTarget;
           try {
-            guestTarget = await storeGuestHtml(guestHtml);
+            iframe.src = await storeGuestHtml(html);
           } catch (e) {
-            if (guestIframe !== iframe) {
-              return;
+            if (generation === guestGeneration) {
+              renderSandboxError('Unable to load MCP app sandbox.');
             }
-            console.error('Failed to store MCP app guest HTML:', e);
-            renderSandboxError('Unable to load MCP app sandbox.');
             return;
           }
-
-          if (guestIframe !== iframe) {
+          if (generation !== guestGeneration || guestIframe !== iframe) {
             return;
           }
-
-          guestOrigin = guestTarget.origin;
-          iframe.src = guestTarget.src;
           document.body.appendChild(iframe);
         }
 
@@ -246,7 +174,10 @@
           }
 
           var data = event.data;
-          if (!data || typeof data !== 'object') {
+          var maximumBytes = data && data.method === 'ui/notifications/sandbox-resource-ready'
+            ? MAX_RESOURCE_MESSAGE_BYTES
+            : MAX_BRIDGE_MESSAGE_BYTES;
+          if (!bridgeMessageAllowed(data, false, maximumBytes)) {
             return;
           }
 
@@ -259,12 +190,16 @@
 
           if (data.method === 'ui/notifications/sandbox-resource-ready') {
             var params = data.params || {};
-            createGuestIframe(params.html || '', params.permissions || null);
+            if (typeof params.html !== 'string' || params.html.length === 0) {
+              renderSandboxError('Unable to load MCP app sandbox.');
+              return;
+            }
+            createGuestIframe(params.html);
             return;
           }
 
-          if (guestIframe && guestIframe.contentWindow && guestOrigin) {
-            guestIframe.contentWindow.postMessage(data, guestOrigin);
+          if (guestIframe && guestIframe.contentWindow) {
+            guestIframe.contentWindow.postMessage(data, '*');
           }
         }
 
@@ -273,12 +208,12 @@
             return;
           }
 
-          if (guestOrigin && event.origin !== guestOrigin) {
+          if (event.origin !== 'null') {
             return;
           }
 
           var data = event.data;
-          if (!data || typeof data !== 'object') {
+          if (!bridgeMessageAllowed(data, true, MAX_BRIDGE_MESSAGE_BYTES)) {
             return;
           }
 
@@ -294,6 +229,12 @@
         }
 
         window.addEventListener('message', handleMessage);
+        try {
+          window.history.replaceState(null, '', window.location.pathname);
+        } catch (e) {
+          renderSandboxError('Unable to initialize MCP app sandbox.');
+          return;
+        }
         applyProxyColorScheme();
         window.parent.postMessage({
           jsonrpc: '2.0',

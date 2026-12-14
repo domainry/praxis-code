@@ -4,4 +4,4 @@ mod full;
 
 pub use common::*;
 #[cfg(feature = "scheduler")]
-pub use full::Scheduler;
+pub use full::{normalize_cron_expression, Scheduler};

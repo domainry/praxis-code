@@ -23,6 +23,10 @@ pub struct LoggingConfig<'a> {
     /// Whether the file layer should use JSON formatting. When false, uses plain text
     /// with source file path included.
     pub json: bool,
+    /// Whether this process is a tenant Runtime with an adversarial user-code boundary.
+    /// Managed Runtime exports only a closed, low-sensitivity trace profile and never
+    /// installs generic OTLP logs, metrics, or content-oriented observers.
+    pub managed_runtime: bool,
 }
 
 /// Build the `EnvFilter`. If `RUST_LOG` is set, use it as-is. Otherwise build a
@@ -53,55 +57,63 @@ fn build_env_filter(extra_directives: &[&str]) -> EnvFilter {
 pub fn build_logging_subscriber(
     config: &LoggingConfig<'_>,
 ) -> Result<impl SubscriberInitExt + Send + Sync + 'static> {
-    let log_dir = prepare_log_directory(config.component, true)?;
-    let timestamp = chrono::Local::now().format("%Y%m%d_%H%M%S").to_string();
-    let log_filename = match config.name {
-        Some(n) => format!("{}-{}.log", timestamp, n),
-        None => format!("{}.log", timestamp),
-    };
+    let mut layers: Vec<Box<dyn Layer<Registry> + Send + Sync>> = Vec::new();
 
-    let file_appender =
-        tracing_appender::rolling::RollingFileAppender::new(Rotation::NEVER, log_dir, log_filename);
+    if !config.managed_runtime {
+        let log_dir = prepare_log_directory(config.component, true)?;
+        let timestamp = chrono::Local::now().format("%Y%m%d_%H%M%S").to_string();
+        let log_filename = match config.name {
+            Some(n) => format!("{}-{}.log", timestamp, n),
+            None => format!("{}.log", timestamp),
+        };
+        let file_appender = tracing_appender::rolling::RollingFileAppender::new(
+            Rotation::NEVER,
+            log_dir,
+            log_filename,
+        );
+        let env_filter = build_env_filter(config.extra_directives);
 
-    let env_filter = build_env_filter(config.extra_directives);
+        if config.json {
+            let file_layer = fmt::layer()
+                .with_target(true)
+                .with_level(true)
+                .with_writer(file_appender)
+                .with_ansi(false)
+                .json();
+            layers.push(file_layer.with_filter(env_filter.clone()).boxed());
+        } else {
+            let file_layer = fmt::layer()
+                .with_target(true)
+                .with_level(true)
+                .with_writer(file_appender)
+                .with_ansi(false)
+                .with_file(true);
+            layers.push(file_layer.with_filter(env_filter.clone()).boxed());
+        }
 
-    let mut layers: Vec<Box<dyn Layer<Registry> + Send + Sync>> = if config.json {
-        let file_layer = fmt::layer()
-            .with_target(true)
-            .with_level(true)
-            .with_writer(file_appender)
-            .with_ansi(false)
-            .json();
-        vec![file_layer.with_filter(env_filter.clone()).boxed()]
-    } else {
-        let file_layer = fmt::layer()
-            .with_target(true)
-            .with_level(true)
-            .with_writer(file_appender)
-            .with_ansi(false)
-            .with_file(true);
-        vec![file_layer.with_filter(env_filter.clone()).boxed()]
-    };
-
-    if config.console {
-        let console_layer = fmt::layer()
-            .with_writer(std::io::stderr)
-            .with_target(true)
-            .with_level(true)
-            .with_file(true)
-            .with_ansi(false)
-            .with_line_number(true)
-            .pretty();
-        layers.push(console_layer.with_filter(env_filter).boxed());
+        if config.console {
+            let console_layer = fmt::layer()
+                .with_writer(std::io::stderr)
+                .with_target(true)
+                .with_level(true)
+                .with_file(true)
+                .with_ansi(false)
+                .with_line_number(true)
+                .pretty();
+            layers.push(console_layer.with_filter(env_filter).boxed());
+        }
     }
 
     #[cfg(feature = "otel")]
     layers.extend(crate::otel::otlp::init_otlp_layers(
         crate::config::Config::global(),
+        config.managed_runtime,
     ));
 
-    if let Some(langfuse) = crate::tracing::langfuse_layer::create_langfuse_observer() {
-        layers.push(langfuse.with_filter(LevelFilter::DEBUG).boxed());
+    if !config.managed_runtime {
+        if let Some(langfuse) = crate::tracing::langfuse_layer::create_langfuse_observer()? {
+            layers.push(langfuse.with_filter(LevelFilter::DEBUG).boxed());
+        }
     }
 
     Ok(Registry::default().with(layers))

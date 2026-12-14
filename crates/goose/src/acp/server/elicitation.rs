@@ -34,11 +34,7 @@ impl super::AcpConnection {
             requested_schema,
         } = form;
         if !self.supports_acp_elicitation() {
-            warn!(
-                session_id = %session_id,
-                elicitation_id = %elicitation_id,
-                "ACP client does not support form elicitation"
-            );
+            warn!("ACP client does not support form elicitation");
             record_acp_elicitation_response(
                 &self.services.session_manager,
                 session_id,
@@ -54,11 +50,7 @@ impl super::AcpConnection {
             .and_then(|url| url.as_str())
             .is_some()
         {
-            warn!(
-                session_id = %session_id,
-                elicitation_id = %elicitation_id,
-                "ACP URL elicitation is not supported"
-            );
+            warn!("ACP URL elicitation is not supported");
             record_acp_elicitation_response(
                 &self.services.session_manager,
                 session_id,
@@ -72,7 +64,7 @@ impl super::AcpConnection {
         let requested_schema: ElicitationSchema =
             match serde_json::from_value(requested_schema.clone()) {
                 Ok(schema) => schema,
-                Err(error) => {
+                Err(_) => {
                     record_acp_elicitation_response(
                         &self.services.session_manager,
                         session_id,
@@ -81,7 +73,7 @@ impl super::AcpConnection {
                     )
                     .await;
                     return Err(agent_client_protocol::Error::internal_error()
-                        .data(format!("Failed to parse ACP elicitation schema: {error}")));
+                        .data("ACP elicitation schema is invalid"));
                 }
             };
         let requester = self
@@ -108,18 +100,13 @@ impl super::AcpConnection {
         let callback_session_manager = Arc::clone(&self.services.session_manager);
         let callback_session_id = session_id.to_string();
         let callback_elicitation_id = elicitation_id.to_string();
-        if let Err(error) = cx
+        if cx
             .send_request(CreateElicitationRequestMessage(request))
             .on_receiving_result(move |result| async move {
                 let response = match result {
                     Ok(response) => elicitation_response_from_acp(response.0),
-                    Err(error) => {
-                        warn!(
-                            error = %error,
-                            session_id = %callback_session_id,
-                            elicitation_id = %callback_elicitation_id,
-                            "ACP elicitation request failed"
-                        );
+                    Err(_) => {
+                        warn!("ACP elicitation request failed");
                         ElicitationOutcome::Cancel
                     }
                 };
@@ -134,6 +121,7 @@ impl super::AcpConnection {
 
                 Ok(())
             })
+            .is_err()
         {
             record_acp_elicitation_response(
                 &self.services.session_manager,
@@ -142,7 +130,8 @@ impl super::AcpConnection {
                 ElicitationOutcome::Cancel,
             )
             .await;
-            return Err(error);
+            return Err(agent_client_protocol::Error::internal_error()
+                .data("ACP elicitation request could not be sent"));
         }
 
         Ok(())
@@ -216,8 +205,8 @@ fn elicitation_response_from_acp(response: CreateElicitationResponse) -> Elicita
         }
         AcpElicitationAction::Decline => ElicitationOutcome::Decline,
         AcpElicitationAction::Cancel => ElicitationOutcome::Cancel,
-        action => {
-            warn!(?action, "Unsupported ACP elicitation action");
+        _ => {
+            warn!("Unsupported ACP elicitation action");
             ElicitationOutcome::Cancel
         }
     }
@@ -229,19 +218,15 @@ async fn record_acp_elicitation_response(
     elicitation_id: &str,
     response: ElicitationOutcome,
 ) {
-    if let Err(error) = crate::elicitation::complete_elicitation_with_generated_message(
+    if crate::elicitation::complete_elicitation_with_generated_message(
         session_manager,
         session_id,
         elicitation_id,
         response,
     )
     .await
+    .is_err()
     {
-        warn!(
-            error = %error,
-            session_id = %session_id,
-            elicitation_id = %elicitation_id,
-            "Failed to record ACP elicitation response"
-        );
+        warn!("Failed to record ACP elicitation response");
     }
 }

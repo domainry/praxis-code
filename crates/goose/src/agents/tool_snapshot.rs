@@ -216,7 +216,7 @@ impl ToolSnapshot {
                 parts.push(part);
             }
         }
-        parts
+        crate::agents::moim::encode_extension_context_parts(parts)
     }
 
     pub async fn call(
@@ -253,6 +253,67 @@ impl ToolSnapshot {
             None => {
                 self.mcp
                     .call(tool_call, request, cancellation_token)
+                    .await?
+            }
+        };
+        Ok(services.applying_mutation(result, self.scope_id()))
+    }
+
+    pub async fn call_for_app(
+        &self,
+        tool_call: CallToolRequestParams,
+        app_extension: &str,
+        request: CallRequest,
+        cancellation_token: CancellationToken,
+        services: &Arc<StateMachineServices>,
+    ) -> Result<ToolCallResult, ErrorData> {
+        let extension_key = name_to_key(app_extension);
+        let catalog = self.platform_catalog().await;
+        let belongs_to_extension = |item: &&PlatformTool| {
+            get_tool_owner(&item.tool).as_deref() == Some(extension_key.as_str())
+        };
+        let item = catalog
+            .iter()
+            .filter(belongs_to_extension)
+            .find(|item| item.tool.name == tool_call.name)
+            .or_else(|| {
+                let owners = catalog
+                    .iter()
+                    .filter(belongs_to_extension)
+                    .map(|item| (item.tool.name.as_ref(), get_tool_owner(&item.tool)))
+                    .collect::<Vec<_>>();
+                recover_mangled_tool_name(
+                    &tool_call.name,
+                    owners.iter().map(|(name, owner)| (*name, owner.as_deref())),
+                )
+                .and_then(|recovered| {
+                    catalog
+                        .iter()
+                        .filter(belongs_to_extension)
+                        .find(|item| item.tool.name.as_ref() == recovered)
+                })
+            });
+        let result = match item {
+            Some(item) => {
+                if !crate::agents::reply_parts::is_tool_visible_to_app(&item.tool) {
+                    return Err(ErrorData::new(
+                        ErrorCode::INVALID_PARAMS,
+                        "Tool is not visible to app clients",
+                        None,
+                    ));
+                }
+                self.platform.call(
+                    item,
+                    tool_call,
+                    request,
+                    cancellation_token,
+                    Arc::new(self.clone()),
+                    Arc::clone(services),
+                )
+            }
+            None => {
+                self.mcp
+                    .call_for_app(tool_call, app_extension, request, cancellation_token)
                     .await?
             }
         };

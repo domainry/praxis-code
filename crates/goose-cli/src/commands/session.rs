@@ -333,22 +333,22 @@ pub async fn handle_session_export(
     Ok(())
 }
 
-pub async fn handle_session_import(input: String) -> Result<()> {
+pub async fn handle_session_import(input: String, format: String) -> Result<()> {
     let json = fs::read_to_string(&input)
         .with_context(|| format!("Failed to read session import file: {input}"))?;
 
-    let format = goose::session::import_formats::detect_format(&json);
-    let label = match format {
-        goose::session::import_formats::ImportFormat::Goose => "goose",
-        goose::session::import_formats::ImportFormat::ClaudeCode => "Claude Code",
-        goose::session::import_formats::ImportFormat::Codex => "Codex",
-        goose::session::import_formats::ImportFormat::Pi => "Pi",
+    let import_format = match format.as_str() {
+        "native" => goose::session::import_formats::ImportFormat::Native,
+        "claude-code" => goose::session::import_formats::ImportFormat::ClaudeCode,
+        "codex" => goose::session::import_formats::ImportFormat::Codex,
+        "pi" => goose::session::import_formats::ImportFormat::Pi,
+        _ => return Err(anyhow::anyhow!("Unsupported session import format")),
     };
-    println!("Detected format: {}", label);
+    let working_dir = std::env::current_dir().context("Failed to resolve working directory")?;
 
     let session_manager = SessionManager::instance();
     let session = session_manager
-        .import_session(&json, Some(SessionType::User))
+        .import_session(&json, import_format, working_dir, SessionType::User)
         .await?;
 
     println!("Session imported:");

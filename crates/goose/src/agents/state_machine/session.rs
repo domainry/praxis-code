@@ -69,6 +69,7 @@ impl EffectHandler<Session, GooseEffect> for SessionManager {
         }
         let compaction = usage::is_compaction(session, effects);
         usage::enrich(effects, compaction);
+        let usage_message_id = usage::observation_message_id(effects, compaction);
 
         for effect in effects.iter_mut() {
             match effect {
@@ -138,7 +139,14 @@ impl EffectHandler<Session, GooseEffect> for SessionManager {
                         .await?;
                 }
                 GooseEffect::RecordUsage(provider_usage) => {
-                    usage::record(self, session, provider_usage, compaction).await?;
+                    usage::record(
+                        self,
+                        session,
+                        provider_usage,
+                        compaction,
+                        usage_message_id.as_deref(),
+                    )
+                    .await?;
                 }
             }
         }
@@ -268,22 +276,6 @@ pub(crate) async fn run(
         "gen_ai.agent.name",
         crate::agents::gen_ai_telemetry::agent_name(&entry_session),
     );
-    let trace_input = if crate::agents::gen_ai_telemetry::capture_message_content() {
-        entry_session
-            .conversation()
-            .and_then(|conversation| {
-                crate::agents::state_machine::messages_since_kickoff(conversation).ok()
-            })
-            .and_then(|messages| messages.first())
-            .map(crate::conversation::message::Message::user_visible_content)
-            .map(|message| message.as_concat_text())
-            .filter(|text| !text.is_empty())
-    } else {
-        None
-    };
-    if let Some(input) = trace_input {
-        tracing::Span::current().record("trace_input", input.as_str());
-    }
 
     let runtime = TurnRuntime {
         session_manager: runtime,
@@ -312,27 +304,6 @@ pub(crate) async fn run(
     }
     let session = machine.finalize(&runtime, session_id, emit).await?;
     let turn_usage = runtime.usage.into_inner().unwrap();
-    let last_assistant_text = session
-        .conversation()
-        .and_then(|conversation| {
-            crate::agents::state_machine::messages_since_kickoff(conversation).ok()
-        })
-        .into_iter()
-        .flatten()
-        .rev()
-        .filter(|message| message.role == rmcp::model::Role::Assistant)
-        .map(crate::conversation::message::Message::user_visible_content)
-        .map(|message| message.as_concat_text())
-        .find(|text| !text.is_empty())
-        .unwrap_or_default();
-    if !last_assistant_text.is_empty() {
-        let span = tracing::Span::current();
-        if crate::agents::gen_ai_telemetry::capture_message_content() {
-            span.record("trace_output", last_assistant_text.as_str());
-            let output = crate::agents::gen_ai_telemetry::simple_output_json(&last_assistant_text);
-            span.record("gen_ai.output.messages", output.as_str());
-        }
-    }
     crate::agents::gen_ai_telemetry::record_usage(&tracing::Span::current(), &turn_usage);
     Ok(session)
 }

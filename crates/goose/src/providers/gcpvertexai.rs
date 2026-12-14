@@ -27,10 +27,10 @@ use crate::providers::formats::gcpvertexai::{
     DEFAULT_MODEL, KNOWN_MODELS,
 };
 use crate::providers::gcpauth::GcpAuth;
-use crate::providers::openai_compatible::{map_http_error_to_provider_error, sanitize_url};
+use crate::providers::openai_compatible::handle_status;
 use crate::providers::retry::RetryConfig;
 use oi_kit_providers::errors::ProviderError;
-use oi_kit_providers::http_status::{extract_retry_after, read_error_body};
+use oi_kit_providers::http_status::{extract_retry_after, read_text_response};
 use oi_kit_providers::request_log::{start_log, LoggerHandleExt};
 use rmcp::model::Tool;
 
@@ -207,7 +207,7 @@ impl GcpVertexAIProvider {
         let auth = GcpAuth::new().await?;
 
         // Load optional retry configuration from environment
-        let retry_config = Self::load_retry_config(config);
+        let retry_config = Self::load_retry_config(config)?;
 
         Ok(Self {
             client,
@@ -222,38 +222,33 @@ impl GcpVertexAIProvider {
     }
 
     /// Loads retry configuration from environment variables or uses defaults.
-    fn load_retry_config(config: &crate::config::Config) -> RetryConfig {
-        // Load max retries for 429 rate limit errors
+    fn load_retry_config(config: &crate::config::Config) -> Result<RetryConfig> {
         let max_retries = config
-            .get_param("GCP_MAX_RETRIES")
-            .ok()
-            .and_then(|v: String| v.parse::<usize>().ok())
+            .get_optional_param::<usize>("GCP_MAX_RETRIES")?
             .unwrap_or(DEFAULT_MAX_RETRIES);
 
         let initial_interval_ms = config
-            .get_param("GCP_INITIAL_RETRY_INTERVAL_MS")
-            .ok()
-            .and_then(|v: String| v.parse::<u64>().ok())
+            .get_optional_param::<u64>("GCP_INITIAL_RETRY_INTERVAL_MS")?
             .unwrap_or(DEFAULT_INITIAL_RETRY_INTERVAL_MS);
 
         let backoff_multiplier = config
-            .get_param("GCP_BACKOFF_MULTIPLIER")
-            .ok()
-            .and_then(|v: String| v.parse::<f64>().ok())
+            .get_optional_param::<f64>("GCP_BACKOFF_MULTIPLIER")?
             .unwrap_or(DEFAULT_BACKOFF_MULTIPLIER);
+        anyhow::ensure!(
+            backoff_multiplier.is_finite() && backoff_multiplier > 0.0,
+            "GCP_BACKOFF_MULTIPLIER must be a positive finite number"
+        );
 
         let max_interval_ms = config
-            .get_param("GCP_MAX_RETRY_INTERVAL_MS")
-            .ok()
-            .and_then(|v: String| v.parse::<u64>().ok())
+            .get_optional_param::<u64>("GCP_MAX_RETRY_INTERVAL_MS")?
             .unwrap_or(DEFAULT_MAX_RETRY_INTERVAL_MS);
 
-        RetryConfig::new(
+        Ok(RetryConfig::new(
             max_retries,
             initial_interval_ms,
             backoff_multiplier,
             max_interval_ms,
-        )
+        ))
     }
 
     /// Determines the appropriate GCP location for model deployment.
@@ -263,8 +258,7 @@ impl GcpVertexAIProvider {
     /// 2. Global default location (Iowa)
     fn determine_location(config: &crate::config::Config) -> Result<String> {
         Ok(config
-            .get_param("GCP_LOCATION")
-            .ok()
+            .get_optional_param("GCP_LOCATION")?
             .filter(|location: &String| !location.trim().is_empty())
             .unwrap_or_else(|| GcpLocation::Iowa.to_string()))
     }
@@ -328,18 +322,20 @@ impl GcpVertexAIProvider {
 
             let auth_header = match self.get_auth_header().await {
                 Ok(header) => header,
-                Err(e) => {
+                Err(_) => {
                     if retried_auth {
-                        return Err(ProviderError::Authentication(e.to_string()));
+                        return Err(ProviderError::Authentication(
+                            "gcloud authentication failed".to_string(),
+                        ));
                     }
                     retried_auth = true;
-                    if let Err(reload_error) = self.auth.refresh_credentials().await {
-                        return Err(ProviderError::Authentication(format!(
-                            "{e}; reloading gcloud credentials failed: {reload_error}"
-                        )));
+                    if self.auth.refresh_credentials().await.is_err() {
+                        return Err(ProviderError::Authentication(
+                            "gcloud credential reload failed".to_string(),
+                        ));
                     }
                     tracing::info!(
-                        "gcloud token exchange failed ({e}); reloaded credentials and retrying"
+                        "gcloud token exchange failed; reloaded credentials and retrying"
                     );
                     continue;
                 }
@@ -378,11 +374,15 @@ impl GcpVertexAIProvider {
                     );
                 }
                 let headers = response.headers().clone();
-                let body = read_error_body(response).await.unwrap_or_default();
+                let body = read_text_response(response).await?;
                 let (err, sleep_for) =
                     map_429_retry(&headers, &body, rate_limit_attempts, &self.retry_config);
-                if let ProviderError::RateLimitExceeded { details, .. } = &err {
-                    tracing::warn!("429 (attempt {rate_limit_attempts}/{max_retries}): {details}");
+                if matches!(&err, ProviderError::RateLimitExceeded { .. }) {
+                    tracing::warn!(
+                        attempt = rate_limit_attempts,
+                        max_attempts = max_retries,
+                        "Provider rate limited request"
+                    );
                 }
                 last_error = Some(err);
                 sleep(sleep_for).await;
@@ -413,9 +413,9 @@ impl GcpVertexAIProvider {
                     )));
                 }
                 retried_auth = true;
-                if let Err(reload_error) = self.auth.refresh_credentials().await {
+                if self.auth.refresh_credentials().await.is_err() {
                     return Err(ProviderError::Authentication(format!(
-                        "Authentication failed with status: {status}; reloading gcloud credentials failed: {reload_error}"
+                        "Authentication failed with status: {status}; gcloud credential reload failed"
                     )));
                 }
                 tracing::info!(
@@ -423,10 +423,12 @@ impl GcpVertexAIProvider {
                 );
                 continue;
             } else {
-                let url = sanitize_url(response.url().as_str());
-                let response_text = read_error_body(response).await.unwrap_or_default();
-                let payload = serde_json::from_str::<Value>(&response_text).ok();
-                return Err(map_http_error_to_provider_error(status, payload, &url));
+                return match handle_status(response).await {
+                    Err(error) => Err(error),
+                    Ok(_) => Err(ProviderError::RequestFailed(
+                        "Provider returned an invalid status transition".to_string(),
+                    )),
+                };
             }
         }
     }
@@ -460,14 +462,10 @@ impl GcpVertexAIProvider {
         }
 
         match &result {
-            Err(ProviderError::RequestFailed(msg)) => {
-                let model_name = context.model.to_string();
-                let configured_location = &self.location;
+            Err(ProviderError::RequestFailed(_)) => {
                 let known_location = context.model.known_location().to_string();
 
-                tracing::warn!(
-                    "Trying known location {known_location} for {model_name} instead of {configured_location}: {msg}"
-                );
+                tracing::warn!("Retrying Vertex AI request in the model's known location");
 
                 self.post_stream_with_location(model, payload, context, &known_location)
                     .await
@@ -478,8 +476,8 @@ impl GcpVertexAIProvider {
 
     async fn filter_by_org_policy(&self, models: Vec<String>) -> Vec<String> {
         let Ok(auth_header) = self.get_auth_header().await else {
-            tracing::debug!("Could not get auth header for org policy check, returning all models");
-            return models;
+            tracing::warn!("Could not authorize the organization policy check; hiding models");
+            return Vec::new();
         };
 
         let url = format!(
@@ -501,17 +499,17 @@ impl GcpVertexAIProvider {
             .await
         {
             Ok(r) => r,
-            Err(e) => {
-                tracing::debug!("Failed to fetch org policy: {e}, returning all models");
-                return models;
+            Err(_) => {
+                tracing::warn!("Failed to fetch organization policy; hiding models");
+                return Vec::new();
             }
         };
 
         let json = match response.json::<Value>().await {
             Ok(j) => j,
-            Err(e) => {
-                tracing::debug!("Failed to parse org policy response: {e}, returning all models");
-                return models;
+            Err(_) => {
+                tracing::warn!("Failed to parse organization policy; hiding models");
+                return Vec::new();
             }
         };
 
@@ -670,8 +668,8 @@ impl Provider for GcpVertexAIProvider {
         let response = self
             .post_stream(model_config, &request, &context)
             .await
-            .inspect_err(|e| {
-                let _ = log.error(e);
+            .inspect_err(|_| {
+                let _ = log.request_failed();
             })?;
 
         let stream = response.bytes_stream().map_err(io::Error::other);
@@ -731,6 +729,22 @@ mod tests {
         TokenExchange,
     }
 
+    #[test]
+    fn location_defaults_only_when_missing() {
+        let config_file = tempfile::NamedTempFile::new().unwrap();
+        let secrets_file = tempfile::NamedTempFile::new().unwrap();
+        let config =
+            crate::config::Config::new_with_file_secrets(config_file.path(), secrets_file.path())
+                .unwrap();
+
+        assert_eq!(
+            GcpVertexAIProvider::determine_location(&config).unwrap(),
+            GcpLocation::Iowa.to_string()
+        );
+        std::fs::write(config_file.path(), "GCP_LOCATION: [invalid").unwrap();
+        assert!(GcpVertexAIProvider::determine_location(&config).is_err());
+    }
+
     #[test_case::test_case(AuthenticationFailure::Http(401), false; "401_missing_file")]
     #[test_case::test_case(AuthenticationFailure::Http(403), false; "403_missing_file")]
     #[test_case::test_case(AuthenticationFailure::TokenExchange, false; "token_failure_missing_file")]
@@ -751,19 +765,22 @@ mod tests {
         let tokens = MockServer::start().await;
         let metadata = MockServer::start().await;
         let vertex = MockServer::start().await;
+        let token_uri = format!("{}/token", tokens.uri());
         let credentials = |account| {
             serde_json::json!({
                 "type": "authorized_user",
                 "client_id": account,
                 "client_secret": "test-secret",
                 "refresh_token": "test-refresh",
-                "token_uri": tokens.uri(),
+                "token_uri": token_uri,
             })
             .to_string()
         };
-        tokio::fs::write(&credential_path, credentials("original"))
-            .await
-            .unwrap();
+        crate::providers::private_file::write_private_file(
+            &credential_path,
+            &credentials("original"),
+        )
+        .unwrap();
         Mock::given(method("GET"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "access_token": "ambient-service-account", "expires_in": 3600,
@@ -805,9 +822,11 @@ mod tests {
                 .await;
         }
         if replace {
-            tokio::fs::write(&credential_path, credentials("replacement"))
-                .await
-                .unwrap();
+            crate::providers::private_file::write_private_file(
+                &credential_path,
+                &credentials("replacement"),
+            )
+            .unwrap();
             Mock::given(method("POST"))
                 .and(body_string_contains("client_id=replacement"))
                 .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -848,7 +867,7 @@ mod tests {
             assert!(matches!(
                 result,
                 Err(ProviderError::Authentication(message))
-                    if message.contains("Failed to read credentials from")
+                    if message.contains("gcloud credential reload failed")
             ));
         }
         let initial_requests = usize::from(matches!(failure, AuthenticationFailure::Http(_)));

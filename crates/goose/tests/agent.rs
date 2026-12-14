@@ -44,11 +44,7 @@ mod tests {
 
         #[async_trait]
         impl SchedulerTrait for SessionsMockScheduler {
-            async fn add_scheduled_job(
-                &self,
-                _job: ScheduledJob,
-                _copy: bool,
-            ) -> Result<(), SchedulerError> {
+            async fn add_scheduled_job(&self, _job: ScheduledJob) -> Result<(), SchedulerError> {
                 Ok(())
             }
 
@@ -72,11 +68,7 @@ mod tests {
                 Vec::new()
             }
 
-            async fn remove_scheduled_job(
-                &self,
-                _id: &str,
-                _remove: bool,
-            ) -> Result<(), SchedulerError> {
+            async fn remove_scheduled_job(&self, _id: &str) -> Result<(), SchedulerError> {
                 Ok(())
             }
 
@@ -157,11 +149,7 @@ mod tests {
 
         #[async_trait]
         impl SchedulerTrait for MockScheduler {
-            async fn add_scheduled_job(
-                &self,
-                job: ScheduledJob,
-                _copy: bool,
-            ) -> Result<(), SchedulerError> {
+            async fn add_scheduled_job(&self, job: ScheduledJob) -> Result<(), SchedulerError> {
                 let mut jobs = self.jobs.lock().await;
                 jobs.push(job);
                 Ok(())
@@ -190,11 +178,7 @@ mod tests {
                 jobs.clone()
             }
 
-            async fn remove_scheduled_job(
-                &self,
-                id: &str,
-                _remove: bool,
-            ) -> Result<(), SchedulerError> {
+            async fn remove_scheduled_job(&self, id: &str) -> Result<(), SchedulerError> {
                 let mut jobs = self.jobs.lock().await;
                 if let Some(pos) = jobs.iter().position(|job| job.id == id) {
                     jobs.remove(pos);
@@ -277,7 +261,8 @@ mod tests {
 
         #[tokio::test]
         async fn test_no_schedule_management_tool_without_scheduler() {
-            let services = StateMachineServices::with_config(StateMachineServicesConfig::cli());
+            let services =
+                StateMachineServices::with_config(StateMachineServicesConfig::cli().unwrap());
             let session_id = add_scheduler_extension(&services).await;
 
             let tools = services.list_tools(&session_id, None).await.unwrap();
@@ -538,7 +523,8 @@ mod tests {
 
         #[tokio::test]
         async fn test_max_turns_limit() -> Result<()> {
-            let services = StateMachineServices::with_config(StateMachineServicesConfig::cli());
+            let services =
+                StateMachineServices::with_config(StateMachineServicesConfig::cli().unwrap());
             let provider = Arc::new(MockToolProvider::new());
             let user_message = Message::user().with_text("Hello");
 
@@ -900,7 +886,7 @@ mod tests {
                     available_tools: vec![],
                 },
             };
-            set_extension(todo_extension_entry);
+            set_extension(todo_extension_entry).unwrap();
 
             // Create agent with session_id from the start
             let temp_dir = tempfile::tempdir().unwrap();
@@ -2486,7 +2472,8 @@ mod tests {
             provider: Arc<dyn Provider>,
             session_name: &str,
         ) -> Result<(Vec<Message>, Vec<Message>)> {
-            let services = StateMachineServices::with_config(StateMachineServicesConfig::cli());
+            let services =
+                StateMachineServices::with_config(StateMachineServicesConfig::cli().unwrap());
             let session = services
                 .session_manager
                 .create_session(
@@ -2582,7 +2569,7 @@ mod tests {
         async fn test_empty_response_with_steer_persists_empty_message() -> Result<()> {
             let services = StateMachineServices::with_config(StateMachineServicesConfig {
                 disable_session_naming: true,
-                ..StateMachineServicesConfig::cli()
+                ..StateMachineServicesConfig::cli().unwrap()
             });
             let session = services
                 .session_manager

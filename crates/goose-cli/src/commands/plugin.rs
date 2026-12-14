@@ -1,5 +1,6 @@
 use anyhow::Result;
 use console::style;
+use std::path::Path;
 
 pub fn handle_plugin_install(url: &str, auto_update: bool) -> Result<()> {
     let install = goose::plugins::install_plugin_with_options(
@@ -31,6 +32,17 @@ pub fn handle_plugin_update(name: &str) -> Result<()> {
     );
     print_plugin_install(&install);
 
+    Ok(())
+}
+
+pub fn handle_plugin_enabled(path: &Path, enabled: bool) -> Result<()> {
+    let canonical = goose::plugins::set_plugin_enabled(path, enabled)?;
+    let action = if enabled { "Enabled" } else { "Disabled" };
+    println!(
+        "{} {action} plugin at {}",
+        style("✓").green(),
+        canonical.display()
+    );
     Ok(())
 }
 

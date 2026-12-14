@@ -22,10 +22,8 @@ Check out the [step-by-step tutorials](/docs/category/mcp-servers) for adding an
 goose includes several built-in extensions you can start using out of the box:
 
 - [Developer](/docs/mcp/developer-mcp): Provides a set of general development tools that are useful for software development. The Developer extension is **enabled by default**.
-- [Computer Controller](/docs/mcp/computer-controller-mcp): Provides general computer control tools for webscraping, file caching, and automations.
 - [Memory](/docs/mcp/memory-mcp): Teaches goose to remember your preferences as you use it.
 - [Tutorial](/docs/mcp/tutorial-mcp): Provides interactive tutorials for learning about goose.
-- [Auto Visualiser](/docs/mcp/autovisualiser-mcp): Automatically generates graphical data visualizations in conversations.
 
 :::warning Access Control
 goose operates autonomously by default. Combined with the Developer extension's tools, this means goose can execute commands and modify files without your approval. If you want more control over this behavior, you can configure the [goose permission mode](/docs/guides/managing-tools/goose-permissions) and [tool permissions](/docs/guides/managing-tools/tool-permissions). See [Configuring Access Controls](/docs/mcp/developer-mcp#configuring-access-controls) for a brief overview.
@@ -74,7 +72,7 @@ Platform extensions are built-in extensions that provide global features like co
     5. Provide a timeout for the extension (in seconds).
     6. Press `Enter`.
 
-    **Example: Adding Built-in Extension**
+    **Example: Adding a Built-in Extension**
 
     ```
     ┌   goose-configure 
@@ -86,12 +84,12 @@ Platform extensions are built-in extensions that provide global features like co
     │  Built-in Extension 
     │
     ◇  Which built-in extension would you like to enable?
-    │  Auto Visualiser
+    │  Memory
     │        
     ◇  Please set the timeout for this tool (in secs):
     │  300
     │ 
-    └  Enabled Auto Visualiser extension    
+    └  Enabled Memory extension
     ```
   </TabItem>
 </Tabs>
@@ -326,10 +324,32 @@ extensions:
     cmd: npx
     args: [-y @modelcontextprotocol/server-github]
     enabled: true
-    envs: { "GITHUB_PERSONAL_ACCESS_TOKEN": "<YOUR_TOKEN>" }
+    env_keys: [GITHUB_PERSONAL_ACCESS_TOKEN]
+    envs: {}
     type: stdio
     timeout: 300
 ```
+
+Never place an environment value, token, password, or credential-bearing
+command argument in extension YAML or a recipe. Store the value with the
+interactive extension configuration flow (or provision the declared key in the
+local secret environment) and persist only `env_keys`. When one stored secret
+must be exposed to a differently named process variable, the `envs` value must
+be an exact reference such as `${GITHUB_SECRET}` rather than a literal value.
+
+For `streamable_http`, every custom header value must likewise be one exact
+declared secret reference. Store the complete wire value—including an auth
+scheme such as `Bearer `—as the secret:
+
+```yaml
+env_keys: [REMOTE_AUTHORIZATION]
+headers:
+  Authorization: ${REMOTE_AUTHORIZATION}
+```
+
+Remote MCP endpoints require HTTPS; literal loopback addresses may use HTTP.
+Query values must be empty or exact declared secret references. Userinfo
+credentials and URL fragments are rejected.
 
 #### Remote extensions with a pre-registered OAuth client
 
@@ -645,16 +665,16 @@ To enable a built-in extension while starting a session, run the following comma
 goose session --with-builtin "{extension_id}"
 ```
 
-For example, to enable the Developer and Computer Controller extensions and start a session, you'd run:
+For example, to enable the Developer and Memory extensions and start a session, you'd run:
 
 ```bash
-goose session --with-builtin "developer,computercontroller"
+goose session --with-builtin "developer,memory"
 ```
 
 Or alternatively:
 
 ```bash
-goose session --with-builtin developer --with-builtin computercontroller
+goose session --with-builtin developer --with-builtin memory
 ```
 
 

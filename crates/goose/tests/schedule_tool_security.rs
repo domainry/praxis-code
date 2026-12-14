@@ -30,11 +30,7 @@ impl MockScheduler {
 
 #[async_trait]
 impl SchedulerTrait for MockScheduler {
-    async fn add_scheduled_job(
-        &self,
-        job: ScheduledJob,
-        _copy: bool,
-    ) -> Result<(), SchedulerError> {
+    async fn add_scheduled_job(&self, job: ScheduledJob) -> Result<(), SchedulerError> {
         self.jobs.lock().await.push(job);
         Ok(())
     }
@@ -64,7 +60,7 @@ impl SchedulerTrait for MockScheduler {
         self.jobs.lock().await.clone()
     }
 
-    async fn remove_scheduled_job(&self, _id: &str, _remove: bool) -> Result<(), SchedulerError> {
+    async fn remove_scheduled_job(&self, _id: &str) -> Result<(), SchedulerError> {
         Ok(())
     }
 
@@ -124,6 +120,44 @@ async fn create_schedule(schedule_tool: &ScheduleTool, recipe_path: &Path) -> Re
         .await
         .map(|_| ())
         .map_err(|error| error.message.to_string())
+}
+
+#[tokio::test]
+async fn list_redacts_recipe_paths_parameters_and_integrity_metadata() {
+    let temp_dir = TempDir::new().unwrap();
+    let scheduler = Arc::new(MockScheduler::new());
+    scheduler.jobs.lock().await.push(ScheduledJob {
+        id: "nightly".to_string(),
+        source: "/private/host/recipe.yaml".to_string(),
+        cron: "0 0 0 * * *".to_string(),
+        last_run: None,
+        currently_running: false,
+        paused: false,
+        current_session_id: None,
+        process_start_time: None,
+        parameters: vec![("token".to_string(), "parameter-secret".to_string())],
+        origin_key: Some("origin-secret".to_string()),
+        recipe_sha256: "digest-secret".to_string(),
+    });
+    let tool = schedule_tool(&temp_dir, scheduler);
+
+    let result = tool
+        .execute(serde_json::json!({ "action": "list" }))
+        .await
+        .unwrap();
+    let ContentBlock::Text(content) = &result[0] else {
+        panic!("expected text content");
+    };
+
+    assert!(content.text.contains("nightly"));
+    for secret in [
+        "/private/host/recipe.yaml",
+        "parameter-secret",
+        "origin-secret",
+        "digest-secret",
+    ] {
+        assert!(!content.text.contains(secret));
+    }
 }
 
 #[tokio::test]
@@ -313,7 +347,7 @@ async fn rejects_fifo_without_blocking() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn accepts_symlink_to_regular_recipe_with_canonical_provenance() {
+async fn rejects_symlink_to_regular_recipe_without_following_it() {
     let temp_dir = TempDir::new().unwrap();
     let scheduler = Arc::new(MockScheduler::new());
     let tool = schedule_tool(&temp_dir, scheduler.clone());
@@ -326,15 +360,10 @@ async fn accepts_symlink_to_regular_recipe_with_canonical_provenance() {
     .unwrap();
     std::os::unix::fs::symlink(&target, &link).unwrap();
 
-    create_schedule(&tool, &link).await.unwrap();
+    let message = create_schedule(&tool, &link).await.unwrap_err();
 
-    let canonical_target = target.canonicalize().unwrap();
-    let jobs = scheduler.jobs.lock().await;
-    assert_eq!(jobs[0].source, canonical_target.to_string_lossy());
-    assert_eq!(
-        jobs[0].recipe_base_dir.as_deref(),
-        canonical_target.parent().and_then(Path::to_str)
-    );
+    assert_eq!(message, "Cannot read recipe file");
+    assert!(scheduler.jobs.lock().await.is_empty());
 }
 
 #[tokio::test]
@@ -370,11 +399,8 @@ async fn accepts_valid_regular_recipe() {
         scheduler.validated_recipes.lock().await.as_slice(),
         &[recipe.to_vec()]
     );
-    let canonical_path = path.canonicalize().unwrap();
+    let absolute_path = std::path::absolute(&path).unwrap();
     let jobs = scheduler.jobs.lock().await;
-    assert_eq!(jobs[0].source, canonical_path.to_string_lossy());
-    assert_eq!(
-        jobs[0].recipe_base_dir.as_deref(),
-        canonical_path.parent().and_then(Path::to_str)
-    );
+    assert_eq!(jobs[0].source, absolute_path.to_string_lossy());
+    assert_eq!(jobs[0].origin_key.as_ref().map(String::len), Some(64));
 }

@@ -4,8 +4,16 @@ use goose_acp_types::custom_requests::{SourceEntry, SourceType};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use tracing::warn;
+
+const MAX_SKILL_FILE_BYTES: usize = 1024 * 1024;
+const MAX_DISCOVERY_ENTRIES: usize = 4096;
+const MAX_DISCOVERY_DEPTH: usize = 16;
+const MAX_SUPPORTING_FILES: usize = 128;
+const MAX_SUPPORTING_RELATIVE_PATH_CHARACTERS: usize = 256;
+const MAX_SKILL_DESCRIPTION_CHARACTERS: usize = 512;
 
 /// A host-selected search root; earlier roots take precedence.
 #[derive(Debug, Clone)]
@@ -19,10 +27,9 @@ pub struct SkillRoot {
     /// Writability metadata copied to each entry. Discovery does not check
     /// permissions or enforce whether a host may modify the skill.
     pub writable: bool,
-    /// Retain lexical skill-directory and supporting-file paths (e.g. plugin links)
-    /// instead of canonicalizing the skill directory. Relative roots then produce
-    /// relative result paths; supply absolute roots when absolute paths are needed.
-    /// This does not change symlink traversal or confine reads to the root.
+    /// Retain lexical skill-directory and supporting-file paths (e.g. an explicitly
+    /// configured plugin-root link) instead of returning their canonical spelling.
+    /// Discovery never follows links below the selected root.
     pub preserve_path: bool,
 }
 
@@ -77,8 +84,15 @@ fn parse_skill_content(
         }
     };
 
-    if name.contains('/') {
-        warn!("Skill name '{}' contains '/', skipping", name);
+    if name.len() > 64 || !is_valid_skill_name(&name) {
+        warn!("Skill name is invalid; skipping");
+        return None;
+    }
+    if metadata.description.chars().count() > MAX_SKILL_DESCRIPTION_CHARACTERS
+        || metadata.description.contains('\r')
+        || metadata.description.contains('\n')
+    {
+        warn!("Skill description is invalid; skipping");
         return None;
     }
 
@@ -95,6 +109,37 @@ fn parse_skill_content(
     })
 }
 
+fn is_valid_skill_name(name: &str) -> bool {
+    let valid_slug = |value: &str| {
+        !value.is_empty()
+            && !value.starts_with('-')
+            && !value.ends_with('-')
+            && !value.contains("--")
+            && value.chars().all(|character| {
+                character.is_ascii_lowercase() || character.is_ascii_digit() || character == '-'
+            })
+    };
+
+    let mut parts = name.split(':');
+    let first = parts.next().unwrap_or_default();
+    let Some(second) = parts.next() else {
+        return valid_slug(first);
+    };
+    if parts.next().is_some() || !valid_slug(second) {
+        return false;
+    }
+    !first.is_empty()
+        && !first.starts_with(['-', '.'])
+        && !first.ends_with(['-', '.'])
+        && !first.contains("--")
+        && !first.contains("..")
+        && first.chars().all(|character| {
+            character.is_ascii_lowercase()
+                || character.is_ascii_digit()
+                || matches!(character, '-' | '.')
+        })
+}
+
 fn should_skip_dir(path: &Path) -> bool {
     matches!(
         path.file_name().and_then(|name| name.to_str()),
@@ -102,39 +147,96 @@ fn should_skip_dir(path: &Path) -> bool {
     )
 }
 
+struct DiscoveryBudget {
+    remaining_entries: usize,
+}
+
 fn walk_files_recursively<F, G>(
     dir: &Path,
-    visited_dirs: &mut HashSet<PathBuf>,
+    depth: usize,
+    budget: &mut DiscoveryBudget,
     should_descend: &mut G,
     visit_file: &mut F,
 ) where
     F: FnMut(&Path),
     G: FnMut(&Path) -> bool,
 {
-    let canonical_dir = match std::fs::canonicalize(dir) {
-        Ok(path) => path,
-        Err(_) => return,
-    };
-
-    if !visited_dirs.insert(canonical_dir) {
+    if depth > MAX_DISCOVERY_DEPTH || budget.remaining_entries == 0 {
         return;
     }
-
-    let entries = match std::fs::read_dir(dir) {
-        Ok(e) => e,
+    let mut entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries.flatten().collect::<Vec<_>>(),
         Err(_) => return,
     };
+    entries.sort_by_key(|entry| entry.file_name());
 
-    for entry in entries.flatten() {
+    for entry in entries {
+        if budget.remaining_entries == 0 {
+            break;
+        }
+        budget.remaining_entries -= 1;
         let path = entry.path();
-        if path.is_dir() {
-            if should_descend(&path) {
-                walk_files_recursively(&path, visited_dirs, should_descend, visit_file);
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
+        if file_type.is_dir() {
+            if depth < MAX_DISCOVERY_DEPTH && should_descend(&path) {
+                walk_files_recursively(&path, depth + 1, budget, should_descend, visit_file);
             }
-        } else if path.is_file() {
+        } else if file_type.is_file() {
             visit_file(&path);
         }
     }
+}
+
+fn read_regular_utf8_with_limit(path: &Path, max_bytes: usize) -> io::Result<String> {
+    let listed_metadata = std::fs::symlink_metadata(path)?;
+    if !listed_metadata.file_type().is_file() || listed_metadata.len() > max_bytes as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "skill source is not a bounded regular file",
+        ));
+    }
+
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_CLOEXEC | libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    let file = options.open(path)?;
+    let opened_metadata = file.metadata()?;
+    if !opened_metadata.is_file() || opened_metadata.len() > max_bytes as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "skill source is not a bounded regular file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if opened_metadata.nlink() != 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "skill source must have exactly one hard link",
+            ));
+        }
+    }
+
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1) as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "skill source exceeds its size limit",
+        ));
+    }
+    String::from_utf8(bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
 fn scan_skills_from_dir(
@@ -144,12 +246,19 @@ fn scan_skills_from_dir(
     preserve_path: bool,
     seen: &mut HashSet<String>,
 ) -> Vec<SourceEntry> {
+    let canonical_root = match dir.canonicalize() {
+        Ok(root) if root.is_dir() => root,
+        _ => return Vec::new(),
+    };
     let mut skill_files = Vec::new();
-    let mut visited_dirs = HashSet::new();
+    let mut discovery_budget = DiscoveryBudget {
+        remaining_entries: MAX_DISCOVERY_ENTRIES,
+    };
 
     walk_files_recursively(
-        dir,
-        &mut visited_dirs,
+        &canonical_root,
+        0,
+        &mut discovery_budget,
         &mut |path| !should_skip_dir(path),
         &mut |path| {
             if path.file_name().and_then(|name| name.to_str()) == Some("SKILL.md") {
@@ -163,18 +272,19 @@ fn scan_skills_from_dir(
         let Some(skill_dir) = skill_file.parent() else {
             continue;
         };
-        let registered_skill_dir = if preserve_path {
-            skill_dir.to_path_buf()
-        } else {
-            let Ok(canonical_dir) = skill_dir.canonicalize() else {
-                continue;
-            };
-            canonical_dir
+        let relative_skill_dir = match skill_dir.strip_prefix(&canonical_root) {
+            Ok(relative) => relative,
+            Err(_) => continue,
         };
-        let content = match std::fs::read_to_string(&skill_file) {
+        let registered_skill_dir = if preserve_path {
+            dir.join(relative_skill_dir)
+        } else {
+            skill_dir.to_path_buf()
+        };
+        let content = match read_regular_utf8_with_limit(&skill_file, MAX_SKILL_FILE_BYTES) {
             Ok(c) => c,
-            Err(e) => {
-                warn!("Failed to read skill file {}: {}", skill_file.display(), e);
+            Err(_) => {
+                warn!("Failed to read skill source");
                 continue;
             }
         };
@@ -184,14 +294,24 @@ fn scan_skills_from_dir(
         {
             if !seen.contains(&source.name) {
                 let mut files = Vec::new();
-                let mut visited_support_dirs = HashSet::new();
+                let mut support_budget = DiscoveryBudget {
+                    remaining_entries: MAX_DISCOVERY_ENTRIES,
+                };
                 walk_files_recursively(
                     skill_dir,
-                    &mut visited_support_dirs,
+                    0,
+                    &mut support_budget,
                     &mut |path| !should_skip_dir(path) && !path.join("SKILL.md").is_file(),
                     &mut |path| {
-                        if path.file_name().and_then(|n| n.to_str()) != Some("SKILL.md") {
+                        if files.len() < MAX_SUPPORTING_FILES
+                            && path.file_name().and_then(|n| n.to_str()) != Some("SKILL.md")
+                        {
                             if let Ok(relative) = path.strip_prefix(skill_dir) {
+                                if relative.to_string_lossy().chars().count()
+                                    > MAX_SUPPORTING_RELATIVE_PATH_CHARACTERS
+                                {
+                                    return;
+                                }
                                 files.push(
                                     registered_skill_dir
                                         .join(relative)
@@ -223,10 +343,10 @@ fn scan_skills_from_dir(
 /// unreadable skills are skipped. Some failures emit tracing warnings; no errors
 /// are returned. An empty result does not distinguish no skills from a failed scan.
 ///
-/// Traversal follows file and directory symlinks, including targets outside a
-/// root. Canonical directory identities prevent cycles. `preserve_path` only
-/// affects returned path spelling; discovery is not a confined file-open API.
-/// The caller must enforce access policy when opening returned paths.
+/// The selected root is canonicalized once as an explicit capability. Entries
+/// below it are bounded and links are skipped. Hosts that place skill content in
+/// a model context should still reopen `SKILL.md` through their own confined
+/// reader immediately before use.
 pub fn discover_skills(roots: impl IntoIterator<Item = SkillRoot>) -> Vec<SourceEntry> {
     let mut sources: Vec<SourceEntry> = Vec::new();
     let mut seen = HashSet::new();
@@ -244,4 +364,105 @@ pub fn discover_skills(roots: impl IntoIterator<Item = SkillRoot>) -> Vec<Source
     }
 
     sources
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skill_names_allow_protocol_namespaces_but_reject_ambiguous_forms() {
+        assert!(is_valid_skill_name("review-code"));
+        assert!(is_valid_skill_name("acme.tools:review-code"));
+        for name in [
+            "acme::review",
+            "acme:Review",
+            ".acme:review",
+            "acme..tools:review",
+        ] {
+            assert!(!is_valid_skill_name(name), "{name}");
+        }
+    }
+
+    fn root(path: &Path) -> SkillRoot {
+        SkillRoot {
+            path: path.to_path_buf(),
+            global: false,
+            writable: true,
+            preserve_path: false,
+        }
+    }
+
+    fn write_skill(path: &Path, name: &str, body: &str) {
+        std::fs::create_dir_all(path).unwrap();
+        std::fs::write(
+            path.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: Test\n---\n{body}"),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn discovers_bounded_regular_skill_and_supporting_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let skill = directory.path().join("safe");
+        write_skill(&skill, "safe", "Safe instructions");
+        std::fs::write(skill.join("guide.md"), "Guide").unwrap();
+
+        let sources = discover_skills([root(directory.path())]);
+
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].name, "safe");
+        assert_eq!(sources[0].supporting_files.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn does_not_follow_skill_or_supporting_file_links() {
+        let directory = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        write_skill(outside.path(), "outside", "OUTSIDE_SKILL_SENTINEL");
+        std::os::unix::fs::symlink(outside.path(), directory.path().join("linked-skill")).unwrap();
+        let safe = directory.path().join("safe");
+        write_skill(&safe, "safe", "Safe instructions");
+        std::os::unix::fs::symlink(
+            outside.path().join("SKILL.md"),
+            safe.join("linked-guide.md"),
+        )
+        .unwrap();
+
+        let sources = discover_skills([root(directory.path())]);
+
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].name, "safe");
+        assert!(sources[0].supporting_files.is_empty());
+        assert!(!sources[0].content.contains("OUTSIDE_SKILL_SENTINEL"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_hard_linked_skill_source() {
+        let directory = tempfile::tempdir().unwrap();
+        let skill = directory.path().join("linked");
+        std::fs::create_dir(&skill).unwrap();
+        let source = directory.path().join("private.md");
+        std::fs::write(
+            &source,
+            "---\nname: linked\ndescription: Test\n---\nHARD_LINK_SENTINEL",
+        )
+        .unwrap();
+        std::fs::hard_link(source, skill.join("SKILL.md")).unwrap();
+
+        assert!(discover_skills([root(directory.path())]).is_empty());
+    }
+
+    #[test]
+    fn rejects_oversized_skill_source() {
+        let directory = tempfile::tempdir().unwrap();
+        let skill = directory.path().join("large");
+        std::fs::create_dir(&skill).unwrap();
+        std::fs::write(skill.join("SKILL.md"), vec![b'x'; MAX_SKILL_FILE_BYTES + 1]).unwrap();
+
+        assert!(discover_skills([root(directory.path())]).is_empty());
+    }
 }

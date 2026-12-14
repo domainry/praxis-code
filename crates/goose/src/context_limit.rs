@@ -27,13 +27,20 @@ pub fn get_local_context_limit(provider_name: &str, model: &str) -> Result<usize
         }
     }
 
-    configured_limits.extend(
-        crate::config::declarative_providers::load_provider(provider_name)
-            .ok()
-            .into_iter()
-            .flat_map(|loaded| loaded.config.models)
-            .filter_map(|model| model.context_limit.map(|limit| (model.name, limit))),
-    );
+    match crate::config::declarative_providers::load_provider(provider_name) {
+        Ok(loaded) => configured_limits.extend(
+            loaded
+                .config
+                .models
+                .into_iter()
+                .filter_map(|model| model.context_limit.map(|limit| (model.name, limit))),
+        ),
+        Err(error)
+            if error
+                .downcast_ref::<crate::config::declarative_providers::ProviderNotFound>()
+                .is_some() => {}
+        Err(error) => return Err(error),
+    }
 
     Ok(ContextLimitResolver::new(provider_name)
         .with_configured_limits(configured_limits)

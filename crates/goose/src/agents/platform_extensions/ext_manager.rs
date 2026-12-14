@@ -101,12 +101,19 @@ impl ExtensionManagerClient {
         Ok(Self { info, context })
     }
 
-    fn handle_search_available_extensions(ctx: &ToolCallContext) -> Vec<ContentBlock> {
+    fn handle_search_available_extensions(
+        ctx: &ToolCallContext,
+    ) -> Result<Vec<ContentBlock>, ExtensionManagerToolError> {
         let enabled = ctx
             .tool_snapshot()
             .expect("platform calls carry the advertised tool snapshot")
             .enabled_names();
-        vec![ContentBlock::text(search_available_extensions(&enabled))]
+        let result = search_available_extensions(&enabled).map_err(|_| {
+            ExtensionManagerToolError::OperationFailed {
+                message: "Extension configuration is invalid".to_string(),
+            }
+        })?;
+        Ok(vec![ContentBlock::text(result)])
     }
 
     async fn handle_manage_extensions(
@@ -174,7 +181,16 @@ impl ExtensionManagerClient {
                 )
             }
             ManageExtensionAction::Enable => {
-                if get_extension_by_name(&extension_name).is_none() {
+                let exists = get_extension_by_name(&extension_name)
+                    .map_err(|_| {
+                        ErrorData::new(
+                            ErrorCode::INTERNAL_ERROR,
+                            "Extension configuration is invalid".to_string(),
+                            None,
+                        )
+                    })?
+                    .is_some();
+                if !exists {
                     return Err(ErrorData::new(
                         ErrorCode::RESOURCE_NOT_FOUND,
                         format!(
@@ -367,9 +383,7 @@ impl PlatformExtension for ExtensionManagerClient {
     ) -> Result<CallToolResult, Error> {
         let session_id = &ctx.session_id;
         let result = match name {
-            SEARCH_AVAILABLE_EXTENSIONS_TOOL_NAME => {
-                Ok(Self::handle_search_available_extensions(ctx))
-            }
+            SEARCH_AVAILABLE_EXTENSIONS_TOOL_NAME => Self::handle_search_available_extensions(ctx),
             MANAGE_EXTENSIONS_TOOL_NAME => {
                 return Ok(self
                     .handle_manage_extensions(session_id, arguments)
@@ -398,8 +412,8 @@ impl PlatformExtension for ExtensionManagerClient {
     }
 }
 
-fn search_available_extensions(enabled: &[String]) -> String {
-    let disabled: Vec<String> = get_all_extensions()
+fn search_available_extensions(enabled: &[String]) -> Result<String, crate::config::ConfigError> {
+    let disabled: Vec<String> = get_all_extensions()?
         .into_iter()
         .filter(|extension| !extension.enabled && !is_hidden_extension(&extension.config.name()))
         .map(|extension| {
@@ -450,7 +464,7 @@ fn search_available_extensions(enabled: &[String]) -> String {
             enabled.join("\n")
         ));
     }
-    output_parts.join("\n")
+    Ok(output_parts.join("\n"))
 }
 
 #[cfg(test)]

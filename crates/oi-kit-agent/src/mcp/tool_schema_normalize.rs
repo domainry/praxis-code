@@ -561,7 +561,7 @@ mod tests {
 
     #[test]
     fn keeps_defs_referenced_only_from_other_kept_defs() {
-        // computercontroller docx_tool shape: inlining one unit enum must not
+        // Document-tool shape: inlining one unit enum must not
         // prune defs whose only references live inside other retained defs.
         let mut schema = json!({
             "type": "object",
@@ -641,7 +641,7 @@ mod tests {
 
     #[test]
     fn preserves_ref_siblings_when_inlining() {
-        // computercontroller docx_tool `mode` shape: {$ref, default,
+        // Document-tool `mode` shape: {$ref, default,
         // description}. A sibling that conflicts with the target keeps the
         // ref (and its def) in place instead.
         let mut schema = json!({

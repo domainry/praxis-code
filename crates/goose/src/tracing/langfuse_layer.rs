@@ -1,58 +1,102 @@
+use crate::config::Config;
 use crate::tracing::observation_layer::{BatchManager, ObservationLayer, SpanTracker};
+use anyhow::{Context, Result};
 use chrono::Utc;
-use reqwest::{Client, StatusCode};
+use futures::TryStreamExt;
+use reqwest::header::{CONTENT_ENCODING, CONTENT_TYPE};
+use reqwest::redirect::Policy;
+use reqwest::{Client, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::env;
+use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
 use url::Url;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
-const DEFAULT_LANGFUSE_URL: &str = "http://localhost:3000";
+const MAX_BATCH_EVENTS: usize = 256;
+const MAX_EVENT_BYTES: usize = 16 * 1024;
+const MAX_BATCH_PAYLOAD_BYTES: usize = 2 * 1024 * 1024;
+const MAX_RESPONSE_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct LangfuseIngestionResponse {
-    successes: Vec<LangfuseIngestionSuccess>,
-    errors: Vec<LangfuseIngestionError>,
+    successes: Vec<Value>,
+    errors: Vec<Value>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-struct LangfuseIngestionSuccess {
-    id: String,
-    status: i32,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct LangfuseIngestionError {
-    id: String,
-    status: i32,
-    message: Option<String>,
-    error: Option<Value>,
-}
-
-#[derive(Debug, Clone)]
 pub struct LangfuseBatchManager {
-    pub batch: Vec<Value>,
-    pub client: Client,
-    pub base_url: String,
-    pub public_key: String,
-    pub secret_key: String,
+    batch: Vec<Value>,
+    client: Client,
+    ingestion_url: Url,
+    public_key: Zeroizing<String>,
+    secret_key: Zeroizing<String>,
+}
+
+impl fmt::Debug for LangfuseBatchManager {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("LangfuseBatchManager")
+            .field("batch_len", &self.batch.len())
+            .field("ingestion_url", &self.ingestion_url)
+            .field("public_key", &"[REDACTED]")
+            .field("secret_key", &"[REDACTED]")
+            .finish()
+    }
 }
 
 impl LangfuseBatchManager {
-    pub fn new(public_key: String, secret_key: String, base_url: String) -> Self {
-        Self {
+    pub fn new(public_key: String, secret_key: String, base_url: String) -> Result<Self> {
+        validate_credential("public key", &public_key)?;
+        validate_credential("secret key", &secret_key)?;
+        anyhow::ensure!(
+            base_url == base_url.trim(),
+            "Langfuse URL must not contain surrounding whitespace"
+        );
+        let base_url = Url::parse(&base_url).context("Langfuse URL is invalid")?;
+        let loopback = base_url.host_str().is_some_and(|host| {
+            host.eq_ignore_ascii_case("localhost")
+                || host
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|address| address.is_loopback())
+        });
+        anyhow::ensure!(
+            base_url.scheme() == "https" || (base_url.scheme() == "http" && loopback),
+            "Langfuse URL must use HTTPS; loopback HTTP is allowed only for local development"
+        );
+        anyhow::ensure!(
+            base_url.host_str().is_some()
+                && base_url.username().is_empty()
+                && base_url.password().is_none()
+                && base_url.query().is_none()
+                && base_url.fragment().is_none()
+                && matches!(base_url.path(), "" | "/"),
+            "Langfuse URL authority or path is invalid"
+        );
+        let ingestion_url = base_url
+            .join("api/public/ingestion")
+            .context("Langfuse ingestion URL is invalid")?;
+        let client = Client::builder()
+            .timeout(Duration::from_secs(10))
+            .redirect(Policy::none())
+            .no_proxy()
+            .no_gzip()
+            .no_brotli()
+            .no_deflate()
+            .no_zstd()
+            .build()
+            .context("Failed to create Langfuse HTTP client")?;
+
+        Ok(Self {
             batch: Vec::new(),
-            client: Client::builder()
-                .timeout(Duration::from_secs(10))
-                .build()
-                .expect("Failed to create HTTP client"),
-            base_url,
-            public_key,
-            secret_key,
-        }
+            client,
+            ingestion_url,
+            public_key: Zeroizing::new(public_key),
+            secret_key: Zeroizing::new(secret_key),
+        })
     }
 
     pub fn spawn_sender(manager: Arc<Mutex<Self>>) {
@@ -61,87 +105,70 @@ impl LangfuseBatchManager {
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(BATCH_INTERVAL).await;
-                if let Err(e) = manager.lock().await.send() {
-                    tracing::error!(
-                        error.msg = %e,
-                        error.type = %std::any::type_name_of_val(&e),
-                        "Failed to send batch to Langfuse"
-                    );
+                if manager.lock().await.send_async().await.is_err() {
+                    tracing::error!("Failed to send low-sensitivity Langfuse batch");
                 }
             }
         });
     }
 
-    pub async fn send_async(&mut self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    pub async fn send_async(&mut self) -> Result<()> {
         if self.batch.is_empty() {
             return Ok(());
         }
 
-        let payload = json!({ "batch": self.batch });
-        let base_url = Url::parse(&self.base_url).map_err(|e| format!("Invalid base URL: {e}"))?;
-        let url = base_url
-            .join("api/public/ingestion")
-            .map_err(|e| format!("Failed to construct endpoint URL: {e}"))?;
-
+        let payload = serde_json::to_vec(&json!({ "batch": &self.batch }))
+            .context("Failed to serialize Langfuse batch")?;
+        anyhow::ensure!(
+            payload.len() <= MAX_BATCH_PAYLOAD_BYTES,
+            "Langfuse batch exceeds the size limit"
+        );
         let response = self
             .client
-            .post(url)
-            .basic_auth(&self.public_key, Some(&self.secret_key))
-            .json(&payload)
+            .post(self.ingestion_url.clone())
+            .basic_auth(self.public_key.as_str(), Some(self.secret_key.as_str()))
+            .header(CONTENT_TYPE, "application/json")
+            .body(payload)
             .send()
-            .await?;
+            .await
+            .context("Langfuse request failed")?;
 
-        match response.status() {
-            status if status.is_success() => {
-                let response_body: LangfuseIngestionResponse = response.json().await?;
-
-                for error in &response_body.errors {
-                    tracing::error!(
-                        id = %error.id,
-                        status = error.status,
-                        message = error.message.as_deref().unwrap_or("No message"),
-                        error = ?error.error,
-                        "Partial failure in batch ingestion"
-                    );
-                }
-
-                if !response_body.successes.is_empty() {
-                    self.batch.clear();
-                }
-
-                if response_body.successes.is_empty() && !response_body.errors.is_empty() {
-                    Err("Langfuse ingestion failed for all items".into())
-                } else {
-                    Ok(())
-                }
-            }
-            status @ (StatusCode::BAD_REQUEST
-            | StatusCode::UNAUTHORIZED
-            | StatusCode::FORBIDDEN
-            | StatusCode::NOT_FOUND
-            | StatusCode::METHOD_NOT_ALLOWED) => {
-                let err_text = response.text().await.unwrap_or_default();
-                Err(format!("Langfuse API error: {}: {}", status, err_text).into())
-            }
-            status => {
-                let err_text = response.text().await.unwrap_or_default();
-                Err(format!("Unexpected status code: {}: {}", status, err_text).into())
-            }
-        }
+        anyhow::ensure!(
+            response.status() == StatusCode::OK,
+            "Langfuse API returned status {}",
+            response.status()
+        );
+        ensure_json_response(&response)?;
+        let response_body = read_bounded_response(response).await?;
+        let response: LangfuseIngestionResponse =
+            serde_json::from_slice(&response_body).context("Langfuse response was invalid")?;
+        anyhow::ensure!(
+            response.errors.is_empty() && response.successes.len() == self.batch.len(),
+            "Langfuse ingestion did not acknowledge the complete batch"
+        );
+        self.batch.clear();
+        Ok(())
     }
 }
 
 impl BatchManager for LangfuseBatchManager {
     fn add_event(&mut self, event_type: &str, body: Value) {
-        self.batch.push(json!({
+        let event = json!({
             "id": Uuid::new_v4().to_string(),
             "timestamp": Utc::now().to_rfc3339(),
             "type": event_type,
             "body": body
-        }));
+        });
+        let event_is_bounded =
+            serde_json::to_vec(&event).is_ok_and(|encoded| encoded.len() <= MAX_EVENT_BYTES);
+        if self.batch.len() >= MAX_BATCH_EVENTS || !event_is_bounded {
+            tracing::warn!("Dropped low-sensitivity Langfuse event at the local queue boundary");
+            return;
+        }
+        self.batch.push(event);
     }
 
-    fn send(&mut self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    fn send(&mut self) -> Result<()> {
         tokio::task::block_in_place(|| {
             tokio::runtime::Handle::current().block_on(self.send_async())
         })
@@ -152,358 +179,222 @@ impl BatchManager for LangfuseBatchManager {
     }
 }
 
-pub fn create_langfuse_observer() -> Option<ObservationLayer> {
-    let public_key = env::var("LANGFUSE_PUBLIC_KEY")
-        .or_else(|_| env::var("LANGFUSE_INIT_PROJECT_PUBLIC_KEY"))
-        .unwrap_or_default(); // Use empty string if not found
-
-    let secret_key = env::var("LANGFUSE_SECRET_KEY")
-        .or_else(|_| env::var("LANGFUSE_INIT_PROJECT_SECRET_KEY"))
-        .unwrap_or_default(); // Use empty string if not found
-
-    // Return None if either key is empty
-    if public_key.is_empty() || secret_key.is_empty() {
-        return None;
+pub fn create_langfuse_observer() -> Result<Option<ObservationLayer>> {
+    let config = Config::global();
+    if !config.get_param_or("LANGFUSE_ENABLED", false)? {
+        return Ok(None);
     }
 
-    let base_url = env::var("LANGFUSE_URL")
-        .or_else(|_| env::var("LANGFUSE_BASE_URL"))
-        .or_else(|_| env::var("LANGFUSE_HOST"))
-        .unwrap_or_else(|_| DEFAULT_LANGFUSE_URL.to_string());
-
+    let public_key = config
+        .get_param::<String>("LANGFUSE_PUBLIC_KEY")
+        .context("LANGFUSE_PUBLIC_KEY is required when Langfuse is enabled")?;
+    let secret_key = config
+        .get_secret::<String>("LANGFUSE_SECRET_KEY")
+        .context("LANGFUSE_SECRET_KEY is required when Langfuse is enabled")?;
+    let base_url = config
+        .get_param::<String>("LANGFUSE_URL")
+        .context("LANGFUSE_URL is required when Langfuse is enabled")?;
     let batch_manager = Arc::new(Mutex::new(LangfuseBatchManager::new(
         public_key, secret_key, base_url,
-    )));
+    )?));
 
     if !cfg!(test) {
         LangfuseBatchManager::spawn_sender(batch_manager.clone());
     }
 
-    Some(ObservationLayer {
+    Ok(Some(ObservationLayer {
         batch_manager,
         span_tracker: Arc::new(Mutex::new(SpanTracker::new())),
-    })
+    }))
+}
+
+fn validate_credential(name: &str, value: &str) -> Result<()> {
+    anyhow::ensure!(
+        value == value.trim()
+            && !value.is_empty()
+            && value.len() <= 512
+            && value.bytes().all(|byte| byte.is_ascii_graphic()),
+        "Langfuse {name} is invalid"
+    );
+    Ok(())
+}
+
+fn ensure_json_response(response: &Response) -> Result<()> {
+    anyhow::ensure!(
+        !response.headers().contains_key(CONTENT_ENCODING),
+        "Langfuse API returned an encoded response"
+    );
+    let mut content_types = response.headers().get_all(CONTENT_TYPE).iter();
+    let content_type = content_types
+        .next()
+        .context("Langfuse response is missing Content-Type")?;
+    anyhow::ensure!(
+        content_types.next().is_none(),
+        "Langfuse response returned multiple Content-Type headers"
+    );
+    let content_type = content_type
+        .to_str()
+        .context("Langfuse response returned an invalid Content-Type")?;
+    anyhow::ensure!(
+        content_type
+            .split(';')
+            .next()
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json")),
+        "Langfuse response must be application/json"
+    );
+    Ok(())
+}
+
+async fn read_bounded_response(response: Response) -> Result<Vec<u8>> {
+    if let Some(length) = response.content_length() {
+        anyhow::ensure!(
+            length <= MAX_RESPONSE_BYTES as u64,
+            "Langfuse response exceeds the size limit"
+        );
+    }
+    let mut body = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream
+        .try_next()
+        .await
+        .context("Failed to read Langfuse response")?
+    {
+        anyhow::ensure!(
+            chunk.len() <= MAX_RESPONSE_BYTES.saturating_sub(body.len()),
+            "Langfuse response exceeds the size limit"
+        );
+        body.try_reserve(chunk.len())
+            .context("Failed to allocate Langfuse response")?;
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
-    use std::collections::HashMap;
-    use tokio::sync::Mutex;
-    use tracing::dispatcher;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    struct TestFixture {
-        original_subscriber: Option<dispatcher::Dispatch>,
-        original_env_vars: HashMap<String, String>,
-        mock_server: Option<MockServer>,
-    }
-
-    impl TestFixture {
-        async fn new() -> Self {
-            Self {
-                original_subscriber: Some(dispatcher::get_default(dispatcher::Dispatch::clone)),
-                original_env_vars: Self::save_env_vars(),
-                mock_server: None,
-            }
-        }
-
-        fn save_env_vars() -> HashMap<String, String> {
-            [
-                "LANGFUSE_PUBLIC_KEY",
-                "LANGFUSE_INIT_PROJECT_PUBLIC_KEY",
-                "LANGFUSE_SECRET_KEY",
-                "LANGFUSE_INIT_PROJECT_SECRET_KEY",
-                "LANGFUSE_URL",
-            ]
-            .iter()
-            .filter_map(|&var| env::var(var).ok().map(|val| (var.to_string(), val)))
-            .collect()
-        }
-
-        async fn with_mock_server(mut self) -> Self {
-            self.mock_server = Some(MockServer::start().await);
-            self
-        }
-
-        fn mock_server_uri(&self) -> String {
-            self.mock_server
-                .as_ref()
-                .expect("Mock server not initialized")
-                .uri()
-        }
-
-        async fn mock_response(&self, status: u16, body: Value) {
-            Mock::given(method("POST"))
-                .and(path("/api/public/ingestion"))
-                .respond_with(ResponseTemplate::new(status).set_body_json(body))
-                .mount(self.mock_server.as_ref().unwrap())
-                .await;
-        }
-    }
-
-    impl Drop for TestFixture {
-        fn drop(&mut self) {
-            // Restore original subscriber
-            if let Some(subscriber) = &self.original_subscriber {
-                let _ = dispatcher::set_global_default(subscriber.clone());
-            }
-
-            // Restore environment
-            for var in [
-                "LANGFUSE_PUBLIC_KEY",
-                "LANGFUSE_INIT_PROJECT_PUBLIC_KEY",
-                "LANGFUSE_SECRET_KEY",
-                "LANGFUSE_INIT_PROJECT_SECRET_KEY",
-                "LANGFUSE_URL",
-            ] {
-                if let Some(value) = self.original_env_vars.get(var) {
-                    env::set_var(var, value);
-                } else {
-                    env::remove_var(var);
-                }
-            }
-        }
-    }
-
-    fn create_test_event() -> Value {
-        json!({
-            "name": "test_span",
-            "type": "SPAN"
-        })
-    }
-
-    #[tokio::test]
-    async fn test_batch_manager_creation() {
-        let _fixture = TestFixture::new().await;
-
-        let manager = LangfuseBatchManager::new(
+    fn test_manager(base_url: String) -> LangfuseBatchManager {
+        LangfuseBatchManager::new(
             "test-public".to_string(),
             "test-secret".to_string(),
-            "http://test.local".to_string(),
-        );
-
-        assert_eq!(manager.public_key, "test-public");
-        assert_eq!(manager.secret_key, "test-secret");
-        assert_eq!(manager.base_url, "http://test.local");
-        assert!(manager.batch.is_empty());
+            base_url,
+        )
+        .unwrap()
     }
 
-    #[tokio::test]
-    async fn test_add_event() {
-        let _fixture = TestFixture::new().await;
-        let mut manager = LangfuseBatchManager::new(
-            "test-public".to_string(),
-            "test-secret".to_string(),
-            "http://test.local".to_string(),
-        );
-
-        manager.add_event("test-event", create_test_event());
-
-        assert_eq!(manager.batch.len(), 1);
-        let event = &manager.batch[0];
-        assert_eq!(event["type"], "test-event");
-        assert_eq!(event["body"], create_test_event());
-        assert!(event["id"].as_str().is_some());
-        assert!(event["timestamp"].as_str().is_some());
+    #[test]
+    fn debug_redacts_langfuse_credentials() {
+        let manager = test_manager("https://langfuse.example.test".to_string());
+        let debug = format!("{manager:?}");
+        assert!(debug.contains("[REDACTED]"));
+        assert!(!debug.contains("test-public"));
+        assert!(!debug.contains("test-secret"));
     }
 
-    #[tokio::test]
-    async fn test_batch_send_success() {
-        let fixture = TestFixture::new().await.with_mock_server().await;
-
-        fixture
-            .mock_response(
-                200,
-                json!({
-                    "successes": [{"id": "1", "status": 200}],
-                    "errors": []
-                }),
-            )
-            .await;
-
-        let mut manager = LangfuseBatchManager::new(
-            "test-public".to_string(),
-            "test-secret".to_string(),
-            fixture.mock_server_uri(),
-        );
-
-        manager.add_event("test-event", create_test_event());
-
-        let result = manager.send_async().await;
-        assert!(result.is_ok());
-        assert!(manager.batch.is_empty());
-    }
-
-    #[tokio::test]
-    async fn test_batch_send_partial_failure() {
-        let fixture = TestFixture::new().await.with_mock_server().await;
-
-        fixture
-            .mock_response(
-                200,
-                json!({
-                    "successes": [{"id": "1", "status": 200}],
-                    "errors": [{"id": "2", "status": 400, "message": "Invalid data"}]
-                }),
-            )
-            .await;
-
-        let mut manager = LangfuseBatchManager::new(
-            "test-public".to_string(),
-            "test-secret".to_string(),
-            fixture.mock_server_uri(),
-        );
-
-        manager.add_event("test-event", create_test_event());
-
-        let result = manager.send_async().await;
-        assert!(result.is_ok());
-        assert!(manager.batch.is_empty());
-    }
-
-    #[tokio::test]
-    async fn test_batch_send_complete_failure() {
-        let fixture = TestFixture::new().await.with_mock_server().await;
-
-        fixture
-            .mock_response(
-                200,
-                json!({
-                    "successes": [],
-                    "errors": [{"id": "1", "status": 400, "message": "Invalid data"}]
-                }),
-            )
-            .await;
-
-        let mut manager = LangfuseBatchManager::new(
-            "test-public".to_string(),
-            "test-secret".to_string(),
-            fixture.mock_server_uri(),
-        );
-
-        manager.add_event("test-event", create_test_event());
-
-        let result = manager.send_async().await;
-        assert!(result.is_err());
-        assert!(!manager.batch.is_empty());
-    }
-
-    #[tokio::test]
-    async fn test_create_langfuse_observer() {
-        let fixture = TestFixture::new().await.with_mock_server().await;
-
-        // Test 1: No environment variables set - remove all possible variables
-        for var in &[
-            "LANGFUSE_PUBLIC_KEY",
-            "LANGFUSE_INIT_PROJECT_PUBLIC_KEY",
-            "LANGFUSE_SECRET_KEY",
-            "LANGFUSE_INIT_PROJECT_SECRET_KEY",
-            "LANGFUSE_URL",
+    #[test]
+    fn endpoint_and_credential_contract_is_strict() {
+        for endpoint in [
+            "http://langfuse.example.test",
+            "https://user:password@langfuse.example.test",
+            "https://langfuse.example.test/base",
+            "https://langfuse.example.test?token=secret",
+            " https://langfuse.example.test",
         ] {
-            env::remove_var(var);
-        }
-
-        let observer = create_langfuse_observer();
-        assert!(
-            observer.is_none(),
-            "Observer should be None without environment variables"
-        );
-
-        // Test 2: Only public key set (regular)
-        env::set_var("LANGFUSE_PUBLIC_KEY", "test-public-key");
-        let observer = create_langfuse_observer();
-        assert!(
-            observer.is_none(),
-            "Observer should be None with only public key"
-        );
-        env::remove_var("LANGFUSE_PUBLIC_KEY");
-
-        // Test 3: Only secret key set (regular)
-        env::set_var("LANGFUSE_SECRET_KEY", "test-secret-key");
-        let observer = create_langfuse_observer();
-        assert!(
-            observer.is_none(),
-            "Observer should be None with only secret key"
-        );
-        env::remove_var("LANGFUSE_SECRET_KEY");
-
-        // Test 4: Only public key set (init project)
-        env::set_var("LANGFUSE_INIT_PROJECT_PUBLIC_KEY", "test-public-key");
-        let observer = create_langfuse_observer();
-        assert!(
-            observer.is_none(),
-            "Observer should be None with only init project public key"
-        );
-        env::remove_var("LANGFUSE_INIT_PROJECT_PUBLIC_KEY");
-
-        // Test 5: Only secret key set (init project)
-        env::set_var("LANGFUSE_INIT_PROJECT_SECRET_KEY", "test-secret-key");
-        let observer = create_langfuse_observer();
-        assert!(
-            observer.is_none(),
-            "Observer should be None with only init project secret key"
-        );
-        env::remove_var("LANGFUSE_INIT_PROJECT_SECRET_KEY");
-
-        // Test 6: Both regular keys set (should succeed)
-        env::set_var("LANGFUSE_PUBLIC_KEY", "test-public-key");
-        env::set_var("LANGFUSE_SECRET_KEY", "test-secret-key");
-        env::set_var("LANGFUSE_URL", fixture.mock_server_uri());
-        let observer = create_langfuse_observer();
-        assert!(
-            observer.is_some(),
-            "Observer should be Some with both regular keys set"
-        );
-
-        // Clean up regular keys
-        env::remove_var("LANGFUSE_PUBLIC_KEY");
-        env::remove_var("LANGFUSE_SECRET_KEY");
-
-        // Test 7: Both init project keys set (should succeed)
-        env::set_var("LANGFUSE_INIT_PROJECT_PUBLIC_KEY", "test-public-key");
-        env::set_var("LANGFUSE_INIT_PROJECT_SECRET_KEY", "test-secret-key");
-        let observer = create_langfuse_observer();
-        assert!(
-            observer.is_some(),
-            "Observer should be Some with both init project keys set"
-        );
-
-        // Verify the observer has an empty batch manager
-        let batch_manager = observer.unwrap().batch_manager;
-        assert!(batch_manager.lock().await.is_empty());
-    }
-    #[tokio::test]
-    async fn test_batch_manager_spawn_sender() {
-        let fixture = TestFixture::new().await.with_mock_server().await;
-
-        fixture
-            .mock_response(
-                200,
-                json!({
-                    "successes": [{"id": "1", "status": 200}],
-                    "errors": []
-                }),
+            assert!(LangfuseBatchManager::new(
+                "public".to_string(),
+                "secret".to_string(),
+                endpoint.to_string(),
             )
+            .is_err());
+        }
+        assert!(LangfuseBatchManager::new(
+            " public".to_string(),
+            "secret".to_string(),
+            "https://langfuse.example.test".to_string(),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn local_queue_is_bounded() {
+        let mut manager = test_manager("https://langfuse.example.test".to_string());
+        for index in 0..=MAX_BATCH_EVENTS {
+            manager.add_event("span-update", json!({"index": index}));
+        }
+        assert_eq!(manager.batch.len(), MAX_BATCH_EVENTS);
+        manager.add_event("span-update", json!({"value": "x".repeat(MAX_EVENT_BYTES)}));
+        assert_eq!(manager.batch.len(), MAX_BATCH_EVENTS);
+    }
+
+    #[tokio::test]
+    async fn complete_acknowledgement_clears_batch() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/public/ingestion"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "successes": [{"id": "one"}],
+                "errors": []
+            })))
+            .mount(&server)
             .await;
+        let mut manager = test_manager(server.uri());
+        manager.add_event("span-update", json!({"gen_ai.operation.name": "chat"}));
 
-        let manager = Arc::new(Mutex::new(LangfuseBatchManager::new(
-            "test-public".to_string(),
-            "test-secret".to_string(),
-            fixture.mock_server_uri(),
-        )));
+        manager.send_async().await.unwrap();
+        assert!(manager.batch.is_empty());
+    }
 
-        manager
-            .lock()
-            .await
-            .add_event("test-event", create_test_event());
+    #[tokio::test]
+    async fn redirect_is_not_followed_and_batch_is_retained() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/redirected"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "successes": [{"id": "one"}],
+                "errors": []
+            })))
+            .expect(0)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/public/ingestion"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .append_header("Location", format!("{}/redirected", server.uri())),
+            )
+            .mount(&server)
+            .await;
+        let mut manager = test_manager(server.uri());
+        manager.add_event("span-update", json!({"gen_ai.operation.name": "chat"}));
 
-        // Instead of spawning the sender which uses blocking operations,
-        // test the async send directly
-        let result = manager.lock().await.send_async().await;
-        assert!(result.is_ok());
-        assert!(manager.lock().await.batch.is_empty());
+        assert!(manager.send_async().await.is_err());
+        assert_eq!(manager.batch.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn response_must_be_json_and_bounded() {
+        let non_json = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw("not-json", "text/plain"))
+            .mount(&non_json)
+            .await;
+        let mut manager = test_manager(non_json.uri());
+        manager.add_event("span-update", json!({"gen_ai.operation.name": "chat"}));
+        assert!(manager.send_async().await.is_err());
+
+        let oversized = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_raw("x".repeat(MAX_RESPONSE_BYTES + 1), "application/json"),
+            )
+            .mount(&oversized)
+            .await;
+        let mut manager = test_manager(oversized.uri());
+        manager.add_event("span-update", json!({"gen_ai.operation.name": "chat"}));
+        assert!(manager.send_async().await.is_err());
     }
 }

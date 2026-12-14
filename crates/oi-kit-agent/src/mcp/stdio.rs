@@ -9,7 +9,7 @@ use crate::extension::{ExtensionError, ExtensionResult, ProcessExit};
 use crate::mcp::client::{ConnectContext, McpClient};
 use crate::mcp::container::Container;
 use crate::mcp::malware_check;
-use crate::subprocess::spawn_long_lived_mcp_subprocess;
+use crate::subprocess::{spawn_long_lived_mcp_subprocess, SubprocessExt};
 
 pub(super) async fn connect<C: super::ExtensionSpec>(
     host: &dyn ExtensionHost<C>,
@@ -24,15 +24,14 @@ pub(super) async fn connect<C: super::ExtensionSpec>(
     let mut command = match container {
         Some(container) => {
             ctx.docker_container = Some(container.id().to_string());
-            tracing::info!(
-                container = %container.id(),
-                cmd = %cmd,
-                "Starting stdio extension inside Docker container"
-            );
+            tracing::info!("Starting stdio extension inside Docker container");
             docker_exec(container, envs, cmd, args)
         }
         None => Command::new(host.resolve_command(cmd)).configure(|command| {
-            command.args(args).envs(envs);
+            command
+                .scrub_inherited_sensitive_environment()
+                .args(args)
+                .envs(envs);
         }),
     };
     if let Some(path) = host.search_path() {
@@ -48,7 +47,10 @@ pub fn docker_exec(
     args: &[String],
 ) -> Command {
     Command::new("docker").configure(|command| {
-        command.arg("exec").arg("-i");
+        command
+            .scrub_inherited_sensitive_environment()
+            .arg("exec")
+            .arg("-i");
         for (key, value) in envs {
             command.arg("-e").arg(format!("{}={}", key, value));
         }
@@ -58,16 +60,10 @@ pub fn docker_exec(
 
 pub async fn spawn(mut command: Command, ctx: ConnectContext) -> ExtensionResult<McpClient> {
     if ctx.working_dir.is_dir() {
-        tracing::info!(
-            "Setting MCP process working directory: {:?}",
-            ctx.working_dir
-        );
+        tracing::info!("Setting MCP process working directory");
         command.current_dir(&ctx.working_dir);
     } else {
-        tracing::warn!(
-            "Working directory doesn't exist or isn't a directory: {:?}",
-            ctx.working_dir
-        );
+        tracing::warn!("MCP process working directory is unavailable");
     }
 
     let (transport, mut stderr) = spawn_long_lived_mcp_subprocess(command).await?;

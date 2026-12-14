@@ -1,5 +1,5 @@
 use anyhow::{anyhow, Result};
-use std::env;
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -15,35 +15,34 @@ pub fn get_recipe_library_dir(is_global: bool) -> PathBuf {
     if is_global {
         Paths::config_dir().join("recipes")
     } else {
-        env::current_dir().unwrap().join(".goose/recipes")
+        PathBuf::from(".agents/recipes")
     }
 }
 
-fn local_recipe_dirs() -> Vec<PathBuf> {
-    let mut local_dirs = vec![PathBuf::from(".")];
+pub(crate) fn configured_recipe_dirs() -> Result<Vec<PathBuf>> {
+    Ok(crate::config::Config::global()
+        .get_optional_param::<Vec<String>>(GOOSE_RECIPE_PATH_ENV_VAR)?
+        .unwrap_or_default()
+        .into_iter()
+        .map(PathBuf::from)
+        .collect())
+}
 
-    if let Ok(recipe_path_env) = env::var(GOOSE_RECIPE_PATH_ENV_VAR) {
-        let path_separator = if cfg!(windows) { ';' } else { ':' };
-        local_dirs.extend(recipe_path_env.split(path_separator).map(PathBuf::from));
-    }
+fn local_recipe_dirs() -> Result<Vec<PathBuf>> {
+    let mut local_dirs = vec![PathBuf::from("."), get_recipe_library_dir(false)];
+    local_dirs.extend(configured_recipe_dirs()?);
     local_dirs.push(get_recipe_library_dir(true));
-    local_dirs.push(get_recipe_library_dir(false));
 
-    // Also scan .agents/recipes/ for consistency with the .agents/ convention
-    if let Ok(cwd) = env::current_dir() {
-        local_dirs.push(cwd.join(".agents/recipes"));
-    }
     if let Some(home) = dirs::home_dir() {
         local_dirs.push(home.join(".agents/recipes"));
     }
 
-    let mut dirs: Vec<PathBuf> = local_dirs
+    let mut seen = HashSet::new();
+    Ok(local_dirs
         .into_iter()
         .map(|dir| dir.canonicalize().unwrap_or(dir))
-        .collect();
-    dirs.sort();
-    dirs.dedup();
-    dirs
+        .filter(|dir| seen.insert(dir.clone()))
+        .collect())
 }
 
 pub fn load_local_recipe_file(recipe_name: &str) -> Result<RecipeFile> {
@@ -62,7 +61,7 @@ pub fn load_local_recipe_file(recipe_name: &str) -> Result<RecipeFile> {
         ));
     }
 
-    let search_dirs = local_recipe_dirs();
+    let search_dirs = local_recipe_dirs()?;
     for dir in &search_dirs {
         if let Ok(result) = load_recipe_file_from_dir(dir, recipe_name) {
             return Ok(result);
@@ -84,7 +83,7 @@ pub fn load_local_recipe_file(recipe_name: &str) -> Result<RecipeFile> {
 
 pub fn list_local_recipes() -> Result<Vec<(PathBuf, Recipe)>> {
     let mut recipes = Vec::new();
-    for dir in local_recipe_dirs() {
+    for dir in local_recipe_dirs()? {
         if let Ok(dir_recipes) = scan_directory_for_recipes(&dir) {
             recipes.extend(dir_recipes);
         }
@@ -135,14 +134,7 @@ fn scan_directory_for_recipes(dir: &Path) -> Result<Vec<(PathBuf, Recipe)>> {
                 if RECIPE_FILE_EXTENSIONS.contains(&extension.to_string_lossy().as_ref()) {
                     match Recipe::from_file_path(&path) {
                         Ok(recipe) => recipes.push((path.clone(), recipe)),
-                        Err(e) => {
-                            let error_message = format!(
-                                "Failed to load recipe from file {}: {}",
-                                path.display(),
-                                e
-                            );
-                            tracing::error!("{}", error_message);
-                        }
+                        Err(_) => tracing::error!("Failed to load recipe file"),
                     }
                 }
             }

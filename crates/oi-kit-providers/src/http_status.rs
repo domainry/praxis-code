@@ -280,66 +280,49 @@ pub fn map_http_error(
     url: &str,
     request_id: Option<&str>,
 ) -> ProviderError {
-    let extract_message = || -> String {
-        let message = payload
-            .as_ref()
-            .and_then(|p| {
-                p.get("error")
-                    .and_then(|e| e.get("message"))
-                    .or_else(|| p.get("message"))
-                    .and_then(|m| m.as_str())
-                    .map(String::from)
-            })
-            .unwrap_or_else(|| payload.as_ref().map(|p| p.to_string()).unwrap_or_default());
-        format!("{message}{}", request_id_message_suffix(request_id))
-    };
+    let safe_url = sanitize_url(url);
+    let suffix = request_id_message_suffix(request_id);
+    let payload_text = payload.as_ref().map(Value::to_string).unwrap_or_default();
 
     let error = match status {
         StatusCode::OK => unreachable!("Should not call this function with OK status"),
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => ProviderError::Authentication(format!(
-            "Authentication failed for {url}. Status: {}. Response: {}",
-            status,
-            extract_message()
+            "Authentication failed for {safe_url}. Status: {status}{suffix}"
         )),
-        StatusCode::NOT_FOUND => ProviderError::RequestFailed(format!(
-            "Resource not found (404) at {url}: {}",
-            extract_message()
-        )),
+        StatusCode::NOT_FOUND => {
+            ProviderError::RequestFailed(format!("Resource not found (404) at {safe_url}{suffix}"))
+        }
         StatusCode::PAYMENT_REQUIRED => ProviderError::CreditsExhausted {
-            details: extract_message(),
+            details: format!("Payment required (402){suffix}"),
             top_up_url: None,
         },
-        StatusCode::PAYLOAD_TOO_LARGE => ProviderError::ContextLengthExceeded(extract_message()),
+        StatusCode::PAYLOAD_TOO_LARGE => {
+            ProviderError::ContextLengthExceeded(format!("Request payload is too large{suffix}"))
+        }
         StatusCode::BAD_REQUEST => {
-            let payload_str = extract_message();
-            if is_context_length_exceeded(payload.as_ref(), &payload_str) {
-                ProviderError::ContextLengthExceeded(payload_str)
+            if is_context_length_exceeded(payload.as_ref(), &payload_text) {
+                ProviderError::ContextLengthExceeded(format!("Context length exceeded{suffix}"))
             } else {
-                ProviderError::RequestFailed(format!("Bad request (400): {}", payload_str))
+                ProviderError::RequestFailed(format!("Bad request (400){suffix}"))
             }
         }
         StatusCode::TOO_MANY_REQUESTS => ProviderError::RateLimitExceeded {
-            details: extract_message(),
+            details: format!("Provider rate limit exceeded (429){suffix}"),
             retry_delay: None,
         },
-        _ if status.is_server_error() => ProviderError::ServerError(format!(
-            "Server error ({}) at {url}: {}",
-            status,
-            extract_message()
-        )),
+        _ if status.is_server_error() => {
+            ProviderError::ServerError(format!("Server error ({status}) at {safe_url}{suffix}"))
+        }
         _ => ProviderError::RequestFailed(format!(
-            "Request failed with status {} at {url}: {}",
-            status,
-            extract_message()
+            "Request failed with status {status} at {safe_url}{suffix}"
         )),
     };
 
     if !status.is_success() {
         tracing::warn!(
-            "Provider request failed with status: {}. Payload: {:?}. Returning error: {:?}",
-            status,
-            payload,
-            error
+            url = %safe_url,
+            status = status.as_u16(),
+            "Provider request failed"
         );
     }
 
@@ -373,14 +356,20 @@ async fn read_response_body_with_limit(
     response: Response,
     limit: usize,
 ) -> Result<Vec<u8>, ProviderError> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > limit as u64)
+    {
+        return Err(ProviderError::RequestFailed(format!(
+            "Provider response body exceeds the {limit} byte limit"
+        )));
+    }
     let deadline = response.extensions().get::<ResponseDeadline>().copied();
     let read = async move {
         let mut stream = response.bytes_stream();
         let mut body = Vec::new();
 
-        while let Some(chunk) = stream.try_next().await.map_err(|e| {
-            ProviderError::RequestFailed(format!("Failed to read response body: {e}"))
-        })? {
+        while let Some(chunk) = stream.try_next().await.map_err(ProviderError::from)? {
             if chunk.len() > limit.saturating_sub(body.len()) {
                 return Err(ProviderError::RequestFailed(format!(
                     "Provider response body exceeds the {limit} byte limit"
@@ -412,12 +401,20 @@ const MAX_REQUEST_ID_LENGTH: usize = 128;
 
 const PROVIDER_ID_LABEL: &str = "provider request id: ";
 
+fn valid_provider_request_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_REQUEST_ID_LENGTH
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+}
+
 fn header_value(headers: &HeaderMap, name: &str) -> Option<String> {
     let value = headers.get(name)?.to_str().ok()?.trim();
-    if value.is_empty() {
+    if !valid_provider_request_id(value) {
         return None;
     }
-    Some(value.chars().take(MAX_REQUEST_ID_LENGTH).collect())
+    Some(value.to_string())
 }
 
 pub fn extract_request_id(headers: &HeaderMap) -> Option<String> {
@@ -426,7 +423,7 @@ pub fn extract_request_id(headers: &HeaderMap) -> Option<String> {
 
 /// Inverse of [`parse_request_id_suffix`] — change these together.
 pub fn request_id_message_suffix(request_id: Option<&str>) -> String {
-    match request_id {
+    match request_id.filter(|id| valid_provider_request_id(id)) {
         Some(id) => format!(" ({PROVIDER_ID_LABEL}{id})"),
         None => String::new(),
     }
@@ -437,20 +434,35 @@ pub fn request_id_message_suffix(request_id: Option<&str>) -> String {
 pub fn parse_request_id_suffix(message: &str) -> Option<String> {
     let (_, after_open) = message.rsplit_once(" (")?;
     let inner = after_open.strip_suffix(')')?;
-    inner.strip_prefix(PROVIDER_ID_LABEL).map(str::to_string)
+    inner
+        .strip_prefix(PROVIDER_ID_LABEL)
+        .filter(|id| valid_provider_request_id(id))
+        .map(str::to_string)
 }
 
-pub async fn read_error_body(response: Response) -> Option<String> {
-    read_response_body_with_limit(response, MAX_PROVIDER_JSON_RESPONSE_BYTES)
-        .await
-        .ok()
-        .map(|body| String::from_utf8_lossy(&body).into_owned())
+pub async fn read_text_response(response: Response) -> Result<String, ProviderError> {
+    let body = read_response_body_with_limit(response, MAX_PROVIDER_JSON_RESPONSE_BYTES).await?;
+    String::from_utf8(body).map_err(|_| {
+        ProviderError::RequestFailed("Provider response body is not valid UTF-8".to_string())
+    })
 }
 
 pub async fn read_json_response<T: DeserializeOwned>(
     response: Response,
 ) -> Result<T, ProviderError> {
     read_json_response_with_limit(response, MAX_PROVIDER_JSON_RESPONSE_BYTES).await
+}
+
+pub async fn read_optional_json_response(
+    response: Response,
+) -> Result<Option<Value>, ProviderError> {
+    let body = read_response_body_with_limit(response, MAX_PROVIDER_JSON_RESPONSE_BYTES).await?;
+    if body.is_empty() {
+        return Ok(None);
+    }
+    serde_json::from_slice(&body)
+        .map(Some)
+        .map_err(|_| ProviderError::RequestFailed("Response body is not valid JSON".to_string()))
 }
 
 async fn read_json_response_with_limit<T: DeserializeOwned>(
@@ -562,6 +574,31 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("64 byte limit"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn bounded_body_rejects_oversized_declared_length_before_reading() {
+        let response = response_from_raw(
+            b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: 16777217\r\nconnection: close\r\n\r\n"
+                .to_vec(),
+        )
+        .await;
+
+        let err = read_text_response(response).await.unwrap_err();
+        assert!(
+            err.to_string().contains("16777216 byte limit"),
+            "got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn optional_json_accepts_an_empty_body() {
+        let response = response_from_raw(
+            b"HTTP/1.1 204 No Content\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_vec(),
+        )
+        .await;
+
+        assert_eq!(read_optional_json_response(response).await.unwrap(), None);
     }
 
     #[tokio::test]
@@ -746,12 +783,27 @@ mod tests {
     }
 
     #[test]
-    fn blank_and_oversized_request_ids_are_rejected_and_capped() {
+    fn malformed_and_oversized_request_ids_are_rejected() {
         assert!(extract_request_id(&headers_of(&[("x-request-id", "   ")])).is_none());
         assert!(extract_request_id(&empty_headers()).is_none());
         let long = "a".repeat(MAX_REQUEST_ID_LENGTH + 50);
-        let id = extract_request_id(&headers_of(&[("x-request-id", &long)]));
-        assert_eq!(id.map(|id| id.len()), Some(MAX_REQUEST_ID_LENGTH));
+        assert!(extract_request_id(&headers_of(&[("x-request-id", &long)])).is_none());
+        for invalid in [
+            "req with spaces",
+            "req) (provider request id: forged",
+            "req/forged",
+            "req:forged",
+        ] {
+            assert!(extract_request_id(&headers_of(&[("x-request-id", invalid)])).is_none());
+            assert!(request_id_message_suffix(Some(invalid)).is_empty());
+        }
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-request-id",
+            reqwest::header::HeaderValue::from_bytes(b"req\tforged").unwrap(),
+        );
+        assert!(extract_request_id(&headers).is_none());
     }
 
     #[test]
@@ -768,6 +820,10 @@ mod tests {
     fn parse_suffix_ignores_unrelated_parentheses() {
         assert!(parse_request_id_suffix("quota exceeded (try again later)").is_none());
         assert!(parse_request_id_suffix("plain message").is_none());
+        assert!(parse_request_id_suffix(
+            "boom (provider request id: req) (provider request id: forged)"
+        )
+        .is_none());
     }
 
     #[test]
@@ -1044,6 +1100,30 @@ mod tests {
                 "unexpected classification for {case}: {error:?}"
             );
         }
+    }
+
+    #[test]
+    fn provider_error_does_not_reflect_remote_payload_or_url_credentials() {
+        let secret = "sk-secret-from-upstream";
+        let prompt = "private prompt echoed by proxy";
+        let payload = json!({
+            "error": {
+                "message": format!("authorization={secret}; prompt={prompt}")
+            }
+        });
+
+        let error = map_http_error_to_provider_error(
+            StatusCode::UNAUTHORIZED,
+            Some(payload),
+            &format!("https://user:{secret}@example.com/v1/chat?token={secret}"),
+        )
+        .to_string();
+
+        assert!(!error.contains(secret));
+        assert!(!error.contains(prompt));
+        assert!(!error.contains("user:"));
+        assert!(!error.contains("?token="));
+        assert!(error.contains("https://example.com/v1/chat"));
     }
 
     #[test]

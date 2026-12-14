@@ -37,7 +37,6 @@ use super::ollama::OLLAMA_HOST;
 use crate::conversation::message::{Message, MessageContent};
 use crate::conversation::Conversation;
 use crate::model_config::model_config_from_user_config;
-use crate::providers::base::DEFAULT_PROVIDER_TIMEOUT_SECS;
 use anyhow::Result;
 use futures::StreamExt;
 use oi_kit_providers::errors::ProviderError;
@@ -48,7 +47,6 @@ use rmcp::model::{object, CallToolRequestParams, ContentBlock, Tool};
 use serde::de::{DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde_json::{json, Value};
 use std::fmt;
-use std::time::Duration;
 use uuid::Uuid;
 
 /// Default model to use for tool interpretation
@@ -83,20 +81,30 @@ fn parse_toolshim_backend(value: &str) -> Result<ToolshimBackend, ProviderError>
 }
 
 fn get_toolshim_backend() -> Result<ToolshimBackend, ProviderError> {
-    match std::env::var(TOOLSHIM_BACKEND_ENV_VAR) {
-        Ok(value) => parse_toolshim_backend(&value),
-        Err(_) => Ok(ToolshimBackend::Ollama),
+    match crate::config::Config::global()
+        .get_optional_param::<String>(TOOLSHIM_BACKEND_ENV_VAR)
+        .map_err(|_| {
+            ProviderError::ExecutionError("Toolshim configuration is invalid".to_string())
+        })? {
+        Some(value) => parse_toolshim_backend(&value),
+        None => Ok(ToolshimBackend::Ollama),
     }
 }
 
 fn resolve_local_interpreter_model() -> Result<String, ProviderError> {
-    let env_model = std::env::var(TOOLSHIM_LOCAL_MODEL_ENV_VAR)
-        .ok()
+    let config = crate::config::Config::global();
+    let env_model = config
+        .get_optional_param::<String>(TOOLSHIM_LOCAL_MODEL_ENV_VAR)
+        .map_err(|_| {
+            ProviderError::ExecutionError("Toolshim configuration is invalid".to_string())
+        })?
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    let config_model = crate::config::Config::global()
-        .get_param::<String>(LOCAL_LLM_MODEL_CONFIG_KEY)
-        .ok()
+    let config_model = config
+        .get_optional_param::<String>(LOCAL_LLM_MODEL_CONFIG_KEY)
+        .map_err(|_| {
+            ProviderError::ExecutionError("Toolshim configuration is invalid".to_string())
+        })?
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
@@ -929,10 +937,8 @@ impl LocalInterpreter {
 
 impl OllamaInterpreter {
     pub fn new() -> Result<Self, ProviderError> {
-        let client = Client::builder()
-            .timeout(Duration::from_secs(DEFAULT_PROVIDER_TIMEOUT_SECS))
-            .build()
-            .expect("Failed to create HTTP client");
+        let client = oi_kit_providers::api_client::ApiClient::http_client(None)
+            .map_err(|_| ProviderError::ExecutionError("Failed to create HTTP client".into()))?;
 
         let base_url = Self::get_ollama_base_url()?;
 
@@ -943,8 +949,8 @@ impl OllamaInterpreter {
     fn get_ollama_base_url() -> Result<String, ProviderError> {
         let config = crate::config::Config::global();
         let host: String = config
-            .get_param("OLLAMA_HOST")
-            .unwrap_or_else(|_| OLLAMA_HOST.to_string());
+            .get_param_or("OLLAMA_HOST", OLLAMA_HOST.to_string())
+            .map_err(|error| ProviderError::ExecutionError(error.to_string()))?;
 
         // Format the URL correctly with http:// prefix if needed
         let base = if host.starts_with("http://") || host.starts_with("https://") {
@@ -1026,32 +1032,16 @@ impl OllamaInterpreter {
         payload["stream"] = json!(false); // needed for the /api/chat endpoint to work
         payload["format"] = format_schema;
 
-        tracing::info!(
-            "Tool interpreter payload: {}",
-            serde_json::to_string_pretty(&payload).unwrap_or_default()
-        );
-
         let response = self.client.post(&url).json(&payload).send().await?;
 
-        if !response.status().is_success() {
-            let status = response.status();
-
-            let error_text = match response.text().await {
-                Ok(text) => text,
-                Err(_) => "Could not read error response".to_string(),
-            };
-
-            return Err(ProviderError::RequestFailed(format!(
-                "Ollama structured API returned error status {}: {}",
-                status, error_text
-            )));
-        }
-
-        let response_json: Value = response.json().await.map_err(|e| {
-            ProviderError::RequestFailed(format!(
-                "Failed to parse Ollama structured API response: {e}"
-            ))
-        })?;
+        let response = oi_kit_providers::http_status::handle_status(response).await?;
+        let response_json: Value = oi_kit_providers::http_status::read_json_response(response)
+            .await
+            .map_err(|_| {
+                ProviderError::RequestFailed(
+                    "Ollama structured API response is invalid".to_string(),
+                )
+            })?;
 
         Ok(response_json)
     }
@@ -1060,10 +1050,6 @@ impl OllamaInterpreter {
         response: &Value,
     ) -> Result<Vec<CallToolRequestParams>, ProviderError> {
         let mut tool_calls = Vec::new();
-        tracing::info!(
-            "Tool interpreter response is {}",
-            serde_json::to_string_pretty(&response).unwrap_or_default()
-        );
         // Extract tool_calls array from the response
         if response.get("message").is_some() && response["message"].get("content").is_some() {
             let content = response["message"]["content"].as_str().unwrap_or_default();

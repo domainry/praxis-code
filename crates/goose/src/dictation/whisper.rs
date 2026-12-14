@@ -149,7 +149,7 @@ impl WhisperModel {
                 max_target_positions: 448,
             },
             _ => {
-                tracing::warn!("Unknown model '{}', falling back to tiny config", self.id);
+                tracing::warn!("Unknown speech model; using the default configuration");
                 Config {
                     num_mel_bins: 80,
                     max_source_positions: 1500,
@@ -221,7 +221,7 @@ impl WhisperTranscriber {
         model_path: P,
         bundled_tokenizer: &str,
     ) -> Result<Self> {
-        tracing::debug!(model_id, "initializing whisper transcriber");
+        tracing::debug!("initializing whisper transcriber");
 
         let device = if let Ok(device) = Device::new_cuda(0) {
             tracing::debug!("using CUDA device");
@@ -235,14 +235,11 @@ impl WhisperTranscriber {
         };
 
         let model_path_ref = model_path.as_ref();
-        tracing::debug!(path = %model_path_ref.display(), "loading model from path");
-
         if !model_path_ref.exists() {
-            anyhow::bail!("Model file not found: {}", model_path_ref.display());
+            anyhow::bail!("Speech model file was not found");
         }
 
-        let model =
-            get_model(model_id).ok_or_else(|| anyhow::anyhow!("Unknown model: {}", model_id))?;
+        let model = get_model(model_id).ok_or_else(|| anyhow::anyhow!("Unknown speech model"))?;
         let config = model.config();
         tracing::debug!(
             num_mel_bins = config.num_mel_bins,
@@ -274,7 +271,7 @@ impl WhisperTranscriber {
         let tokenizer = Self::load_tokenizer(model_path_ref, Some(bundled_tokenizer))?;
         tracing::debug!("tokenizer loaded successfully");
 
-        let language_token = Self::resolve_language_token(&tokenizer);
+        let language_token = Self::resolve_language_token(&tokenizer)?;
 
         Ok(Self {
             model,
@@ -289,13 +286,11 @@ impl WhisperTranscriber {
         })
     }
 
-    fn resolve_language_token(tokenizer: &Tokenizer) -> u32 {
+    fn resolve_language_token(tokenizer: &Tokenizer) -> Result<u32> {
         let configured = crate::config::Config::global()
-            .get(LOCAL_WHISPER_LANGUAGE_CONFIG_KEY, false)
-            .ok()
-            .and_then(|v| v.as_str().map(|s| s.to_string()));
+            .get_optional_param::<String>(LOCAL_WHISPER_LANGUAGE_CONFIG_KEY)?;
 
-        language_token(tokenizer, configured.as_deref())
+        Ok(language_token(tokenizer, configured.as_deref()))
     }
 
     fn load_tokenizer(model_dir: &Path, bundled_tokenizer: Option<&str>) -> Result<Tokenizer> {
@@ -306,7 +301,7 @@ impl WhisperTranscriber {
 
         if tokenizer_path.exists() {
             return Tokenizer::from_file(tokenizer_path)
-                .map_err(|e| anyhow::anyhow!("Failed to load tokenizer: {}", e));
+                .map_err(|_| anyhow::anyhow!("Failed to load speech tokenizer"));
         }
 
         if let Some(tokenizer_json) = bundled_tokenizer {
@@ -315,13 +310,10 @@ impl WhisperTranscriber {
             }
             std::fs::write(&tokenizer_path, tokenizer_json)?;
             return Tokenizer::from_file(tokenizer_path)
-                .map_err(|e| anyhow::anyhow!("Failed to load tokenizer: {}", e));
+                .map_err(|_| anyhow::anyhow!("Failed to load speech tokenizer"));
         }
 
-        anyhow::bail!(
-            "Tokenizer not found at {} and no bundled tokenizer provided",
-            tokenizer_path.display()
-        )
+        anyhow::bail!("Speech tokenizer was not found")
     }
 
     pub fn transcribe(&mut self, audio_data: &[u8]) -> Result<String> {
@@ -332,7 +324,7 @@ impl WhisperTranscriber {
             return Ok(String::new());
         }
 
-        self.language_token = Self::resolve_language_token(&self.tokenizer);
+        self.language_token = Self::resolve_language_token(&self.tokenizer)?;
 
         let (mel_tensor, actual_content_frames) = self.prepare_audio_input(audio_data)?;
         let (_, _, padded_frames) = mel_tensor.dims3()?;

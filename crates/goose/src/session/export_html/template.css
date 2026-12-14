@@ -16,17 +16,6 @@
 
       --link: #86a9e0;
 
-      /* Syntax: lower-chroma hues tuned to the slate base. */
-      --syn-comment: #676b76;
-      --syn-keyword: #c58fd8;
-      --syn-number: #e0a458;
-      --syn-string: #8fbf7f;
-      --syn-function: #86a9e0;
-      --syn-type: #6fc2c9;
-      --syn-variable: #d88f8f;
-      --syn-operator: #9fb4d0;
-      --syn-punct: #8b8f9a;
-
       --sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
       --mono: ui-monospace, "SF Mono", "Cascadia Code", "Source Code Pro", Menlo, Consolas, "DejaVu Sans Mono", monospace;
 
@@ -360,18 +349,6 @@
     .markdown-content img { max-width: 100%; border-radius: 4px; }
 
     /* ---- Syntax highlighting ---- */
-    .hljs { background: transparent; color: var(--text); }
-    .hljs-comment, .hljs-quote { color: var(--syn-comment); font-style: italic; }
-    .hljs-keyword, .hljs-selector-tag { color: var(--syn-keyword); }
-    .hljs-number, .hljs-literal { color: var(--syn-number); }
-    .hljs-string, .hljs-doctag { color: var(--syn-string); }
-    .hljs-function, .hljs-title, .hljs-title.function_, .hljs-section, .hljs-name { color: var(--syn-function); }
-    .hljs-type, .hljs-class, .hljs-title.class_, .hljs-built_in { color: var(--syn-type); }
-    .hljs-attr, .hljs-variable, .hljs-variable.language_, .hljs-params, .hljs-property { color: var(--syn-variable); }
-    .hljs-meta, .hljs-meta .hljs-keyword, .hljs-meta .hljs-string { color: var(--syn-keyword); }
-    .hljs-operator { color: var(--syn-operator); }
-    .hljs-punctuation { color: var(--syn-punct); }
-    .hljs-subst { color: var(--text); }
 
     /* ---- Footer ---- */
     .footer {

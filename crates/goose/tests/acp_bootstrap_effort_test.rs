@@ -9,12 +9,12 @@ use agent_client_protocol::schema::v1::{
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::{on_receive_request, Agent as SacpAgent, ByteStreams};
 use goose::acp::{
-    AcpAuthentication, AcpProvider, AcpProviderConfig, CodingAgentAuthenticationManager,
+    AcpAuthentication, AcpProvider, AcpProviderConfig, CodingAgentAuthenticationDecision,
+    CodingAgentAuthenticationManager, CodingAgentAuthenticationState,
 };
 use goose::config::GooseMode;
 use goose::providers::base::Provider;
 use oi_kit_providers::thinking::ThinkingEffortSupport;
-use praxis_protocol::{CodingAgentAuthenticationDecision, CodingAgentAuthenticationState};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
@@ -91,6 +91,7 @@ async fn in_band_authentication_precedes_session_creation() {
             env_remove: vec![],
             clear_env: false,
             suppress_diagnostic_content: false,
+            require_permission_confirmation: false,
             authentication: Some(AcpAuthentication::new("api-key").meta(authentication_meta)),
             authentication_manager: None,
             work_dir: std::env::temp_dir(),
@@ -190,6 +191,7 @@ async fn device_code_authentication_uses_url_elicitation() {
                     env_remove: vec![],
                     clear_env: true,
                     suppress_diagnostic_content: true,
+                    require_permission_confirmation: false,
                     authentication: Some(AcpAuthentication::new("chat-gpt-device-code")),
                     authentication_manager: Some(manager),
                     work_dir: std::env::temp_dir(),
@@ -318,6 +320,7 @@ async fn bootstrap_config_option_response_refreshes_the_effort_mirror() {
         env_remove: vec![],
         clear_env: false,
         suppress_diagnostic_content: false,
+        require_permission_confirmation: false,
         authentication: None,
         authentication_manager: None,
         work_dir: std::env::temp_dir(),
@@ -406,6 +409,7 @@ async fn new_session_preserves_pre_response_effort_update() {
             env_remove: vec![],
             clear_env: false,
             suppress_diagnostic_content: false,
+            require_permission_confirmation: false,
             authentication: None,
             authentication_manager: None,
             work_dir: std::env::temp_dir(),
@@ -509,6 +513,7 @@ async fn loaded_session_refreshes_the_effort_mirror() {
         env_remove: vec![],
         clear_env: false,
         suppress_diagnostic_content: false,
+        require_permission_confirmation: false,
         authentication: None,
         authentication_manager: None,
         work_dir: std::env::temp_dir(),

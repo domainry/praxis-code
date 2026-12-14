@@ -5,22 +5,20 @@ use clap_complete_nushell::Nushell as ClapNushell;
 use goose::agents::{GoosePlatform, StateMachineServices, StateMachineServicesConfig};
 #[cfg(feature = "bundled-mcp")]
 use goose::builtin_extension::register_builtin_extensions;
+#[cfg(feature = "acp-http")]
+use goose::config::ConfigError;
 use goose::config::{Config, GooseMode};
-#[cfg(feature = "telemetry")]
-use goose::posthog::get_telemetry_choice;
 use goose::recipe::Recipe;
 #[cfg(feature = "acp-http")]
 use goose::source_roots::SourceRoot;
 #[cfg(feature = "bundled-mcp")]
 use goose_mcp::mcp_server_runner::{serve, McpCommand};
 #[cfg(feature = "bundled-mcp")]
-use goose_mcp::{AutoVisualiserRouter, ComputerControllerServer, MemoryServer, TutorialServer};
+use goose_mcp::{MemoryServer, TutorialServer};
 
-#[cfg(feature = "telemetry")]
-use crate::commands::configure::configure_telemetry_consent_dialog;
 use crate::commands::configure::{configure_provider_dialog, handle_configure};
 use crate::commands::info::handle_info;
-use crate::commands::plugin::{handle_plugin_install, handle_plugin_update};
+use crate::commands::plugin::{handle_plugin_enabled, handle_plugin_install, handle_plugin_update};
 use crate::commands::recipe::{handle_deeplink, handle_list, handle_open, handle_validate};
 #[cfg(feature = "roaming")]
 use crate::commands::roam::{handle_roam_command, RoamCommand};
@@ -31,8 +29,7 @@ use crate::commands::term::{
 #[cfg(feature = "scheduler")]
 use crate::commands::schedule::{
     handle_schedule_add, handle_schedule_cron_help, handle_schedule_list, handle_schedule_remove,
-    handle_schedule_run_now, handle_schedule_services_status, handle_schedule_services_stop,
-    handle_schedule_sessions,
+    handle_schedule_run_now, handle_schedule_sessions,
 };
 use crate::commands::session::{handle_session_list, handle_session_remove, handle_session_rename};
 use crate::commands::skills::handle_skills_list;
@@ -45,11 +42,13 @@ use goose::session::session_manager::SessionType;
 use goose::session::SessionManager;
 use std::io::Read;
 use std::path::PathBuf;
-#[cfg(feature = "acp-http")]
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(feature = "praxis-runtime")]
+use tokio::io::AsyncWriteExt;
 
 #[cfg(feature = "acp-http")]
 const GOOSE_SERVER_SECRET_KEY_ENV: &str = "GOOSE_SERVER__SECRET_KEY";
+#[cfg(feature = "praxis-runtime")]
+const MAX_RUNTIME_BOOTSTRAP_FILE_BYTES: usize = 64 * 1024;
 
 #[cfg(feature = "acp-http")]
 fn generate_serve_secret_key() -> String {
@@ -62,23 +61,134 @@ fn generate_serve_secret_key() -> String {
 }
 
 #[cfg(feature = "acp-http")]
+fn optional_serve_config<T>(config: &Config, key: &str) -> Result<Option<T>>
+where
+    T: serde::de::DeserializeOwned,
+{
+    match config.get_param(key) {
+        Ok(value) => Ok(Some(value)),
+        Err(ConfigError::NotFound(_)) => Ok(None),
+        Err(_) => anyhow::bail!("ACP server configuration is invalid"),
+    }
+}
+
+#[cfg(feature = "acp-http")]
+fn normalize_serve_secret(secret: String) -> Result<String> {
+    let secret = secret.trim().to_string();
+    anyhow::ensure!(
+        !secret.is_empty(),
+        "ACP server authentication configuration is invalid"
+    );
+    Ok(secret)
+}
+
+#[cfg(feature = "acp-http")]
+fn serve_secret_from_environment() -> Result<Option<String>> {
+    match std::env::var(GOOSE_SERVER_SECRET_KEY_ENV) {
+        Ok(secret) => Ok(Some(normalize_serve_secret(secret)?)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            anyhow::bail!("ACP server authentication configuration is invalid")
+        }
+    }
+}
+
+#[cfg(feature = "acp-http")]
+fn validate_serve_exposure(
+    addr: std::net::SocketAddr,
+    tls: bool,
+    require_token: bool,
+) -> Result<()> {
+    if !addr.ip().is_loopback() {
+        anyhow::ensure!(tls, "A non-loopback ACP server requires TLS");
+        anyhow::ensure!(
+            require_token,
+            "A non-loopback ACP server requires authentication"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(feature = "praxis-runtime")]
 #[cfg(unix)]
 fn open_runtime_bootstrap_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
 
     std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
         .open(path)
 }
 
-#[cfg(feature = "acp-http")]
-#[cfg(not(unix))]
+#[cfg(feature = "praxis-runtime")]
+#[cfg(windows)]
+fn open_runtime_bootstrap_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(winapi::um::winbase::FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+}
+
+#[cfg(feature = "praxis-runtime")]
+#[cfg(not(any(unix, windows)))]
 fn open_runtime_bootstrap_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     std::fs::OpenOptions::new().read(true).open(path)
 }
 
-#[cfg(feature = "acp-http")]
+#[cfg(feature = "praxis-runtime")]
+fn read_private_runtime_bootstrap_file(
+    path: &std::path::Path,
+) -> std::io::Result<zeroize::Zeroizing<String>> {
+    let file = open_runtime_bootstrap_file(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.file_type().is_file() || metadata.len() > MAX_RUNTIME_BOOTSTRAP_FILE_BYTES as u64 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Praxis Runtime bootstrap file is invalid",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        if metadata.uid() != unsafe { libc::geteuid() }
+            || metadata.nlink() != 1
+            || metadata.permissions().mode() & 0o077 != 0
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "Praxis Runtime bootstrap ownership or permissions are invalid",
+            ));
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "Praxis Runtime bootstrap reparse points are forbidden",
+            ));
+        }
+    }
+
+    let mut contents = zeroize::Zeroizing::new(String::new());
+    file.take((MAX_RUNTIME_BOOTSTRAP_FILE_BYTES + 1) as u64)
+        .read_to_string(&mut contents)?;
+    if contents.len() > MAX_RUNTIME_BOOTSTRAP_FILE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Praxis Runtime bootstrap file is too large",
+        ));
+    }
+    Ok(contents)
+}
+
+#[cfg(feature = "praxis-runtime")]
 async fn read_runtime_bootstrap(
     path: &std::path::Path,
 ) -> anyhow::Result<goose::runtime::RuntimeBootstrap> {
@@ -87,27 +197,10 @@ async fn read_runtime_bootstrap(
         match tokio::fs::symlink_metadata(path).await {
             Ok(_) => {
                 let bootstrap_path = path.to_path_buf();
-                let file = tokio::task::spawn_blocking(move || {
-                    open_runtime_bootstrap_file(&bootstrap_path)
+                let contents = tokio::task::spawn_blocking(move || {
+                    read_private_runtime_bootstrap_file(&bootstrap_path)
                 })
                 .await??;
-                let metadata = file.metadata()?;
-                anyhow::ensure!(
-                    metadata.file_type().is_file(),
-                    "Praxis Runtime bootstrap must be a regular file"
-                );
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    anyhow::ensure!(
-                        metadata.permissions().mode() & 0o077 == 0,
-                        "Praxis Runtime bootstrap must not be accessible by group or other users"
-                    );
-                }
-                let mut file = tokio::fs::File::from_std(file);
-                let mut contents = zeroize::Zeroizing::new(String::new());
-                file.read_to_string(&mut contents).await?;
-                drop(file);
                 let bootstrap = serde_json::from_str(contents.as_str())?;
                 let consumed_marker = path.with_file_name("praxis-runtime-bootstrap-consumed");
                 tokio::fs::remove_file(path).await?;
@@ -179,15 +272,6 @@ pub struct Identifier {
         long_help = "Specify a session by ID. With goose session or goose run, must be used with --resume."
     )]
     pub session_id: Option<String>,
-
-    #[arg(
-        long,
-        value_name = "PATH",
-        help = "Legacy: Path for the chat session",
-        long_help = "Legacy parameter for backward compatibility. Extracts session ID from the file path (e.g., '/path/to/20250325_200615.
-jsonl' -> '20250325_200615')."
-    )]
-    pub path: Option<PathBuf>,
 }
 
 /// Session behavior options shared between Session and Run commands
@@ -409,7 +493,7 @@ pub struct ModelOptions {
         long = "provider",
         value_name = "PROVIDER",
         help = "Specify the LLM provider to use (e.g., 'openai', 'anthropic')",
-        long_help = "Override the GOOSE_PROVIDER environment variable for this run. Available providers include openai, anthropic, ollama, databricks, gemini-cli, claude-code, and others."
+        long_help = "Override the GOOSE_PROVIDER environment variable for this run. Available providers include openai, anthropic, ollama, databricks, claude-acp, codex-acp, and others."
     )]
     pub provider: Option<String>,
 
@@ -504,13 +588,6 @@ async fn get_or_create_session_id(
                 .find(|s| s.name == name || s.id == name)
                 .map(|s| s.id)
                 .ok_or_else(|| anyhow::anyhow!("No session found with name '{}'", name))?
-        } else if let Some(path) = id.path {
-            path.file_stem()
-                .and_then(|s| s.to_str())
-                .map(|s| s.to_string())
-                .ok_or_else(|| {
-                    anyhow::anyhow!("Could not extract session ID from path: {:?}", path)
-                })?
         } else {
             return Err(anyhow::anyhow!("Invalid identifier"));
         }
@@ -568,11 +645,6 @@ async fn lookup_session_id(identifier: Identifier) -> Result<String> {
             .find(|s| s.name == name || s.id == name)
             .map(|s| s.id)
             .ok_or_else(|| anyhow::anyhow!("No session found with name '{}'", name))
-    } else if let Some(path) = identifier.path {
-        path.file_stem()
-            .and_then(|s| s.to_str())
-            .map(|s| s.to_string())
-            .ok_or_else(|| anyhow::anyhow!("Could not extract session ID from path: {:?}", path))
     } else {
         Err(anyhow::anyhow!("No identifier provided"))
     }
@@ -647,12 +719,17 @@ enum SessionCommand {
         )]
         format: String,
     },
-    #[command(about = "Import a session from JSON or a Claude Code / Codex / Pi .jsonl")]
+    #[command(about = "Import a transcript using an explicit source format")]
     Import {
-        #[arg(
-            help = "Path to a goose session export, or a Claude Code, Codex, or Pi .jsonl transcript"
-        )]
+        #[arg(help = "Path to a native session export or supported external transcript")]
         input: String,
+        #[arg(
+            long,
+            value_name = "FORMAT",
+            value_parser = ["native", "claude-code", "codex", "pi"],
+            help = "Source format: native, claude-code, codex, or pi"
+        )]
+        format: String,
     },
     #[command(name = "diagnostics")]
     Diagnostics {
@@ -734,12 +811,6 @@ enum SchedulerCommand {
         #[arg(long = "schedule-id", alias = "id", help = "ID of the schedule to run")]
         schedule_id: String,
     },
-    /// Check status of scheduler services (deprecated - no external services needed)
-    #[command(about = "[Deprecated] Check status of scheduler services")]
-    ServicesStatus {},
-    /// Stop scheduler services (deprecated - no external services needed)
-    #[command(about = "[Deprecated] Stop scheduler services")]
-    ServicesStop {},
     /// Show cron expression examples and help
     #[command(about = "Show cron expression examples and help")]
     CronHelp {},
@@ -811,6 +882,20 @@ enum PluginCommand {
     Update {
         #[arg(help = "Name of the installed plugin to update")]
         name: String,
+    },
+
+    /// Explicitly trust and enable a plugin directory
+    #[command(about = "Enable a plugin by its exact directory path")]
+    Enable {
+        #[arg(help = "Plugin directory under .agents/plugins")]
+        path: PathBuf,
+    },
+
+    /// Disable a previously enabled plugin directory
+    #[command(about = "Disable a plugin by its exact directory path")]
+    Disable {
+        #[arg(help = "Plugin directory under .agents/plugins")]
+        path: PathBuf,
     },
 }
 
@@ -998,7 +1083,7 @@ enum Command {
     },
 
     /// Start the single service inside a Praxis Runtime
-    #[cfg(feature = "acp-http")]
+    #[cfg(feature = "praxis-runtime")]
     #[command(about = "Start the Praxis Runtime service")]
     Runtime {
         #[arg(
@@ -1413,7 +1498,7 @@ fn get_command_name(command: &Option<Command>) -> &'static str {
         Some(Command::Roam { .. }) => "roam",
         #[cfg(feature = "acp-http")]
         Some(Command::Serve { .. }) => "serve",
-        #[cfg(feature = "acp-http")]
+        #[cfg(feature = "praxis-runtime")]
         Some(Command::Runtime { .. }) => "runtime",
         Some(Command::Session { .. }) => "session",
         Some(Command::Run { .. }) => "run",
@@ -1520,19 +1605,10 @@ async fn handle_mcp_probe(extension_command: String, script_path: Option<String>
         _ => unreachable!("MCP probe only creates stdio or streamable HTTP extensions"),
     }
 
-    if let Some(client_id) = &script.oauth.client_id {
-        std::env::set_var("GOOSE_MCP_OAUTH_CLIENT_ID", client_id);
-    }
-    if let Some(client_secret) = &script.oauth.client_secret {
-        std::env::set_var("GOOSE_MCP_OAUTH_CLIENT_SECRET", client_secret);
-    }
-    if let Some(client_metadata_url) = &script.oauth.client_metadata_url {
-        std::env::set_var("GOOSE_MCP_OAUTH_CLIENT_METADATA_URL", client_metadata_url);
-    }
-
     let config = goose::config::Config::global();
-    let mut services_config = StateMachineServicesConfig::cli();
+    let mut services_config = StateMachineServicesConfig::cli()?;
     services_config.disable_session_naming = true;
+    services_config.mcp_oauth = script.oauth.clone();
     if let Some(protocol_version) = script.protocol_version.as_deref() {
         services_config.mcp_protocol_version = Some(serde_json::from_value(
             serde_json::Value::String(protocol_version.to_string()),
@@ -1577,7 +1653,9 @@ async fn handle_mcp_probe(extension_command: String, script_path: Option<String>
             std::env::current_dir()?,
             "MCP Probe".to_string(),
             goose::session::session_manager::SessionType::Hidden,
-            config.get_goose_mode().unwrap_or_default(),
+            config
+                .resolve_goose_mode()
+                .map_err(|_| anyhow::anyhow!("Goose mode configuration is invalid"))?,
         )
         .await?;
     let session_id = session.id.as_str();
@@ -1636,10 +1714,8 @@ async fn handle_mcp_probe(extension_command: String, script_path: Option<String>
 #[cfg(feature = "bundled-mcp")]
 async fn handle_mcp_command(server: McpCommand) -> Result<()> {
     let name = server.name();
-    let _ = crate::logging::setup_logging(Some(&format!("mcp-{name}")));
+    let _ = crate::logging::setup_logging(Some(&format!("mcp-{name}")), true, false);
     match server {
-        McpCommand::AutoVisualiser => serve(AutoVisualiserRouter::new()).await?,
-        McpCommand::ComputerController => serve(ComputerControllerServer::new()).await?,
         McpCommand::Memory => serve(MemoryServer::new()).await?,
         McpCommand::Tutorial => serve(TutorialServer::new()).await?,
     }
@@ -1685,8 +1761,8 @@ fn spawn_roam_share(
                         let _lock = lock;
                         std::future::pending::<()>().await;
                     }
-                    Err(error) => {
-                        tracing::error!("roam share failed to start: {error}");
+                    Err(_) => {
+                        tracing::error!("Roaming share failed to start");
                         drop(lock);
                     }
                 },
@@ -1810,31 +1886,18 @@ async fn handle_serve_command(args: ServeCommandArgs) -> Result<()> {
 
     let builtins = AcpBuiltinSelection::from_requested(builtins);
 
-    let additional_source_roots = Config::global()
-        .get_param::<String>("ADDITIONAL_AGENT_SOURCE_ROOTS")
-        .ok()
-        .map(|paths| std::env::split_paths(&paths).collect::<Vec<_>>())
-        .unwrap_or_default()
-        .into_iter()
-        .map(|path| {
-            let path = path.canonicalize().unwrap_or(path);
-            SourceRoot::read_only(path)
-        })
-        .collect();
+    let additional_source_roots =
+        optional_serve_config::<String>(Config::global(), "ADDITIONAL_AGENT_SOURCE_ROOTS")?
+            .map(|paths| std::env::split_paths(&paths).collect::<Vec<_>>())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|path| {
+                let path = path.canonicalize().unwrap_or(path);
+                SourceRoot::read_only(path)
+            })
+            .collect();
 
-    let server = Arc::new(AcpServer::new(AcpServerFactoryConfig {
-        builtins,
-        config_dir: Paths::config_dir(),
-        goose_platform: platform.into(),
-        additional_source_roots,
-        session_cwd: None,
-        enable_scheduler,
-        message_admission: None,
-    }));
-    let env_secret = std::env::var(GOOSE_SERVER_SECRET_KEY_ENV)
-        .ok()
-        .map(|secret| secret.trim().to_string())
-        .filter(|secret| !secret.is_empty());
+    let env_secret = serve_secret_from_environment()?;
     let require_token = env_secret.is_some();
     if !require_token && !dangerously_unauthenticated {
         anyhow::bail!(
@@ -1853,14 +1916,41 @@ async fn handle_serve_command(args: ServeCommandArgs) -> Result<()> {
             if origin.is_empty() || origin == "*" {
                 anyhow::bail!("--allowed-origin must be a non-wildcard Origin value");
             }
-            HeaderValue::from_str(origin).map_err(|error| {
-                anyhow::anyhow!("invalid --allowed-origin value `{origin}`: {error}")
-            })
+            HeaderValue::from_str(origin)
+                .map_err(|_| anyhow::anyhow!("invalid --allowed-origin value"))
         })
         .collect::<Result<Vec<_>>>()?;
+
+    let config = Config::global();
+    let tls_cert_path = match tls_cert_path {
+        Some(path) => Some(path),
+        None => optional_serve_config(config, "GOOSE_TLS_CERT_PATH")?,
+    };
+    let tls_key_path = match tls_key_path {
+        Some(path) => Some(path),
+        None => optional_serve_config(config, "GOOSE_TLS_KEY_PATH")?,
+    };
+    let tls = if tls || tls_cert_path.is_some() || tls_key_path.is_some() {
+        true
+    } else {
+        optional_serve_config(config, "GOOSE_TLS")?.unwrap_or(false)
+    };
+    let addr: SocketAddr = format!("{}:{}", host, port).parse()?;
+    validate_serve_exposure(addr, tls, require_token)?;
+
+    let server = Arc::new(AcpServer::new(AcpServerFactoryConfig {
+        builtins,
+        config_dir: Paths::config_dir(),
+        goose_platform: platform.into(),
+        additional_source_roots,
+        session_cwd: None,
+        enable_scheduler,
+        message_admission: None,
+        provider_creation_context: Default::default(),
+    }));
     let secret_key = env_secret.unwrap_or_else(generate_serve_secret_key);
-    if let Err(error) = server.start_scheduler().await {
-        warn!("Scheduler failed to start; scheduled jobs will not run until a client connects: {error}");
+    if server.start_scheduler().await.is_err() {
+        warn!("Scheduler failed to start; scheduled jobs will not run until a client connects");
     }
     #[cfg(feature = "roaming")]
     let roam_share = if roam {
@@ -1875,17 +1965,6 @@ async fn handle_serve_command(args: ServeCommandArgs) -> Result<()> {
         additional_allowed_origins,
     );
 
-    let config = Config::global();
-    let tls_cert_path =
-        tls_cert_path.or_else(|| config.get_param::<String>("GOOSE_TLS_CERT_PATH").ok());
-    let tls_key_path =
-        tls_key_path.or_else(|| config.get_param::<String>("GOOSE_TLS_KEY_PATH").ok());
-    let tls = tls
-        || config.get_param::<bool>("GOOSE_TLS").unwrap_or(false)
-        || tls_cert_path.is_some()
-        || tls_key_path.is_some();
-
-    let addr: SocketAddr = format!("{}:{}", host, port).parse()?;
     if tls {
         #[cfg(any(feature = "rustls-tls", feature = "native-tls"))]
         {
@@ -1977,8 +2056,8 @@ async fn handle_session_subcommand(command: SessionCommand) -> Result<()> {
             crate::commands::session::handle_session_export(session_identifier, output, format)
                 .await?;
         }
-        SessionCommand::Import { input } => {
-            crate::commands::session::handle_session_import(input).await?;
+        SessionCommand::Import { input, format } => {
+            crate::commands::session::handle_session_import(input, format).await?;
         }
         SessionCommand::Diagnostics { identifier, output } => {
             let session_manager = SessionManager::instance();
@@ -2049,11 +2128,6 @@ async fn handle_interactive_session(args: InteractiveSessionArgs) -> Result<()> 
         extension_opts,
         model_opts,
     } = args;
-    #[cfg(feature = "telemetry")]
-    if get_telemetry_choice().is_none() {
-        configure_telemetry_consent_dialog()?;
-    }
-
     let session_start = std::time::Instant::now();
     let session_type = if fork {
         "forked"
@@ -2081,7 +2155,9 @@ async fn handle_interactive_session(args: InteractiveSessionArgs) -> Result<()> 
         }
     }
 
-    let goose_mode = Config::global().get_goose_mode().unwrap_or_default();
+    let goose_mode = Config::global()
+        .resolve_goose_mode()
+        .map_err(|_| anyhow::anyhow!("Goose mode configuration is invalid"))?;
     let mut session_id = get_or_create_session_id(identifier, resume, false, goose_mode).await?;
 
     if edit || fork {
@@ -2295,11 +2371,6 @@ async fn handle_run_command(
     output_opts: OutputOptions,
     model_opts: ModelOptions,
 ) -> Result<()> {
-    #[cfg(feature = "telemetry")]
-    if run_behavior.interactive && get_telemetry_choice().is_none() {
-        configure_telemetry_consent_dialog()?;
-    }
-
     let parsed = parse_run_input(&input_opts, output_opts.quiet)?;
 
     let Some((input_config, recipe)) = parsed else {
@@ -2317,7 +2388,9 @@ async fn handle_run_command(
         }
     }
 
-    let goose_mode = Config::global().get_goose_mode().unwrap_or_default();
+    let goose_mode = Config::global()
+        .resolve_goose_mode()
+        .map_err(|_| anyhow::anyhow!("Goose mode configuration is invalid"))?;
     let session_id = get_or_create_session_id(
         identifier,
         run_behavior.resume,
@@ -2376,7 +2449,7 @@ async fn handle_run_command(
 async fn handle_gateway_command(command: GatewayCommand) -> Result<()> {
     use crate::commands::gateway;
 
-    let services = StateMachineServices::with_config(StateMachineServicesConfig::cli());
+    let services = StateMachineServices::with_config(StateMachineServicesConfig::cli()?);
     match command {
         GatewayCommand::Status {} => gateway::handle_gateway_status(services).await,
         GatewayCommand::Start {
@@ -2413,8 +2486,6 @@ async fn handle_schedule_command(command: SchedulerCommand) -> Result<()> {
             handle_schedule_sessions(schedule_id, limit).await
         }
         SchedulerCommand::RunNow { schedule_id } => handle_schedule_run_now(schedule_id).await,
-        SchedulerCommand::ServicesStatus {} => handle_schedule_services_status().await,
-        SchedulerCommand::ServicesStop {} => handle_schedule_services_stop().await,
         SchedulerCommand::CronHelp {} => handle_schedule_cron_help().await,
     }
 }
@@ -2491,6 +2562,8 @@ async fn handle_plugin_subcommand(command: PluginCommand) -> Result<()> {
         }
         PluginCommand::Install { url, auto_update } => handle_plugin_install(&url, auto_update),
         PluginCommand::Update { name } => handle_plugin_update(&name),
+        PluginCommand::Enable { path } => handle_plugin_enabled(&path, true),
+        PluginCommand::Disable { path } => handle_plugin_enabled(&path, false),
     }
 }
 
@@ -2856,12 +2929,9 @@ async fn handle_default_session() -> Result<()> {
         return handle_configure().await;
     }
 
-    #[cfg(feature = "telemetry")]
-    if get_telemetry_choice().is_none() {
-        configure_telemetry_consent_dialog()?;
-    }
-
-    let goose_mode = Config::global().get_goose_mode().unwrap_or_default();
+    let goose_mode = Config::global()
+        .resolve_goose_mode()
+        .map_err(|_| anyhow::anyhow!("Goose mode configuration is invalid"))?;
     let session_id = get_or_create_session_id(None, false, false, goose_mode).await?;
 
     let mut session = match try_build_session(SessionBuilderConfig {
@@ -2960,18 +3030,26 @@ pub async fn cli() -> anyhow::Result<()> {
             })
             .await
         }
-        #[cfg(feature = "acp-http")]
+        #[cfg(feature = "praxis-runtime")]
         Some(Command::Runtime {
             bootstrap_file,
             development_gateway_host,
             development_git_broker_host,
         }) => {
             let bootstrap = read_runtime_bootstrap(&bootstrap_file).await?;
-            let admission_trust_bundle =
-                std::env::var_os("PRAXIS_ADMISSION_TRUST_BUNDLE_FILE").map(PathBuf::from);
+            let admission_trust_bundle = std::env::var_os("PRAXIS_ADMISSION_TRUST_BUNDLE_FILE")
+                .map(PathBuf::from)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "PRAXIS_ADMISSION_TRUST_BUNDLE_FILE is required for Praxis Runtime"
+                    )
+                })?;
+            let message_admission = Some(crate::runtime_admission::load_signed_artifact_admission(
+                admission_trust_bundle.as_path(),
+            )?);
             goose::runtime::serve(goose::runtime::PraxisRuntimeConfig {
                 bootstrap,
-                admission_trust_bundle,
+                message_admission,
                 development_gateway_host,
                 development_git_broker_host,
             })
@@ -3063,6 +3141,78 @@ pub async fn cli() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(feature = "praxis-runtime", unix))]
+    fn write_private_runtime_bootstrap(path: &std::path::Path, contents: &[u8]) {
+        use std::os::unix::fs::PermissionsExt;
+
+        std::fs::write(path, contents).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    #[cfg(all(feature = "praxis-runtime", unix))]
+    fn runtime_bootstrap_document() -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "version": goose::runtime::RUNTIME_BOOTSTRAP_VERSION,
+            "accessSecret": "runtime-access-secret",
+            "runtimeId": "runtime-1",
+            "runtimeOwnerKey": "owner-1",
+            "identity": {
+                "identityEndpoint": "https://identity.example.test/praxis/public/runtime-principals/exchange",
+                "bootstrapId": "bootstrap-1",
+                "bootstrapSecret": "identity-bootstrap-secret",
+                "audience": "praxis-runtime",
+                "executionProfile": "external-agent",
+                "expiresAt": chrono::Utc::now().timestamp_millis() + 60_000
+            }
+        }))
+        .unwrap()
+    }
+
+    #[cfg(all(feature = "praxis-runtime", unix))]
+    #[tokio::test]
+    async fn runtime_bootstrap_reader_consumes_only_a_private_bounded_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("bootstrap.json");
+        write_private_runtime_bootstrap(&path, &runtime_bootstrap_document());
+
+        let bootstrap = read_runtime_bootstrap(&path).await.unwrap();
+
+        assert_eq!(bootstrap.runtime_id.0, "runtime-1");
+        assert!(!path.exists());
+        assert!(directory
+            .path()
+            .join("praxis-runtime-bootstrap-consumed")
+            .is_file());
+    }
+
+    #[cfg(all(feature = "praxis-runtime", unix))]
+    #[tokio::test]
+    async fn runtime_bootstrap_reader_rejects_links_oversize_and_non_utf8() {
+        let directory = tempfile::tempdir().unwrap();
+
+        let hard_linked = directory.path().join("hard-linked.json");
+        write_private_runtime_bootstrap(&hard_linked, &runtime_bootstrap_document());
+        std::fs::hard_link(&hard_linked, directory.path().join("hard-link-copy.json")).unwrap();
+        assert!(read_runtime_bootstrap(&hard_linked).await.is_err());
+
+        let oversized = directory.path().join("oversized.json");
+        write_private_runtime_bootstrap(
+            &oversized,
+            &vec![b'a'; MAX_RUNTIME_BOOTSTRAP_FILE_BYTES + 1],
+        );
+        assert!(read_runtime_bootstrap(&oversized).await.is_err());
+
+        let non_utf8 = directory.path().join("non-utf8.json");
+        write_private_runtime_bootstrap(&non_utf8, &[0xff, 0xfe]);
+        assert!(read_runtime_bootstrap(&non_utf8).await.is_err());
+
+        let target = directory.path().join("target.json");
+        let symbolic = directory.path().join("symbolic.json");
+        write_private_runtime_bootstrap(&target, &runtime_bootstrap_document());
+        std::os::unix::fs::symlink(&target, &symbolic).unwrap();
+        assert!(read_runtime_bootstrap(&symbolic).await.is_err());
+    }
 
     #[test]
     fn completion_command_accepts_nushell_alias() {
@@ -3228,6 +3378,53 @@ mod tests {
             }
             _ => panic!("expected serve command"),
         }
+    }
+
+    #[cfg(feature = "acp-http")]
+    #[test]
+    fn serve_authentication_rejects_blank_configured_secret() {
+        let error = normalize_serve_secret(" \n\t ".to_string()).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "ACP server authentication configuration is invalid"
+        );
+    }
+
+    #[cfg(feature = "acp-http")]
+    #[test]
+    fn serve_exposure_requires_tls_and_authentication_off_loopback() {
+        let loopback = "127.0.0.1:3284".parse().unwrap();
+        let remote = "192.0.2.1:3284".parse().unwrap();
+
+        assert!(validate_serve_exposure(loopback, false, false).is_ok());
+        assert_eq!(
+            validate_serve_exposure(remote, false, true)
+                .unwrap_err()
+                .to_string(),
+            "A non-loopback ACP server requires TLS"
+        );
+        assert_eq!(
+            validate_serve_exposure(remote, true, false)
+                .unwrap_err()
+                .to_string(),
+            "A non-loopback ACP server requires authentication"
+        );
+        assert!(validate_serve_exposure(remote, true, true).is_ok());
+    }
+
+    #[cfg(feature = "acp-http")]
+    #[test]
+    fn serve_config_rejects_a_present_value_with_the_wrong_type() {
+        let directory = tempfile::tempdir().unwrap();
+        let config_path = directory.path().join("config.yaml");
+        let secrets_path = directory.path().join("secrets.yaml");
+        std::fs::write(&config_path, "TEST_SERVE_TLS_VALUE: not-a-boolean\n").unwrap();
+        let config = Config::new_with_file_secrets(config_path, secrets_path).unwrap();
+
+        let error = optional_serve_config::<bool>(&config, "TEST_SERVE_TLS_VALUE").unwrap_err();
+
+        assert_eq!(error.to_string(), "ACP server configuration is invalid");
     }
 
     #[cfg(feature = "local-inference")]

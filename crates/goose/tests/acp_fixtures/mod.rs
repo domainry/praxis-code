@@ -63,11 +63,7 @@ impl FixtureScheduler {
 
 #[async_trait]
 impl SchedulerTrait for FixtureScheduler {
-    async fn add_scheduled_job(
-        &self,
-        job: ScheduledJob,
-        _copy_recipe: bool,
-    ) -> Result<(), SchedulerError> {
+    async fn add_scheduled_job(&self, job: ScheduledJob) -> Result<(), SchedulerError> {
         let mut jobs = self.jobs.lock().await;
         if jobs.iter().any(|existing| existing.id == job.id) {
             return Err(SchedulerError::JobIdExists(job.id));
@@ -81,7 +77,7 @@ impl SchedulerTrait for FixtureScheduler {
         job: ScheduledJob,
         _validated_recipe: ValidatedScheduleRecipe,
     ) -> Result<(), SchedulerError> {
-        self.add_scheduled_job(job, false).await
+        self.add_scheduled_job(job).await
     }
 
     async fn schedule_recipe(
@@ -94,23 +90,19 @@ impl SchedulerTrait for FixtureScheduler {
             .and_then(|stem| stem.to_str())
             .unwrap_or("test_recipe")
             .to_string();
-        self.add_scheduled_job(
-            ScheduledJob {
-                id,
-                source: recipe_path.to_string_lossy().to_string(),
-                cron: cron_schedule.unwrap_or_else(|| "0 0 * * * *".to_string()),
-                last_run: None,
-                currently_running: false,
-                paused: false,
-                current_session_id: None,
-                process_start_time: None,
-                parameters: Vec::new(),
-                recipe_base_dir: recipe_path
-                    .parent()
-                    .map(|parent| parent.to_string_lossy().to_string()),
-            },
-            false,
-        )
+        self.add_scheduled_job(ScheduledJob {
+            id,
+            source: recipe_path.to_string_lossy().to_string(),
+            cron: cron_schedule.unwrap_or_else(|| "0 0 * * * *".to_string()),
+            last_run: None,
+            currently_running: false,
+            paused: false,
+            current_session_id: None,
+            process_start_time: None,
+            parameters: Vec::new(),
+            origin_key: None,
+            recipe_sha256: String::new(),
+        })
         .await
     }
 
@@ -118,11 +110,7 @@ impl SchedulerTrait for FixtureScheduler {
         self.jobs.lock().await.clone()
     }
 
-    async fn remove_scheduled_job(
-        &self,
-        id: &str,
-        _remove_recipe: bool,
-    ) -> Result<(), SchedulerError> {
+    async fn remove_scheduled_job(&self, id: &str) -> Result<(), SchedulerError> {
         let mut jobs = self.jobs.lock().await;
         if let Some(index) = jobs.iter().position(|job| job.id == id) {
             jobs.remove(index);
@@ -201,7 +189,7 @@ fn write_global_test_config(config_path: &Path, openai_base_url: &str) {
     let contents = fs::read_to_string(config_path).unwrap();
     let mut config: serde_yaml::Mapping = serde_yaml::from_str(&contents).unwrap();
     config.insert(
-        serde_yaml::Value::String("OPENAI_HOST".to_string()),
+        serde_yaml::Value::String("OPENAI_BASE_URL".to_string()),
         serde_yaml::Value::String(openai_base_url.to_string()),
     );
 
@@ -399,7 +387,6 @@ impl TestAcpServer {
                 explicit: self.builtins.clone(),
                 ..Default::default()
             },
-            config_dir: self.config_dir.clone(),
             services: Arc::clone(&self.services),
             additional_source_roots: Vec::new(),
             session_cwd: None,
@@ -432,7 +419,7 @@ pub async fn start_test_acp_server(
         fs::write(
             &config_path,
             format!(
-                "GOOSE_MODEL: {current_model}\nGOOSE_PROVIDER: openai\nGOOSE_MODE: {}\nGOOSE_TOOL_PAIR_SUMMARIZATION: false\n",
+                "active_provider: openai\nproviders:\n  openai:\n    enabled: true\n    model: {current_model}\n    configured: true\nGOOSE_MODE: {}\nGOOSE_TOOL_PAIR_SUMMARIZATION: false\n",
                 goose_mode
             ),
         )

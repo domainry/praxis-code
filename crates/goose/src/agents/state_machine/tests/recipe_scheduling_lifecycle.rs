@@ -164,11 +164,10 @@ extensions:
 async fn recipe_delegation_respects_child_turn_limit() -> Result<()> {
     let (pipeline, api) = test_pipeline().await?;
     pipeline.remove_extension("todo").await?;
-    let host = api.uri();
+    let host = api.chat_base_url();
     let _guard = env_lock::lock_env([
         ("OPENAI_API_KEY", Some("fake-openai-no-keyring")),
-        ("OPENAI_HOST", Some(host.as_str())),
-        ("OPENAI_BASE_PATH", Some("chat/completions")),
+        ("OPENAI_BASE_URL", Some(host.as_str())),
         ("OPENAI_CUSTOM_HEADERS", Some("")),
     ]);
     let child_path = pipeline.working_dir().join("bounded-child.yaml");
@@ -240,11 +239,10 @@ settings:
 async fn final_output_beside_delegate_is_not_shown_before_the_subagent_runs() -> Result<()> {
     let (pipeline, api) = test_pipeline().await?;
     let pipeline = pipeline.with_max_turns(2);
-    let host = api.uri();
+    let host = api.chat_base_url();
     let _guard = env_lock::lock_env([
         ("OPENAI_API_KEY", Some("fake-openai-no-keyring")),
-        ("OPENAI_HOST", Some(host.as_str())),
-        ("OPENAI_BASE_PATH", Some("chat/completions")),
+        ("OPENAI_BASE_URL", Some(host.as_str())),
         ("OPENAI_CUSTOM_HEADERS", Some("")),
     ]);
     let recipe = Recipe::builder()
@@ -650,13 +648,12 @@ async fn scheduler_is_advertised_only_when_configured_and_manages_jobs() -> Resu
     rejected.assert_message(-2, ToolResponse, "Recipe must specify");
     rejected.assert_message(-1, Agent, "empty recipe rejected");
 
-    let host = api.uri();
+    let host = api.chat_base_url();
     let _guard = env_lock::lock_env([
         ("GOOSE_PROVIDER", Some("openai")),
-        ("OPENAI_BASE_PATH", Some("chat/completions")),
         ("GOOSE_MODEL", Some("gpt-4o")),
         ("OPENAI_API_KEY", Some("fake-openai-no-keyring")),
-        ("OPENAI_HOST", Some(host.as_str())),
+        ("OPENAI_BASE_URL", Some(host.as_str())),
         ("OPENAI_CUSTOM_HEADERS", Some("")),
     ]);
     api.on("Do the scheduled work").reply("scheduled work done");
@@ -731,13 +728,12 @@ async fn scheduled_run_attaches_recipe_to_session_before_inference() -> Result<(
     let gate = api
         .on("Reply while the response gate is held.")
         .hold_reply("done");
-    let host = api.uri();
+    let host = api.chat_base_url();
     let _guard = env_lock::lock_env([
         ("GOOSE_PROVIDER", Some("openai")),
-        ("OPENAI_BASE_PATH", Some("chat/completions")),
         ("GOOSE_MODEL", Some("gpt-4o")),
         ("OPENAI_API_KEY", Some("fake-openai-no-keyring")),
-        ("OPENAI_HOST", Some(host.as_str())),
+        ("OPENAI_BASE_URL", Some(host.as_str())),
         ("OPENAI_CUSTOM_HEADERS", Some("")),
     ]);
 
@@ -791,9 +787,10 @@ prompt: check
         current_session_id: None,
         process_start_time: None,
         parameters: vec![],
-        recipe_base_dir: None,
+        origin_key: None,
+        recipe_sha256: String::new(),
     };
-    scheduler.add_scheduled_job(job, true).await?;
+    scheduler.add_scheduled_job(job).await?;
 
     let mut run = tokio::spawn({
         let scheduler = scheduler.clone();

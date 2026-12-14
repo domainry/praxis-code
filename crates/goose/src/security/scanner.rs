@@ -4,7 +4,7 @@ use crate::security::classification_client::ClassificationClient;
 use crate::security::patterns::{PatternMatch, PatternMatcher};
 use crate::utils::safe_truncate;
 use anyhow::Result;
-use futures::stream::{self, StreamExt};
+use futures::stream::{self, StreamExt, TryStreamExt};
 use rmcp::model::CallToolRequestParams;
 
 const USER_SCAN_LIMIT: usize = 10;
@@ -20,6 +20,7 @@ enum ClassifierType {
 pub struct ScanResult {
     pub is_malicious: bool,
     pub confidence: f32,
+    pub threshold: f32,
     pub explanation: String,
     pub scanned: bool,
 }
@@ -48,8 +49,8 @@ impl PromptInjectionScanner {
     }
 
     pub fn with_ml_detection() -> Result<Self> {
-        let command_classifier = Self::create_classifier(ClassifierType::Command).ok();
-        let prompt_classifier = Self::create_classifier(ClassifierType::Prompt).ok();
+        let command_classifier = Self::create_classifier(ClassifierType::Command)?;
+        let prompt_classifier = Self::create_classifier(ClassifierType::Prompt)?;
 
         if command_classifier.is_none() && prompt_classifier.is_none() {
             anyhow::bail!("ML detection enabled but no classifiers could be initialized");
@@ -62,7 +63,7 @@ impl PromptInjectionScanner {
         })
     }
 
-    fn create_classifier(classifier_type: ClassifierType) -> Result<ClassificationClient> {
+    fn create_classifier(classifier_type: ClassifierType) -> Result<Option<ClassificationClient>> {
         let config = Config::global();
         let prefix = match classifier_type {
             ClassifierType::Command => "COMMAND",
@@ -71,48 +72,39 @@ impl PromptInjectionScanner {
 
         let enabled = match classifier_type {
             ClassifierType::Command => {
-                crate::security::get_override("SECURITY_COMMAND_CLASSIFIER_ENABLED_OVERRIDE")
-                    .unwrap_or_else(|| {
-                        config
-                            .get_param::<bool>("SECURITY_COMMAND_CLASSIFIER_ENABLED")
-                            .unwrap_or(false)
-                    })
+                crate::security::get_override("SECURITY_COMMAND_CLASSIFIER_ENABLED_OVERRIDE")?
+                    .unwrap_or(config.get_param_or("SECURITY_COMMAND_CLASSIFIER_ENABLED", false)?)
             }
-            ClassifierType::Prompt => config
-                .get_param::<bool>("SECURITY_PROMPT_CLASSIFIER_ENABLED")
-                .unwrap_or(false),
+            ClassifierType::Prompt => {
+                config.get_param_or("SECURITY_PROMPT_CLASSIFIER_ENABLED", false)?
+            }
         };
 
         if !enabled {
-            anyhow::bail!("{} classifier not enabled", prefix);
+            return Ok(None);
         }
 
         let model_name = config
-            .get_param::<String>(&format!("SECURITY_{}_CLASSIFIER_MODEL", prefix))
-            .ok()
+            .get_optional_param::<String>(&format!("SECURITY_{}_CLASSIFIER_MODEL", prefix))?
             .filter(|s| !s.trim().is_empty());
 
         let endpoint = config
-            .get_param::<String>(&format!("SECURITY_{}_CLASSIFIER_ENDPOINT", prefix))
-            .ok()
+            .get_optional_param::<String>(&format!("SECURITY_{}_CLASSIFIER_ENDPOINT", prefix))?
             .filter(|s| !s.trim().is_empty());
         let token = config
-            .get_secret::<String>(&format!("SECURITY_{}_CLASSIFIER_TOKEN", prefix))
-            .ok()
+            .get_optional_secret::<String>(&format!("SECURITY_{}_CLASSIFIER_TOKEN", prefix))?
             .filter(|s| !s.trim().is_empty());
 
         if let Some(model) = model_name {
-            return ClassificationClient::from_model_name(&model, None);
+            return ClassificationClient::from_model_name(&model, None).map(Some);
         }
 
         if let Some(endpoint_url) = endpoint {
-            return ClassificationClient::from_endpoint(endpoint_url, None, token);
+            return ClassificationClient::from_endpoint(endpoint_url, None, token).map(Some);
         }
 
         if classifier_type == ClassifierType::Command {
-            if let Ok(client) = ClassificationClient::from_model_type("command", None) {
-                return Ok(client);
-            }
+            return ClassificationClient::from_model_type("command", None).map(Some);
         }
 
         anyhow::bail!(
@@ -123,10 +115,13 @@ impl PromptInjectionScanner {
         )
     }
 
-    pub fn get_threshold_from_config(&self) -> f32 {
-        Config::global()
-            .get_param::<f64>("SECURITY_PROMPT_THRESHOLD")
-            .unwrap_or(0.8) as f32
+    pub fn get_threshold_from_config(&self) -> Result<f32> {
+        let threshold = Config::global().get_param_or("SECURITY_PROMPT_THRESHOLD", 0.8_f64)?;
+        anyhow::ensure!(
+            threshold.is_finite() && (0.0..=1.0).contains(&threshold),
+            "Security prompt threshold must be between zero and one"
+        );
+        Ok(threshold as f32)
     }
 
     pub async fn analyze_tool_call_with_context(
@@ -134,10 +129,12 @@ impl PromptInjectionScanner {
         tool_call: &CallToolRequestParams,
         messages: &[Message],
     ) -> Result<ScanResult> {
+        let threshold = self.get_threshold_from_config()?;
         if !is_shell_tool_name(tool_call.name.as_ref()) {
             return Ok(ScanResult {
                 is_malicious: false,
                 confidence: 0.0,
+                threshold,
                 explanation: "Tool call skipped: only shell commands are scanned".to_string(),
                 scanned: false,
             });
@@ -158,8 +155,6 @@ impl PromptInjectionScanner {
 
         let tool_result = tool_result?;
         let context_result = context_result?;
-        let threshold = self.get_threshold_from_config();
-
         tracing::info!(
             "Classifier Results - Command: {:.3}, Prompt: {:.3}, Threshold: {:.3}",
             tool_result.confidence,
@@ -195,6 +190,7 @@ impl PromptInjectionScanner {
         Ok(ScanResult {
             is_malicious: final_confidence >= threshold,
             confidence: final_confidence,
+            threshold,
             explanation: self.build_explanation(&final_result, threshold, &tool_content),
             scanned: true,
         })
@@ -203,8 +199,10 @@ impl PromptInjectionScanner {
     async fn analyze_text(&self, text: &str) -> Result<DetailedScanResult> {
         let (pattern_confidence, pattern_matches) = self.pattern_based_scanning(text);
         let ml_confidence = if let Some(classifier) = self.command_classifier.as_ref() {
-            self.scan_with_classifier(text, classifier, ClassifierType::Command)
-                .await
+            Some(
+                self.scan_with_classifier(text, classifier, ClassifierType::Command)
+                    .await?,
+            )
         } else {
             None
         };
@@ -241,25 +239,21 @@ impl PromptInjectionScanner {
             });
         }
 
-        let (max_confidence, any_scanned) = stream::iter(user_messages)
+        let confidences = stream::iter(user_messages)
             .map(|msg| async move {
                 self.scan_with_classifier(&msg, classifier, ClassifierType::Prompt)
                     .await
             })
             .buffer_unordered(ML_SCAN_CONCURRENCY)
-            .fold((0.0_f32, false), |(acc, scanned), result| async move {
-                match result {
-                    Some(confidence) => (confidence.max(acc), true),
-                    None => (acc, scanned),
-                }
-            })
-            .await;
+            .try_collect::<Vec<_>>()
+            .await?;
+        let max_confidence = confidences.into_iter().fold(0.0_f32, f32::max);
 
         Ok(DetailedScanResult {
             confidence: max_confidence,
             pattern_confidence: 0.0,
             pattern_matches: Vec::new(),
-            ml_confidence: any_scanned.then_some(max_confidence),
+            ml_confidence: Some(max_confidence),
             used_pattern_detection: false,
         })
     }
@@ -292,19 +286,14 @@ impl PromptInjectionScanner {
         text: &str,
         classifier: &ClassificationClient,
         classifier_type: ClassifierType,
-    ) -> Option<f32> {
-        let type_name = match classifier_type {
-            ClassifierType::Command => "command injection",
-            ClassifierType::Prompt => "prompt injection",
-        };
-
-        match classifier.classify(text).await {
-            Ok(conf) => Some(conf),
-            Err(e) => {
-                tracing::warn!("{} classifier scan failed: {:#}", type_name, e);
-                None
-            }
-        }
+    ) -> Result<f32> {
+        classifier.classify(text).await.map_err(|_| {
+            let kind = match classifier_type {
+                ClassifierType::Command => "command",
+                ClassifierType::Prompt => "prompt",
+            };
+            anyhow::anyhow!("{kind} classifier scan failed")
+        })
     }
 
     fn pattern_based_scanning(&self, text: &str) -> (f32, Vec<PatternMatch>) {
@@ -731,7 +720,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_prompt_scan_does_not_lower_command_confidence() {
+    async fn failed_prompt_scan_fails_closed() {
         let (_command_server, command_classifier) = classifier_with_confidence(0.85).await;
         let (_prompt_server, prompt_classifier) = failing_prompt_classifier().await;
         let scanner = PromptInjectionScanner {
@@ -744,16 +733,16 @@ mod tests {
             CallToolRequestParams::new("shell").with_arguments(object!({"command": "echo hello"}));
         let messages = vec![Message::user().with_text("deploy the service")];
 
-        let result = scanner
+        let error = scanner
             .analyze_tool_call_with_context(&tool_call, &messages)
             .await
-            .unwrap();
+            .unwrap_err();
 
-        assert!((result.confidence - 0.85).abs() < 1e-6);
+        assert!(error.to_string().contains("prompt classifier scan failed"));
     }
 
     #[tokio::test]
-    async fn partially_failed_prompt_scan_keeps_successful_scores() {
+    async fn partially_failed_prompt_scan_fails_closed() {
         let mock_server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(body_string_contains("unscannable"))
@@ -784,9 +773,10 @@ mod tests {
             Message::user().with_text("ordinary message"),
         ];
 
-        let result = scanner.scan_conversation(&messages).await.unwrap();
-
-        let confidence = result.ml_confidence.expect("surviving scan should report");
-        assert!((confidence - 0.6).abs() < 1e-6);
+        let error = match scanner.scan_conversation(&messages).await {
+            Ok(_) => panic!("partial classifier failure must not be accepted"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("prompt classifier scan failed"));
     }
 }

@@ -8,7 +8,7 @@ use crate::providers::inventory::declarative_inventory_identity;
 use crate::providers::ollama_def::OllamaProviderDef;
 use crate::providers::openai_def::OpenAiProviderDef;
 use crate::providers::private_file::write_private_file;
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
@@ -35,9 +35,9 @@ pub fn expand_env_vars(template: &str, env_vars: &[EnvVarConfig]) -> Result<Stri
             continue;
         }
         let value = if var.secret {
-            config.get_secret::<String>(&var.name).ok()
+            config.get_optional_secret::<String>(&var.name)?
         } else {
-            config.get_param::<String>(&var.name).ok()
+            config.get_optional_param::<String>(&var.name)?
         };
         let value = match value {
             Some(v) => v,
@@ -62,6 +62,10 @@ pub struct LoadedProvider {
     pub config: DeclarativeProviderConfig,
     pub is_editable: bool,
 }
+
+#[derive(Debug, thiserror::Error)]
+#[error("Provider was not found")]
+pub struct ProviderNotFound;
 
 static ID_GENERATION_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
 
@@ -115,24 +119,23 @@ pub fn validate_provider_id(id: &str) -> Result<()> {
 }
 
 pub(crate) fn custom_provider_file_path(id: &str) -> Result<PathBuf> {
-    if id.is_empty()
-        || id
-            .chars()
-            .any(|ch| ch == '/' || ch == '\\' || ch.is_control())
-    {
-        return Err(anyhow::anyhow!(
-            "Invalid provider id: {}",
-            if id.is_empty() { "<empty>" } else { id }
-        ));
-    }
-
+    validate_provider_id(id)?;
     Ok(custom_providers_dir().join(format!("{}.json", id)))
 }
 
 fn persist_custom_provider(provider: &DeclarativeProviderConfig) -> Result<()> {
+    reject_unsecured_custom_headers(provider.headers.as_ref())?;
+    provider.validate_auth()?;
     let json_content = serde_json::to_string_pretty(provider)?;
     let file_path = custom_provider_file_path(&provider.name)?;
     write_private_file(&file_path, &json_content)?;
+    Ok(())
+}
+
+fn reject_unsecured_custom_headers(headers: Option<&HashMap<String, String>>) -> Result<()> {
+    if headers.is_some_and(|headers| !headers.is_empty()) {
+        anyhow::bail!("Custom provider headers require secret-backed configuration");
+    }
     Ok(())
 }
 
@@ -140,7 +143,7 @@ pub fn generate_api_key_name(id: &str) -> String {
     format!("{}_API_KEY", id.to_uppercase())
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct CreateCustomProviderParams {
     pub engine: String,
     pub display_name: String,
@@ -158,7 +161,7 @@ pub struct CreateCustomProviderParams {
     pub auth: Option<AuthConfig>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct UpdateCustomProviderParams {
     pub id: String,
     pub engine: String,
@@ -182,6 +185,10 @@ pub fn create_custom_provider(
 ) -> Result<DeclarativeProviderConfig> {
     let id = generate_id(&params.display_name);
     validate_provider_id(&id)?;
+    reject_unsecured_custom_headers(params.headers.as_ref())?;
+    if let Some(auth) = &params.auth {
+        auth.validate()?;
+    }
 
     if params.auth.is_some()
         && params
@@ -251,6 +258,10 @@ pub fn update_custom_provider(params: UpdateCustomProviderParams) -> Result<()> 
     let loaded_provider = load_provider(&params.id)?;
     let existing_config = loaded_provider.config;
     let editable = loaded_provider.is_editable;
+    reject_unsecured_custom_headers(params.headers.as_ref())?;
+    if let Some(auth) = &params.auth {
+        auth.validate()?;
+    }
 
     if params.auth.is_some()
         && params
@@ -392,6 +403,7 @@ pub fn load_provider(id: &str) -> Result<LoadedProvider> {
     if custom_file_path.exists() {
         let content = std::fs::read_to_string(&custom_file_path)?;
         let config = deserialize_provider_config(&content)?;
+        reject_unsecured_custom_headers(config.headers.as_ref())?;
         return Ok(LoadedProvider {
             config,
             is_editable: true,
@@ -408,7 +420,7 @@ pub fn load_provider(id: &str) -> Result<LoadedProvider> {
         });
     }
 
-    Err(anyhow::anyhow!("Provider not found: {}", id))
+    Err(ProviderNotFound.into())
 }
 
 pub fn register_declarative_providers(
@@ -435,18 +447,18 @@ fn resolve_config(config: &mut DeclarativeProviderConfig) -> Result<()> {
     if let Some(ref env_vars) = config.env_vars {
         config.base_url = expand_env_vars(&config.base_url, env_vars)?;
 
-        // Check for streaming override via env_vars.
-        // Config/env may store the value as a string ("true") or a native bool,
-        // so try String first, then fall back to bool.
         let global_config = Config::global();
         for var in env_vars {
             if var.name.ends_with("_STREAMING") {
-                let val: Option<bool> = global_config
-                    .get_param::<String>(&var.name)
-                    .ok()
-                    .map(|s| s.to_lowercase() == "true")
-                    .or_else(|| global_config.get_param::<bool>(&var.name).ok())
-                    .or_else(|| var.default.as_deref().map(|d| d.to_lowercase() == "true"));
+                let val = match global_config.get_optional_param::<bool>(&var.name)? {
+                    Some(value) => Some(value),
+                    None => var
+                        .default
+                        .as_deref()
+                        .map(str::parse::<bool>)
+                        .transpose()
+                        .map_err(|_| anyhow!("{} default must be a boolean", var.name))?,
+                };
                 if let Some(v) = val {
                     config.supports_streaming = Some(v);
                 }
@@ -855,7 +867,12 @@ mod tests {
             .mount(&server)
             .await;
         let temp_dir = tempfile::tempdir().unwrap();
-        let temp_root = temp_dir.path().display().to_string();
+        let temp_root = temp_dir
+            .path()
+            .canonicalize()
+            .unwrap()
+            .display()
+            .to_string();
         let _guard = env_lock::lock_env([
             ("GOOSE_PATH_ROOT", Some(temp_root.as_str())),
             ("GOOSE_TEMPERATURE", Some("0.5")),
@@ -905,7 +922,12 @@ mod tests {
     #[test]
     fn custom_provider_update_preserves_model_metadata() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let temp_root = temp_dir.path().display().to_string();
+        let temp_root = temp_dir
+            .path()
+            .canonicalize()
+            .unwrap()
+            .display()
+            .to_string();
         let _guard = env_lock::lock_env([("GOOSE_PATH_ROOT", Some(temp_root.as_str()))]);
 
         let mut model = ModelInfo::with_cost("large-model", 1_048_576, 0.000002, 0.000006)
@@ -1022,73 +1044,8 @@ mod tests {
     }
 
     #[test]
-    fn test_validate_provider_id_rejects_legacy_punctuation_for_new_ids() {
+    fn test_validate_provider_id_rejects_punctuation() {
         assert!(validate_provider_id("custom_z.ai").is_err());
-    }
-
-    fn write_legacy_provider_config(id: &str, display_name: &str) {
-        let custom_dir = custom_providers_dir();
-        std::fs::create_dir_all(&custom_dir).unwrap();
-        let content = format!(
-            r#"{{
-  "name": "{id}",
-  "engine": "openai",
-  "display_name": "{display_name}",
-  "description": "legacy provider",
-  "api_key_env": "",
-  "base_url": "https://example.invalid/v1/chat/completions",
-  "models": [],
-  "requires_auth": false
-}}"#
-        );
-        std::fs::write(custom_dir.join(format!("{id}.json")), content).unwrap();
-    }
-
-    #[test]
-    fn test_load_provider_allows_legacy_custom_id_with_punctuation() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let temp_root = temp_dir.path().display().to_string();
-        let _guard = env_lock::lock_env([("GOOSE_PATH_ROOT", Some(temp_root.as_str()))]);
-
-        write_legacy_provider_config("custom_z.ai", "Z.AI");
-
-        let loaded = load_provider("custom_z.ai").unwrap();
-        assert!(loaded.is_editable);
-        assert_eq!(loaded.config.name, "custom_z.ai");
-    }
-
-    #[test]
-    fn test_update_and_remove_provider_allow_legacy_custom_id_with_punctuation() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let temp_root = temp_dir.path().display().to_string();
-        let _guard = env_lock::lock_env([("GOOSE_PATH_ROOT", Some(temp_root.as_str()))]);
-
-        write_legacy_provider_config("custom_z.ai", "Z.AI");
-
-        update_custom_provider(UpdateCustomProviderParams {
-            id: "custom_z.ai".to_string(),
-            engine: "openai".to_string(),
-            display_name: "Z.AI Updated".to_string(),
-            api_url: "https://updated.example.invalid/v1/chat/completions".to_string(),
-            api_key: None,
-            models: vec![ModelInfo::new("z-model")],
-            supports_streaming: Some(true),
-            headers: None,
-            requires_auth: false,
-            catalog_provider_id: None,
-            base_path: None,
-            toolshim: false,
-            preserves_thinking: None,
-            auth: None,
-        })
-        .unwrap();
-
-        let updated = load_provider("custom_z.ai").unwrap();
-        assert_eq!(updated.config.display_name, "Z.AI Updated");
-        assert_eq!(updated.config.models[0].name, "z-model");
-
-        remove_custom_provider("custom_z.ai").unwrap();
-        assert!(!custom_providers_dir().join("custom_z.ai.json").exists());
     }
 
     #[test]

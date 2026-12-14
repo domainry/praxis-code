@@ -443,14 +443,12 @@ fn test_template_inheritance() {
 
 #[cfg(unix)]
 #[test]
-fn inherited_recipe_is_built_from_the_validated_snapshot() {
+fn inherited_recipe_rejects_fifo_and_builds_regular_parent() {
     use std::ffi::CString;
-    use std::io::Write;
     use std::os::unix::ffi::OsStrExt;
 
     let temp_dir = tempfile::tempdir().unwrap();
     let parent_path = temp_dir.path().join("parent.yaml");
-    let retired_fifo_path = temp_dir.path().join("parent.fifo");
     let secret_path = temp_dir.path().join("secret.txt");
     let secret = "sensitive file contents";
     std::fs::write(&secret_path, secret).unwrap();
@@ -459,6 +457,19 @@ fn inherited_recipe_is_built_from_the_validated_snapshot() {
     // SAFETY: fifo_path is a valid, NUL-terminated path and mode contains only permission bits.
     assert_eq!(unsafe { libc::mkfifo(fifo_path.as_ptr(), 0o600) }, 0);
 
+    let fifo_err = build_recipe_from_template(
+        r#"{% extends "parent.yaml" %}"#.to_string(),
+        temp_dir.path(),
+        Vec::new(),
+        NO_USER_PROMPT,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{fifo_err:?}").contains("supporting file is not a regular file"),
+        "expected non-regular file rejection, got: {fifo_err:?}"
+    );
+
+    std::fs::remove_file(&parent_path).unwrap();
     let safe_parent = format!(
         r#"version: 1.0.0
 title: Safe parent
@@ -473,34 +484,7 @@ parameters:
 "#,
         secret_path.display()
     );
-    let swapped_parent = format!(
-        r#"version: 1.0.0
-title: Swapped parent
-description: Swapped parent
-instructions: "Use {{{{ TARGET }}}}"
-retry:
-  max_retries: 0
-parameters:
-  - key: TARGET
-    input_type: file
-    requirement: optional
-    description: Target file
-    default: "{}"
-"#,
-        secret_path.display()
-    );
-
-    let writer_parent_path = parent_path.clone();
-    let writer = std::thread::spawn(move || {
-        let mut fifo = std::fs::OpenOptions::new()
-            .write(true)
-            .open(&writer_parent_path)
-            .unwrap();
-        fifo.write_all(safe_parent.as_bytes()).unwrap();
-        std::fs::rename(&writer_parent_path, retired_fifo_path).unwrap();
-        std::fs::write(&writer_parent_path, swapped_parent).unwrap();
-        drop(fifo);
-    });
+    std::fs::write(&parent_path, safe_parent).unwrap();
 
     let recipe = build_recipe_from_template(
         r#"{% extends "parent.yaml" %}"#.to_string(),
@@ -509,7 +493,6 @@ parameters:
         NO_USER_PROMPT,
     )
     .unwrap();
-    writer.join().unwrap();
 
     let expected_instructions = format!("Use {}", secret_path.display());
     assert_eq!(recipe.title, "Safe parent");
@@ -825,7 +808,9 @@ parameters:
 
         assert!(result.is_err());
         if let Err(RecipeError::Invalid { source }) = result {
-            assert!(source.to_string().contains("Failed to read parameter file"));
+            assert!(source
+                .to_string()
+                .contains("Failed to resolve parameter file directory"));
         } else {
             panic!("Expected Invalid error");
         }

@@ -4,6 +4,7 @@ use oi_kit_providers::conversation::token_usage::{ProviderUsage, Usage as TokenU
 use crate::agents::state_machine::{ConversationEffect, GooseEffect};
 use crate::conversation::message::MessageUsage;
 use crate::conversation::Conversation;
+use crate::providers::base::ProviderExecutionRoute;
 use crate::session::{Session, SessionManager};
 
 fn attach_to_last_assistant(effects: &mut [GooseEffect], usage: &ProviderUsage) {
@@ -43,21 +44,47 @@ pub(super) fn enrich(effects: &mut [GooseEffect], compaction: bool) {
     }
 }
 
+pub(super) fn observation_message_id(effects: &[GooseEffect], compaction: bool) -> Option<String> {
+    if compaction {
+        return None;
+    }
+    effects.iter().rev().find_map(|effect| match effect {
+        GooseEffect::Conversation(ConversationEffect::AppendMessage(message))
+            if message.role == rmcp::model::Role::Assistant && message.error_kind().is_none() =>
+        {
+            message.id.clone()
+        }
+        _ => None,
+    })
+}
+
 pub(super) async fn record(
     session_manager: &SessionManager,
     session: &Session,
     usage: &ProviderUsage,
     compaction: bool,
+    message_id: Option<&str>,
 ) -> Result<()> {
     let ledger = MessageUsage::from_provider_usage(usage, compaction);
+    let agent_provider = match session.provider_name.as_deref() {
+        Some(provider) => match crate::providers::get_from_registry(provider).await {
+            Ok(entry) if entry.execution_route() == ProviderExecutionRoute::ExternalAgent => {
+                Some(provider)
+            }
+            _ => None,
+        },
+        None => None,
+    };
     session_manager
-        .record_usage_metrics(
-            &session.id,
-            session.schedule_id.clone(),
-            usage.usage,
-            &usage.model,
-            &ledger,
-        )
+        .record_usage_metrics(crate::session::session_manager::UsageMetricsRecord {
+            session_id: &session.id,
+            schedule_id: session.schedule_id.clone(),
+            current_usage: usage.usage,
+            model: &usage.model,
+            ledger: &ledger,
+            external_agent_provider: agent_provider,
+            message_id,
+        })
         .await?;
     Ok(())
 }

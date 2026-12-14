@@ -8,8 +8,7 @@ pub use resolver::{
 
 use super::base::{ConfigKey, ModelInfo, Provider, ProviderType};
 use super::canonical::{
-    map_provider_name, map_to_canonical_model, maybe_get_canonical_model_with_variant_fallback,
-    CanonicalModelRegistry,
+    map_to_canonical_model, maybe_get_canonical_model_with_variant_fallback, CanonicalModelRegistry,
 };
 use crate::config::declarative_providers::{DeclarativeProviderConfig, ProviderEngine};
 use crate::config::Config;
@@ -20,7 +19,7 @@ use chrono::{DateTime, Duration, Utc};
 use futures::FutureExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sqlx::{Row, Sqlite, Transaction};
+use sqlx::{Postgres, Row, Transaction};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -65,6 +64,8 @@ const RECOMMENDED_FAMILIES: &[&str] = &[
     "gemma",
 ];
 
+const PROVIDER_INVENTORY_REFRESH_ERROR: &str = "provider inventory refresh failed";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InventoryModel {
@@ -87,12 +88,25 @@ pub struct InventoryIdentity {
     pub inventory_key: String,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct InventoryIdentityInput {
     pub provider_id: String,
     pub provider_family: String,
     pub public_inputs: BTreeMap<String, String>,
     pub secret_inputs: BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for InventoryIdentityInput {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("InventoryIdentityInput")
+            .field("provider_id", &self.provider_id)
+            .field("provider_family", &self.provider_family)
+            .field("public_input_names", &self.public_inputs.keys())
+            .field("secret_input_names", &self.secret_inputs.keys())
+            .field("secret_inputs", &"[REDACTED]")
+            .finish()
+    }
 }
 
 impl InventoryIdentityInput {
@@ -340,12 +354,8 @@ impl ProviderInventoryService {
     ) -> Option<ProviderInventoryEntry> {
         match self.entry_for_provider(provider_id).await {
             Ok(entry) => entry,
-            Err(error) => {
-                warn!(
-                    provider = %provider_id,
-                    %error,
-                    "failed to look up provider inventory entry"
-                );
+            Err(_) => {
+                warn!("Failed to look up provider inventory entry");
                 None
             }
         }
@@ -479,7 +489,7 @@ impl ProviderInventoryService {
                 last_refresh_attempt_at,
                 last_refresh_error,
                 updated_at
-            ) VALUES (?, ?, ?, ?, ?, NULL, CURRENT_TIMESTAMP)
+            ) VALUES ($1, $2, $3, $4, $5, NULL, CURRENT_TIMESTAMP)
             ON CONFLICT(inventory_key) DO UPDATE SET
                 provider_id = excluded.provider_id,
                 provider_family = excluded.provider_family,
@@ -497,7 +507,7 @@ impl ProviderInventoryService {
         .execute(&mut *tx)
         .await?;
 
-        sqlx::query("DELETE FROM provider_inventory_models WHERE inventory_key = ?")
+        sqlx::query("DELETE FROM provider_inventory_models WHERE inventory_key = $1")
             .bind(&identity.inventory_key)
             .execute(&mut *tx)
             .await?;
@@ -514,7 +524,7 @@ impl ProviderInventoryService {
                     context_limit,
                     reasoning,
                     recommended
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
                 "#,
             )
             .bind(&identity.inventory_key)
@@ -548,9 +558,8 @@ impl ProviderInventoryService {
     pub(crate) async fn store_refresh_error_for_identity(
         &self,
         identity: &InventoryIdentity,
-        error: impl Into<String>,
+        _error: impl Into<String>,
     ) -> Result<()> {
-        let error = error.into();
         let existing = self.read_snapshot(identity).await?;
 
         sqlx::query(
@@ -563,7 +572,7 @@ impl ProviderInventoryService {
                 last_refresh_attempt_at,
                 last_refresh_error,
                 updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+            ) VALUES ($1, $2, $3, $4, $5, $6, CURRENT_TIMESTAMP)
             ON CONFLICT(inventory_key) DO UPDATE SET
                 provider_id = excluded.provider_id,
                 provider_family = excluded.provider_family,
@@ -578,7 +587,7 @@ impl ProviderInventoryService {
         .bind(&identity.provider_family)
         .bind(existing.and_then(|snapshot| snapshot.last_updated_at.map(|time| time.to_rfc3339())))
         .bind(Utc::now().to_rfc3339())
-        .bind(error)
+        .bind(PROVIDER_INVENTORY_REFRESH_ERROR)
         .execute(self.storage.pool().await?)
         .await?;
 
@@ -608,7 +617,7 @@ impl ProviderInventoryService {
         provider_name: &str,
         provider: &Arc<dyn Provider>,
         inventory: &mut ProviderInventoryEntry,
-        context: &str,
+        _context: &str,
     ) {
         let provider_id = provider_name.to_string();
         match self
@@ -638,7 +647,9 @@ impl ProviderInventoryService {
                                     .await
                                 {
                                     Ok(Ok(models)) => Ok(models),
-                                    Ok(Err(error)) => Err(anyhow::anyhow!(error.to_string())),
+                                    Ok(Err(_)) => {
+                                        Err(anyhow::anyhow!("Provider inventory fetch failed"))
+                                    }
                                     Err(_) => Err(anyhow::anyhow!(
                                         "provider inventory refresh task panicked"
                                     )),
@@ -648,55 +659,36 @@ impl ProviderInventoryService {
                         };
                     match fetch_result {
                         Ok(models) => {
-                            if let Err(error) = self
+                            if self
                                 .store_refreshed_models_for_identity(&refresh_job.identity, &models)
                                 .await
+                                .is_err()
                             {
-                                warn!(
-                                    provider = %provider_id,
-                                    context = %context,
-                                    error = %error,
-                                    "failed to store refreshed provider inventory"
-                                );
+                                warn!("Failed to store refreshed provider inventory");
                             } else {
                                 refresh_guard.complete();
                             }
                         }
-                        Err(error) => {
-                            let error_message = error.to_string();
-                            if let Err(store_error) = self
+                        Err(_) => {
+                            if self
                                 .store_refresh_error_for_identity(
                                     &refresh_job.identity,
-                                    error_message.clone(),
+                                    PROVIDER_INVENTORY_REFRESH_ERROR,
                                 )
                                 .await
+                                .is_err()
                             {
-                                warn!(
-                                    provider = %provider_id,
-                                    context = %context,
-                                    error = %store_error,
-                                    "failed to store provider inventory refresh error"
-                                );
+                                warn!("Failed to store provider inventory refresh error");
                             } else {
                                 refresh_guard.complete();
                             }
-                            warn!(
-                                provider = %provider_id,
-                                context = %context,
-                                error = %error_message,
-                                "provider inventory refresh failed"
-                            );
+                            warn!("Provider inventory refresh failed");
                         }
                     }
                 }
             }
             Ok(_) => {}
-            Err(error) => warn!(
-                provider = %provider_id,
-                context = %context,
-                error = %error,
-                "failed to plan provider inventory refresh"
-            ),
+            Err(_) => warn!("Failed to plan provider inventory refresh"),
         }
 
         if let Some(refreshed_inventory) = self.find_entry_for_provider(provider_name).await {
@@ -718,8 +710,7 @@ impl ProviderInventoryService {
         };
         let metadata = entry.metadata().clone();
         let identity = crate::providers::inventory_identity(provider_id)
-            .await
-            .unwrap_or_else(|_| fallback_inventory_identity(provider_id))
+            .await?
             .into_identity()?;
 
         Ok(Some(ProviderDescriptor {
@@ -729,7 +720,7 @@ impl ProviderInventoryService {
             default_model: metadata.default_model.clone(),
             identity,
             configured: if metadata.setup.as_ref().is_some_and(|setup| setup.acp) {
-                crate::config::get_provider_entry(Config::global(), provider_id)
+                crate::config::get_provider_entry(Config::global(), provider_id)?
                     .is_some_and(|entry| entry.enabled && entry.configured)
             } else {
                 entry.inventory_configured()
@@ -746,7 +737,7 @@ impl ProviderInventoryService {
             config_keys: metadata.config_keys.clone(),
             setup_steps: metadata.setup_steps.clone(),
             supports_refresh: entry.supports_inventory_refresh(),
-            toolshim: entry.toolshim_enabled(crate::model_config::global_toolshim()),
+            toolshim: entry.toolshim_enabled(crate::model_config::global_toolshim()?),
             static_models: metadata.known_models,
         }))
     }
@@ -770,7 +761,7 @@ impl ProviderInventoryService {
                 last_refresh_attempt_at,
                 last_refresh_error,
                 updated_at
-            ) VALUES (?, ?, ?, ?, ?, NULL, CURRENT_TIMESTAMP)
+            ) VALUES ($1, $2, $3, $4, $5, NULL, CURRENT_TIMESTAMP)
             ON CONFLICT(inventory_key) DO UPDATE SET
                 provider_id = excluded.provider_id,
                 provider_family = excluded.provider_family,
@@ -800,7 +791,7 @@ impl ProviderInventoryService {
             r#"
             SELECT last_updated_at, last_refresh_attempt_at, last_refresh_error
             FROM provider_inventory_entries
-            WHERE inventory_key = ?
+            WHERE inventory_key = $1
             "#,
         )
         .bind(&identity.inventory_key)
@@ -820,7 +811,7 @@ impl ProviderInventoryService {
             r#"
             SELECT model_id, name, family, context_limit, reasoning, recommended
             FROM provider_inventory_models
-            WHERE inventory_key = ?
+            WHERE inventory_key = $1
             ORDER BY ordinal
             "#,
         )
@@ -889,20 +880,20 @@ pub fn default_inventory_identity(
     provider_family: &str,
     config_keys: &[ConfigKey],
     config: &Config,
-) -> InventoryIdentityInput {
+) -> Result<InventoryIdentityInput> {
     let mut identity = InventoryIdentityInput::new(provider_id, provider_family);
 
     for key in config_keys {
         if key.secret {
-            if let Some(value) = config_secret_value(config, &key.name) {
+            if let Some(value) = config_secret_value(config, &key.name)? {
                 identity.secret_inputs.insert(key.name.clone(), value);
             }
-        } else if let Some(value) = config_param_value(config, &key.name) {
+        } else if let Some(value) = config_param_value(config, &key.name)? {
             identity.public_inputs.insert(key.name.clone(), value);
         }
     }
 
-    identity
+    Ok(identity)
 }
 
 pub fn default_inventory_configured(config_keys: &[ConfigKey], config: &Config) -> bool {
@@ -963,7 +954,7 @@ pub fn declarative_inventory_identity(
     );
     identity.public_inputs.insert(
         "toolshim".to_string(),
-        (config.toolshim || crate::model_config::global_toolshim()).to_string(),
+        (config.toolshim || crate::model_config::global_toolshim()?).to_string(),
     );
     if !config.models.is_empty() {
         identity.public_inputs.insert(
@@ -989,7 +980,7 @@ pub fn declarative_inventory_identity(
         );
     }
     if !config.api_key_env.is_empty() {
-        if let Some(value) = config_secret_value(global, &config.api_key_env) {
+        if let Some(value) = config_secret_value(global, &config.api_key_env)? {
             identity
                 .secret_inputs
                 .insert(config.api_key_env.clone(), value);
@@ -1012,18 +1003,16 @@ pub fn declarative_inventory_identity(
     Ok(identity)
 }
 
-pub fn config_param_value(config: &Config, key: &str) -> Option<String> {
-    config
-        .get_param::<serde_json::Value>(key)
-        .ok()
-        .and_then(|value| normalize_json_value(&value))
+pub fn config_param_value(config: &Config, key: &str) -> Result<Option<String>> {
+    Ok(config
+        .get_optional_param::<serde_json::Value>(key)?
+        .and_then(|value| normalize_json_value(&value)))
 }
 
-pub fn config_secret_value(config: &Config, key: &str) -> Option<String> {
-    config
-        .get_secret::<serde_json::Value>(key)
-        .ok()
-        .and_then(|value| normalize_json_value(&value))
+pub fn config_secret_value(config: &Config, key: &str) -> Result<Option<String>> {
+    Ok(config
+        .get_optional_secret::<serde_json::Value>(key)?
+        .and_then(|value| normalize_json_value(&value)))
 }
 
 pub fn serialize_string_map(map: &HashMap<String, String>) -> Result<String> {
@@ -1048,13 +1037,6 @@ fn normalize_json_value(value: &serde_json::Value) -> Option<String> {
         serde_json::Value::String(value) => Some(value.clone()),
         other => serde_json::to_string(other).ok(),
     }
-}
-
-fn fallback_inventory_identity(provider_id: &str) -> InventoryIdentityInput {
-    InventoryIdentityInput::new(
-        provider_id.to_string(),
-        map_provider_name(provider_id).to_string(),
-    )
 }
 
 fn is_databricks_v2_model_service(provider_family: &str, model_id: &str) -> bool {
@@ -1214,7 +1196,7 @@ fn enriched_model(
     }
 }
 
-pub async fn create_tables(tx: &mut Transaction<'_, Sqlite>) -> Result<()> {
+pub async fn create_tables(tx: &mut Transaction<'_, Postgres>) -> Result<()> {
     sqlx::query(
         r#"
         CREATE TABLE IF NOT EXISTS provider_inventory_entries (
@@ -1224,8 +1206,8 @@ pub async fn create_tables(tx: &mut Transaction<'_, Sqlite>) -> Result<()> {
             last_updated_at TEXT,
             last_refresh_attempt_at TEXT,
             last_refresh_error TEXT,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
         )
         "#,
     )
@@ -1236,11 +1218,11 @@ pub async fn create_tables(tx: &mut Transaction<'_, Sqlite>) -> Result<()> {
         r#"
         CREATE TABLE IF NOT EXISTS provider_inventory_models (
             inventory_key TEXT NOT NULL REFERENCES provider_inventory_entries(inventory_key) ON DELETE CASCADE,
-            ordinal INTEGER NOT NULL,
+            ordinal BIGINT NOT NULL,
             model_id TEXT NOT NULL,
             name TEXT NOT NULL,
             family TEXT,
-            context_limit INTEGER,
+            context_limit BIGINT,
             reasoning BOOLEAN,
             recommended BOOLEAN,
             PRIMARY KEY (inventory_key, ordinal)
@@ -1359,11 +1341,15 @@ mod tests {
 
     #[test]
     fn inventory_identity_hash_changes_with_secret_inputs() {
-        let left = InventoryIdentityInput::new("openai", "openai")
+        let secret = "inventory-secret-sentinel";
+        let input = InventoryIdentityInput::new("openai", "openai")
             .with_public("host", "https://api.openai.com")
-            .with_secret("api_key", "secret-a")
-            .into_identity()
-            .unwrap();
+            .with_secret("api_key", secret);
+        let debug = format!("{input:?}");
+        assert!(!debug.contains(secret));
+        assert!(debug.contains("[REDACTED]"));
+
+        let left = input.into_identity().unwrap();
         let right = InventoryIdentityInput::new("openai", "openai")
             .with_public("host", "https://api.openai.com")
             .with_secret("api_key", "secret-b")

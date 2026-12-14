@@ -1,23 +1,30 @@
 use crate::acp::server::{AcpBuiltinSelection, RuntimeApplicationConfig};
 use crate::acp::server_factory::{AcpServer, AcpServerFactoryConfig};
+#[cfg(unix)]
 use crate::acp::transport::create_praxis_router;
 use crate::agents::GoosePlatform;
 use crate::config::paths::Paths;
 use crate::config::GooseMode;
-use crate::providers::base::ProviderExecutionRoute;
+use crate::providers::base::{
+    ExternalAgentAuthentication, ManagedRuntimePreparation, ProviderCreationContext,
+    ProviderExecutionRoute,
+};
+use crate::providers::external_agent_authentication::ExternalAgentAuthenticationSession;
 use crate::runtime_metadata::{RuntimeMetadataStore, StoredRuntimeWorkspace};
+use crate::subprocess::SubprocessExt;
 use anyhow::Result;
+#[cfg(unix)]
 use axum::http::HeaderValue;
 use base64::Engine;
-pub use praxis_protocol::RuntimeBootstrap;
 use praxis_protocol::{
     CodingAgentMode, CommandId, DeleteRuntimeWorkspaceCommand, EnsureRuntimeWorkspaceCommand,
     RuntimeExecutionRoute, RuntimeIdentityBootstrap, RuntimePrincipalAccess,
     RuntimeRepositoryRoute, RuntimeWorkspace, RuntimeWorkspaceCommand,
     RuntimeWorkspaceCommandResult, RuntimeWorkspaceIdentityCommand, RuntimeWorkspacePolicy,
     RuntimeWorkspaceStatus, SafeCheckpoint, UnixMillis, WorkspaceActivity, WorkspaceId,
-    RUNTIME_BOOTSTRAP_VERSION, RUNTIME_WORKSPACES_PATH,
+    RUNTIME_WORKSPACES_PATH,
 };
+pub use praxis_protocol::{RuntimeBootstrap, RUNTIME_BOOTSTRAP_VERSION};
 use ring::rand::{SecureRandom, SystemRandom};
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde::Deserialize;
@@ -25,11 +32,12 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::io::Write;
+#[cfg(unix)]
 use std::net::SocketAddr;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use tokio::sync::{Mutex, RwLock};
 use zeroize::Zeroizing;
 
@@ -42,10 +50,18 @@ const FORBIDDEN_RUNTIME_CREDENTIAL_MOUNTS: [&str; 7] = [
     "/var/run/secrets/azure/tokens/azure-identity-token",
     "/var/run/secrets/tokens",
 ];
+const MANAGED_RUNTIME_PATH_ROOT: &str = "/run/praxis-runtime/state";
+pub(crate) const RUNTIME_EGRESS_NO_PROXY: &str = "127.0.0.1,localhost";
+const RUNTIME_EGRESS_PROXY_PORT: u16 = 32100;
+const RUNTIME_IDENTITY_AUDIENCE: &str = "praxis-runtime";
+const MAX_RUNTIME_IDENTITY_BOOTSTRAP_TTL_MILLIS: i64 = 5 * 60 * 1000;
+const MAX_RUNTIME_PRINCIPAL_TTL_MILLIS: i64 = 60 * 60 * 1000;
+const MAX_RUNTIME_BOOTSTRAP_SECRET_BYTES: usize = 16 * 1024;
+static MANAGED_RUNTIME_PROCESS_BOUNDARY: OnceLock<()> = OnceLock::new();
 
 pub struct PraxisRuntimeConfig {
     pub bootstrap: RuntimeBootstrap,
-    pub admission_trust_bundle: Option<PathBuf>,
+    pub message_admission: Option<Arc<dyn crate::message_admission::MessageAdmission>>,
     pub development_gateway_host: Option<String>,
     pub development_git_broker_host: Option<String>,
 }
@@ -60,7 +76,44 @@ struct RuntimeWorkspaceEntry {
     path: PathBuf,
     server: Arc<AcpServer>,
     checkpoint: RwLock<Option<SafeCheckpoint>>,
+    authentication: Option<Arc<dyn ExternalAgentAuthenticationSession>>,
     _git_proxy: Option<crate::runtime_git::RuntimeGitProxy>,
+}
+
+#[derive(Default)]
+struct RuntimeProviderPreparations {
+    entries: Mutex<HashMap<String, ManagedRuntimePreparation>>,
+}
+
+impl RuntimeProviderPreparations {
+    async fn resolve(
+        &self,
+        provider_name: &str,
+        managed: crate::providers::base::ManagedRuntimeProvider,
+        workspace_path: &Path,
+    ) -> Result<ManagedRuntimePreparation> {
+        let mut entries = self.entries.lock().await;
+        if let Some(preparation) = entries.get(provider_name) {
+            return Ok(preparation.clone());
+        }
+
+        let preparation = match managed.prepare {
+            Some(prepare) => prepare(workspace_path)?,
+            None => ManagedRuntimePreparation::default(),
+        };
+        if managed.authentication == ExternalAgentAuthentication::BrowserLoopback {
+            anyhow::ensure!(
+                preparation.authentication().is_some(),
+                "Browser-loopback authentication preparation returned no session"
+            );
+        }
+        entries.insert(provider_name.to_string(), preparation.clone());
+        Ok(preparation)
+    }
+
+    async fn count(&self) -> u64 {
+        self.entries.lock().await.len() as u64
+    }
 }
 
 pub(crate) struct PraxisRuntimeHost {
@@ -68,6 +121,7 @@ pub(crate) struct PraxisRuntimeHost {
     runtime_owner_key: praxis_protocol::RuntimeOwnerKey,
     workspaces_root: PathBuf,
     workspaces: RwLock<HashMap<String, Arc<RuntimeWorkspaceEntry>>>,
+    provider_preparations: RuntimeProviderPreparations,
     command_gate: Mutex<()>,
     metadata: RuntimeMetadataStore,
     principal: RuntimePrincipal,
@@ -92,13 +146,22 @@ impl PraxisRuntimeHost {
             workspaces_root.display()
         );
         let principal = exchange_runtime_identity(runtime_id.clone(), identity).await?;
+        crate::runtime_monitoring::global_monitoring().record_dependency(
+            crate::runtime_monitoring::RuntimeDependencyKind::IdentityPrincipal,
+            true,
+        );
         let metadata =
             RuntimeMetadataStore::open(&workspaces_root, &runtime_id, &runtime_owner_key).await?;
+        crate::runtime_monitoring::global_monitoring().record_dependency(
+            crate::runtime_monitoring::RuntimeDependencyKind::LocalState,
+            true,
+        );
         let host = Self {
             runtime_id,
             runtime_owner_key,
             workspaces_root,
             workspaces: RwLock::new(HashMap::new()),
+            provider_preparations: RuntimeProviderPreparations::default(),
             command_gate: Mutex::new(()),
             metadata,
             principal,
@@ -153,7 +216,11 @@ impl PraxisRuntimeHost {
                 None
             };
             self.metadata
-                .delete_workspace_and_complete(&request.workspace_id.0, &result)
+                .delete_workspace_and_complete(
+                    &request.workspace_id.0,
+                    request.delete_data,
+                    &result,
+                )
                 .await?;
             if let Some(tombstone) = tombstone {
                 remove_deletion_tombstone(&tombstone).await?;
@@ -189,7 +256,12 @@ impl PraxisRuntimeHost {
     }
 
     pub(crate) async fn principal_access(&self) -> Result<RuntimePrincipalAccess> {
-        self.principal.identity.access().await
+        let result = self.principal.identity.access().await;
+        crate::runtime_monitoring::global_monitoring().record_dependency(
+            crate::runtime_monitoring::RuntimeDependencyKind::IdentityPrincipal,
+            result.is_ok(),
+        );
+        result
     }
 
     pub(crate) async fn workspace_context(
@@ -201,6 +273,17 @@ impl PraxisRuntimeHost {
             .await
             .get(workspace_id)
             .map(|entry| (Arc::clone(&entry.server), entry.path.clone()))
+    }
+
+    pub(crate) async fn workspace_authentication(
+        &self,
+        workspace_id: &str,
+    ) -> Option<Arc<dyn ExternalAgentAuthenticationSession>> {
+        self.workspaces
+            .read()
+            .await
+            .get(workspace_id)
+            .and_then(|entry| entry.authentication.clone())
     }
 
     pub(crate) async fn record_activity(&self) -> Result<()> {
@@ -219,12 +302,17 @@ impl PraxisRuntimeHost {
             return Ok(result);
         }
 
-        match &command {
+        let result = match &command {
             RuntimeWorkspaceCommand::Ensure(request) => self.ensure_workspace(request).await,
             RuntimeWorkspaceCommand::Quiesce(request) => self.quiesce_workspace(request).await,
             RuntimeWorkspaceCommand::Resume(request) => self.resume_workspace(request).await,
             RuntimeWorkspaceCommand::Delete(request) => self.delete_workspace(request).await,
-        }
+        };
+        crate::runtime_monitoring::global_monitoring().record_operation(
+            crate::runtime_monitoring::RuntimeSloOperation::WorkspaceCommand,
+            result.is_ok(),
+        );
+        result
     }
 
     async fn ensure_workspace(
@@ -329,11 +417,16 @@ impl PraxisRuntimeHost {
             &workspace_path,
             Arc::clone(&self.principal.identity),
             self.development_gateway_host.as_deref(),
+            &self.provider_preparations,
         )
         .await?;
-        let state_directory = workspace_path.join(".praxis/state");
-        std::fs::create_dir_all(&state_directory)?;
-        secure_directory(&state_directory)?;
+        let ValidatedWorkspaceRoute {
+            provider,
+            model,
+            mode,
+            authentication,
+        } = route;
+        let state_directory = ensure_runtime_state_directory(&workspace_path)?;
         let server = Arc::new(AcpServer::new_runtime_workspace(
             AcpServerFactoryConfig {
                 builtins: AcpBuiltinSelection::from_requested(vec!["developer".to_string()]),
@@ -343,13 +436,17 @@ impl PraxisRuntimeHost {
                 session_cwd: Some(workspace_path.clone()),
                 enable_scheduler: false,
                 message_admission: self.message_admission.clone(),
+                provider_creation_context:
+                    ProviderCreationContext::with_external_agent_authentication(
+                        authentication.clone(),
+                    ),
             },
             state_directory,
             RuntimeApplicationConfig {
                 workspace_id: workspace.workspace_id.clone(),
-                provider: route.provider,
-                model_config: route.model,
-                mode: route.mode,
+                provider,
+                model_config: model,
+                mode,
             },
         ));
         server.start_scheduler().await?;
@@ -359,6 +456,7 @@ impl PraxisRuntimeHost {
             path: workspace_path,
             server,
             checkpoint: RwLock::new(checkpoint),
+            authentication,
             _git_proxy: git_proxy,
         });
         if workspace.status == RuntimeWorkspaceStatus::Quiesced {
@@ -474,7 +572,7 @@ impl PraxisRuntimeHost {
         };
         if let Err(error) = self
             .metadata
-            .delete_workspace_and_complete(&request.workspace_id.0, &result)
+            .delete_workspace_and_complete(&request.workspace_id.0, request.delete_data, &result)
             .await
         {
             if let Some(tombstone) = tombstone.as_ref() {
@@ -486,7 +584,6 @@ impl PraxisRuntimeHost {
             .write()
             .await
             .remove(&request.workspace_id.0);
-        crate::acp::remove_runtime_authentication_manager(&entry.path);
         if let Some(tombstone) = tombstone {
             remove_deletion_tombstone(&tombstone).await?;
         }
@@ -541,6 +638,38 @@ impl PraxisRuntimeHost {
             active_runs,
             last_activity_at,
             safe_checkpoint,
+        })
+    }
+
+    pub(crate) fn monitoring_descriptor(&self) -> crate::runtime_monitoring::ProtocolDescriptor {
+        crate::runtime_monitoring::global_monitoring().descriptor()
+    }
+
+    pub(crate) async fn monitoring_snapshot(
+        &self,
+    ) -> crate::runtime_monitoring::ObservationEnvelope {
+        let entries = self.sorted_workspaces().await;
+        let mut counts = crate::runtime_monitoring::WorkspaceMonitoringCounts::default();
+        let mut local_state_healthy = true;
+        for entry in &entries {
+            match entry.server.runtime_application().await {
+                Ok(application) => match application.monitoring_counts().await {
+                    Ok(workspace_counts) => counts.merge(workspace_counts),
+                    Err(_) => local_state_healthy = false,
+                },
+                Err(_) => local_state_healthy = false,
+            }
+        }
+        let monitoring = crate::runtime_monitoring::global_monitoring();
+        monitoring.record_dependency(
+            crate::runtime_monitoring::RuntimeDependencyKind::LocalState,
+            local_state_healthy,
+        );
+        monitoring.snapshot(crate::runtime_monitoring::RuntimeMonitoringFacts {
+            active_workspaces: entries.len() as u64,
+            prepared_providers: self.provider_preparations.count().await,
+            counts,
+            message_admission_configured: self.message_admission.is_some(),
         })
     }
 
@@ -630,21 +759,41 @@ struct ValidatedWorkspaceRoute {
     provider: crate::acp::server::RuntimeApplicationProvider,
     model: oi_kit_providers::model::ModelConfig,
     mode: GooseMode,
+    authentication: Option<Arc<dyn ExternalAgentAuthenticationSession>>,
 }
 
-pub async fn serve(config: PraxisRuntimeConfig) -> Result<()> {
+pub fn install_managed_runtime_process_boundary() -> Result<()> {
+    anyhow::ensure!(
+        MANAGED_RUNTIME_PROCESS_BOUNDARY.get().is_none(),
+        "Praxis Runtime process boundary is already installed"
+    );
     disable_process_memory_inspection()?;
     set_private_file_creation_mask();
     validate_runtime_environment(std::env::vars_os())?;
     validate_runtime_credential_mounts()?;
-    let message_admission = config
-        .admission_trust_bundle
-        .as_deref()
-        .map(crate::message_admission::SignedArtifactAdmission::from_trust_bundle_file)
-        .transpose()?
-        .map(|admission| {
-            Arc::new(admission) as Arc<dyn crate::message_admission::MessageAdmission>
-        });
+    Paths::install_runtime_root(Path::new(MANAGED_RUNTIME_PATH_ROOT))?;
+    crate::config::Config::install_global_runtime_boundary()?;
+    MANAGED_RUNTIME_PROCESS_BOUNDARY
+        .set(())
+        .map_err(|_| anyhow::anyhow!("Praxis Runtime process boundary is already installed"))
+}
+
+pub(crate) fn managed_database_active() -> bool {
+    MANAGED_RUNTIME_PROCESS_BOUNDARY.get().is_some()
+}
+
+#[cfg(unix)]
+pub async fn serve(config: PraxisRuntimeConfig) -> Result<()> {
+    anyhow::ensure!(
+        cfg!(target_os = "linux"),
+        "Praxis managed Runtime requires Linux"
+    );
+    anyhow::ensure!(
+        MANAGED_RUNTIME_PROCESS_BOUNDARY.get().is_some(),
+        "Praxis Runtime process boundary must be installed before service startup"
+    );
+    let mut postgres = crate::runtime_postgres::RuntimePostgres::start().await?;
+    let message_admission = config.message_admission;
     let development_gateway_host = config
         .development_gateway_host
         .as_deref()
@@ -668,7 +817,7 @@ pub async fn serve(config: PraxisRuntimeConfig) -> Result<()> {
         version
     );
     anyhow::ensure!(
-        !access_secret.trim().is_empty(),
+        valid_runtime_bootstrap_secret(&access_secret),
         "Praxis Runtime requires an authentication secret"
     );
     validate_runtime_identity_bootstrap(&identity)?;
@@ -697,13 +846,28 @@ pub async fn serve(config: PraxisRuntimeConfig) -> Result<()> {
     );
     let address = SocketAddr::from(([0, 0, 0, 0], praxis_protocol::RUNTIME_SERVICE_PORT));
     let listener = tokio::net::TcpListener::bind(address).await?;
-    tracing::info!(%address, runtime_id = %runtime_id.0, "Starting Praxis Runtime");
-    axum::serve(
+    tracing::info!("Starting Praxis Runtime");
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let server = axum::serve(
         listener,
         router.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .await?;
-    Ok(())
+    );
+    tokio::select! {
+        result = server => {
+            postgres.shutdown().await?;
+            result.map_err(Into::into)
+        }
+        _ = terminate.recv() => postgres.shutdown().await,
+        result = postgres.wait() => {
+            result?;
+            anyhow::bail!("Runtime PostgreSQL stopped");
+        }
+    }
+}
+
+#[cfg(not(unix))]
+pub async fn serve(_config: PraxisRuntimeConfig) -> Result<()> {
+    anyhow::bail!("Praxis managed Runtime requires Linux")
 }
 
 fn disable_process_memory_inspection() -> Result<()> {
@@ -769,16 +933,25 @@ fn validate_workspace_policy(revision: &str, policy: &RuntimeWorkspacePolicy) ->
                 "Runtime Workspace external Agent route is incomplete"
             );
         }
-        RuntimeExecutionRoute::NativeModel(route) => {
-            anyhow::ensure!(
-                !route.gateway_origin.trim().is_empty()
-                    && !route.route_key.trim().is_empty()
-                    && !route.route_revision.trim().is_empty(),
-                "Runtime Workspace native Model route is incomplete"
-            );
-        }
+        RuntimeExecutionRoute::NativeModel(_) => anyhow::bail!(
+            "Praxis Runtime native Model execution is disabled until Developer Tool isolation is implemented"
+        ),
     }
     Ok(())
+}
+
+fn admit_managed_runtime_provider(
+    entry: &crate::providers::provider_registry::ProviderEntry,
+) -> Result<crate::providers::base::ManagedRuntimeProvider> {
+    anyhow::ensure!(
+        entry.session_bound() && entry.execution_route() == ProviderExecutionRoute::ExternalAgent,
+        "Praxis Runtime provider is not a session-bound external Coding Agent Provider"
+    );
+    let managed = entry.managed_runtime().ok_or_else(|| {
+        anyhow::anyhow!("Praxis Runtime does not package the requested Coding Agent Provider")
+    })?;
+    managed.validate()?;
+    Ok(managed)
 }
 
 async fn validate_workspace_route(
@@ -787,26 +960,17 @@ async fn validate_workspace_route(
     workspace_path: &Path,
     principal: Arc<crate::runtime_gateway::RuntimeIdentityPrincipal>,
     development_gateway_host: Option<&str>,
+    provider_preparations: &RuntimeProviderPreparations,
 ) -> Result<ValidatedWorkspaceRoute> {
     match &policy.execution {
         RuntimeExecutionRoute::ExternalAgent(route) => {
             let provider_name = route.provider.trim().to_string();
             let entry = crate::providers::get_from_registry(&provider_name).await?;
-            anyhow::ensure!(
-                entry.session_bound()
-                    && entry.execution_route() == ProviderExecutionRoute::ExternalAgent,
-                "Praxis Runtime provider is not a session-bound external Coding Agent Provider"
-            );
-            let managed = entry.managed_runtime().ok_or_else(|| {
-                anyhow::anyhow!(
-                    "Praxis Runtime does not package the requested Coding Agent Provider"
-                )
-            })?;
-            managed.validate()?;
+            let managed = admit_managed_runtime_provider(&entry)?;
             ensure_locked_coding_agent_binary(managed.executable)?;
-            if let Some(prepare) = managed.prepare {
-                prepare(workspace_path)?;
-            }
+            let preparation = provider_preparations
+                .resolve(&provider_name, managed, workspace_path)
+                .await?;
             let model = oi_kit_providers::model::ModelConfig::new(
                 route.model.as_deref().unwrap_or("current").trim(),
             );
@@ -816,6 +980,7 @@ async fn validate_workspace_route(
                 ),
                 model: entry.normalize_model_config(model)?,
                 mode: coding_agent_mode(route.mode),
+                authentication: preparation.authentication(),
             })
         }
         RuntimeExecutionRoute::NativeModel(route) => {
@@ -831,6 +996,7 @@ async fn validate_workspace_route(
                 provider: crate::acp::server::RuntimeApplicationProvider::NativeModel(provider),
                 model,
                 mode: coding_agent_mode(route.mode),
+                authentication: None,
             })
         }
     }
@@ -868,6 +1034,98 @@ fn secure_directory(path: &Path) -> Result<()> {
     #[cfg(unix)]
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
     Ok(())
+}
+
+fn ensure_runtime_state_directory(workspace: &Path) -> Result<PathBuf> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let mut options = std::fs::OpenOptions::new();
+        options
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        let workspace_handle = options.open(workspace)?;
+        let runtime_handle = open_or_create_private_directory(&workspace_handle, c".praxis")?;
+        let _state_handle = open_or_create_private_directory(&runtime_handle, c"state")?;
+    }
+
+    #[cfg(not(unix))]
+    {
+        let runtime_directory = ensure_private_directory_component(workspace, ".praxis")?;
+        ensure_private_directory_component(&runtime_directory, "state")?;
+    }
+
+    let state_directory = workspace.join(".praxis/state");
+    let metadata = std::fs::symlink_metadata(&state_directory)?;
+    anyhow::ensure!(
+        metadata.is_dir() && !metadata.file_type().is_symlink(),
+        "Runtime state path must be a real directory"
+    );
+    let canonical = state_directory.canonicalize()?;
+    anyhow::ensure!(
+        canonical.parent().and_then(Path::parent) == Some(workspace),
+        "Runtime state path escapes its Workspace"
+    );
+    Ok(canonical)
+}
+
+#[cfg(unix)]
+fn open_or_create_private_directory(
+    parent: &std::fs::File,
+    name: &std::ffi::CStr,
+) -> std::io::Result<std::fs::File> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+
+    // SAFETY: `parent` is a live directory descriptor and `name` is a stable,
+    // NUL-terminated single component. `mkdirat` does not retain the pointer.
+    let created = unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o700) };
+    if created != 0 {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::EEXIST) {
+            return Err(error);
+        }
+    }
+
+    // SAFETY: the same descriptor and component remain live for this call.
+    let descriptor = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if descriptor < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `descriptor` is newly owned after the successful `openat`.
+    let directory = unsafe { std::fs::File::from_raw_fd(descriptor) };
+    // SAFETY: `directory` is a live owned descriptor and the mode argument is valid.
+    if unsafe { libc::fchmod(directory.as_raw_fd(), 0o700) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(directory)
+}
+
+#[cfg(not(unix))]
+fn ensure_private_directory_component(parent: &Path, name: &str) -> Result<PathBuf> {
+    let path = parent.join(name);
+    match std::fs::symlink_metadata(&path) {
+        Ok(metadata) => anyhow::ensure!(
+            metadata.is_dir() && !metadata.file_type().is_symlink(),
+            "Runtime state path must be a real directory"
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir(&path)?;
+        }
+        Err(error) => return Err(error.into()),
+    }
+    let metadata = std::fs::symlink_metadata(&path)?;
+    anyhow::ensure!(
+        metadata.is_dir() && !metadata.file_type().is_symlink(),
+        "Runtime state path must be a real directory"
+    );
+    Ok(path)
 }
 
 fn directory_size(root: &Path) -> Result<u64> {
@@ -928,8 +1186,7 @@ fn stage_workspace_deletion(
         trash.starts_with(private_root),
         "Runtime trash path is unsafe"
     );
-    std::fs::create_dir_all(trash)?;
-    secure_directory(trash)?;
+    crate::runtime_metadata::prepare_private_directory(trash)?;
     std::fs::rename(&source, tombstone)?;
     Ok(tombstone.to_path_buf())
 }
@@ -964,11 +1221,7 @@ async fn cleanup_runtime_trash(private_root: &Path) -> Result<()> {
     if !trash.exists() {
         return Ok(());
     }
-    let metadata = tokio::fs::symlink_metadata(&trash).await?;
-    anyhow::ensure!(
-        metadata.is_dir() && !metadata.file_type().is_symlink(),
-        "Runtime trash path is unsafe"
-    );
+    crate::runtime_metadata::prepare_private_directory(&trash)?;
     let mut entries = tokio::fs::read_dir(&trash).await?;
     while let Some(entry) = entries.next_entry().await? {
         let path = entry.path();
@@ -1060,6 +1313,7 @@ fn validate_runtime_identity_bootstrap(identity: &RuntimeIdentityBootstrap) -> R
     let endpoint = reqwest::Url::parse(identity.identity_endpoint.trim())?;
     let local_docker_endpoint =
         endpoint.scheme() == "http" && endpoint.host_str() == Some("praxis-identity");
+    let now = chrono::Utc::now().timestamp_millis();
     anyhow::ensure!(
         (endpoint.scheme() == "https" || local_docker_endpoint)
             && endpoint.username().is_empty()
@@ -1067,14 +1321,31 @@ fn validate_runtime_identity_bootstrap(identity: &RuntimeIdentityBootstrap) -> R
             && endpoint.query().is_none()
             && endpoint.fragment().is_none()
             && endpoint.path() == "/praxis/public/runtime-principals/exchange"
-            && !identity.bootstrap_id.trim().is_empty()
-            && !identity.bootstrap_secret.trim().is_empty()
-            && !identity.audience.trim().is_empty()
-            && !identity.execution_profile.trim().is_empty()
-            && identity.expires_at.0 > chrono::Utc::now().timestamp_millis(),
+            && valid_runtime_identity_identifier(&identity.bootstrap_id)
+            && valid_runtime_bootstrap_secret(&identity.bootstrap_secret)
+            && identity.audience == RUNTIME_IDENTITY_AUDIENCE
+            && valid_runtime_identity_identifier(&identity.execution_profile)
+            && identity.expires_at.0 > now
+            && identity.expires_at.0 <= now + MAX_RUNTIME_IDENTITY_BOOTSTRAP_TTL_MILLIS,
         "Praxis Runtime Identity bootstrap is invalid or expired"
     );
     Ok(())
+}
+
+fn valid_runtime_identity_identifier(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value.as_bytes()[0].is_ascii_alphanumeric()
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'-'))
+}
+
+fn valid_runtime_bootstrap_secret(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_RUNTIME_BOOTSTRAP_SECRET_BYTES
+        && value.trim() == value
+        && value.bytes().all(|byte| byte.is_ascii_graphic())
 }
 
 async fn exchange_runtime_identity(
@@ -1112,7 +1383,11 @@ async fn exchange_runtime_identity(
     let endpoint = reqwest::Url::parse(identity.identity_endpoint.trim())?;
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(std::time::Duration::from_secs(15));
+        .timeout(std::time::Duration::from_secs(15))
+        .no_gzip()
+        .no_brotli()
+        .no_deflate()
+        .no_zstd();
     let client = if endpoint.scheme() == "http" {
         client.no_proxy()
     } else {
@@ -1132,31 +1407,25 @@ async fn exchange_runtime_identity(
         .send()
         .await?;
     anyhow::ensure!(
-        response.status().is_success(),
+        response.status() == reqwest::StatusCode::OK,
         "Praxis Runtime Identity exchange was rejected"
     );
-    if let Some(length) = response.content_length() {
-        anyhow::ensure!(
-            length <= 64 * 1024,
-            "Praxis Runtime Identity response is too large"
-        );
-    }
-    let response_body = response.bytes().await?;
-    anyhow::ensure!(
-        response_body.len() <= 64 * 1024,
-        "Praxis Runtime Identity response is too large"
-    );
+    let response_body =
+        crate::runtime_gateway::read_bounded_runtime_identity_json(response).await?;
     let exchanged: RuntimeIdentityExchangeResponse = serde_json::from_slice(&response_body)?;
+    crate::runtime_gateway::validate_runtime_dpop_access_token(&exchanged.access_token)?;
+    let now = chrono::Utc::now().timestamp_millis();
     anyhow::ensure!(
         exchanged.token_type.eq_ignore_ascii_case("dpop")
             && exchanged.runtime_id == expected_runtime_id.0
             && exchanged.execution_profile == identity.execution_profile
             && exchanged.audience == identity.audience
-            && !exchanged.fencing_revision.trim().is_empty()
-            && !exchanged.access_token.trim().is_empty()
-            && !exchanged.tenant_id.trim().is_empty()
-            && !exchanged.user_id.trim().is_empty()
-            && !exchanged.authorization_revision.trim().is_empty()
+            && valid_runtime_identity_identifier(&exchanged.fencing_revision)
+            && !exchanged.access_token.is_empty()
+            && valid_runtime_identity_identifier(&exchanged.tenant_id)
+            && valid_runtime_identity_identifier(&exchanged.user_id)
+            && valid_runtime_identity_identifier(&exchanged.execution_profile)
+            && valid_runtime_identity_identifier(&exchanged.authorization_revision)
             && exchanged.public_key_thumbprint == expected_thumbprint
             && exchanged.assurance == "urn:praxis:assurance:runtime-key-possession"
             && exchanged.capability_grants.len() == 1
@@ -1167,7 +1436,8 @@ async fn exchange_runtime_identity(
             && exchanged.support_org_id.len() <= 128
             && exchanged.support_org_scope_ids.len() <= 128
             && exchanged.reporting_scope_user_ids.len() <= 128
-            && exchanged.expires_at.timestamp_millis() > chrono::Utc::now().timestamp_millis(),
+            && exchanged.expires_at.timestamp_millis() > now
+            && exchanged.expires_at.timestamp_millis() <= now + MAX_RUNTIME_PRINCIPAL_TTL_MILLIS,
         "Praxis Runtime Identity response does not match the bootstrap binding"
     );
     let access = RuntimePrincipalAccess {
@@ -1194,45 +1464,109 @@ async fn exchange_runtime_identity(
 fn validate_runtime_environment(
     environment: impl IntoIterator<Item = (OsString, OsString)>,
 ) -> Result<()> {
-    anyhow::ensure!(
-        environment.into_iter().all(|(key, value)| {
-            allowed_runtime_egress_environment(&key, &value)
-                || !forbidden_runtime_environment_key(&key)
-        }),
-        "Praxis Runtime refuses inherited credential or control-plane environment"
-    );
+    let mut https_proxy = None;
+    let mut no_proxy = None;
+    for (key, value) in environment {
+        if allowed_runtime_egress_environment(&key, &value) {
+            let slot = match key.to_str() {
+                Some("HTTPS_PROXY" | "https_proxy") => &mut https_proxy,
+                Some("NO_PROXY" | "no_proxy") => &mut no_proxy,
+                _ => unreachable!(),
+            };
+            anyhow::ensure!(
+                slot.as_ref().is_none_or(|existing| existing == &value),
+                "Praxis Runtime refuses inherited credential or control-plane environment"
+            );
+            *slot = Some(value);
+            continue;
+        }
+        anyhow::ensure!(
+            allowed_runtime_otel_environment(&key, &value)
+                || !forbidden_runtime_environment_key(&key),
+            "Praxis Runtime refuses inherited credential or control-plane environment"
+        );
+    }
     Ok(())
 }
 
+fn allowed_runtime_otel_environment(key: &OsStr, value: &OsStr) -> bool {
+    let key = key.to_string_lossy().to_ascii_uppercase();
+    let signal_specific = match key.as_str() {
+        "OTEL_EXPORTER_OTLP_ENDPOINT" => false,
+        "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT" => true,
+        _ => return false,
+    };
+    let Some(value) = value.to_str() else {
+        return false;
+    };
+    let Ok(endpoint) = url::Url::parse(value) else {
+        return false;
+    };
+    let host_allowed = matches!(
+        endpoint.host_str(),
+        Some("127.0.0.1" | "::1" | "localhost" | "praxis-otel-collector")
+    );
+    let path_allowed = if signal_specific {
+        endpoint.path() == "/v1/traces"
+    } else {
+        endpoint.path() == "/" || endpoint.path().is_empty()
+    };
+    endpoint.scheme() == "http"
+        && host_allowed
+        && endpoint.port_or_known_default() == Some(4318)
+        && endpoint.username().is_empty()
+        && endpoint.password().is_none()
+        && endpoint.query().is_none()
+        && endpoint.fragment().is_none()
+        && path_allowed
+}
+
 fn allowed_runtime_egress_environment(key: &OsStr, value: &OsStr) -> bool {
-    matches!(
-        (key.to_str(), value.to_str()),
-        (
-            Some("HTTPS_PROXY" | "https_proxy"),
-            Some("http://praxis-egress:32100")
-        ) | (Some("NO_PROXY" | "no_proxy"), Some("127.0.0.1,localhost"))
-    )
+    match key.to_str() {
+        Some("HTTPS_PROXY" | "https_proxy") => runtime_https_proxy_url(value).is_some(),
+        Some("NO_PROXY" | "no_proxy") => value == RUNTIME_EGRESS_NO_PROXY,
+        _ => false,
+    }
+}
+
+pub(crate) fn runtime_https_proxy_url(value: &OsStr) -> Option<&str> {
+    let value = value.to_str()?;
+    let endpoint = url::Url::parse(value).ok()?;
+    let url::Host::Ipv4(address) = endpoint.host()? else {
+        return None;
+    };
+    (endpoint.scheme() == "http"
+        && endpoint.port() == Some(RUNTIME_EGRESS_PROXY_PORT)
+        && address.is_private()
+        && endpoint.username().is_empty()
+        && endpoint.password().is_none()
+        && endpoint.query().is_none()
+        && endpoint.fragment().is_none()
+        && value == format!("http://{address}:{RUNTIME_EGRESS_PROXY_PORT}"))
+    .then_some(value)
 }
 
 fn forbidden_runtime_environment_key(key: &OsStr) -> bool {
     let key = key.to_string_lossy().to_ascii_uppercase();
     matches!(
         key.as_str(),
-        "AWS_ACCESS_KEY_ID"
-            | "AWS_CONTAINER_AUTHORIZATION_TOKEN"
-            | "AWS_CONTAINER_CREDENTIALS_FULL_URI"
-            | "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI"
-            | "AWS_EC2_METADATA_SERVICE_ENDPOINT"
-            | "AWS_SECRET_ACCESS_KEY"
-            | "AWS_SESSION_TOKEN"
-            | "AWS_WEB_IDENTITY_TOKEN_FILE"
+        "ANTHROPIC_BASE_URL"
             | "AZURE_CLIENT_SECRET"
             | "AZURE_FEDERATED_TOKEN_FILE"
             | "AZURE_PASSWORD"
+            | "CLAUDE_CONFIG_DIR"
+            | "CODEX_HOME"
             | "DOCKER_CONFIG"
             | "DOCKER_HOST"
+            | "GH_CONFIG_DIR"
+            | "GH_HOST"
             | "GIT_ASKPASS"
+            | "GIT_CONFIG_GLOBAL"
+            | "GIT_CONFIG_PARAMETERS"
+            | "GIT_CONFIG_SYSTEM"
+            | "GIT_CREDENTIALS"
             | "GOOGLE_APPLICATION_CREDENTIALS"
+            | "GOOSE_PATH_ROOT"
             | "GOOSE_SERVER__SECRET_KEY"
             | "IDENTITY_ENDPOINT"
             | "IDENTITY_HEADER"
@@ -1240,9 +1574,22 @@ fn forbidden_runtime_environment_key(key: &OsStr) -> bool {
             | "KUBECONFIG"
             | "MSI_ENDPOINT"
             | "MSI_SECRET"
+            | "OPENAI_BASE_PATH"
+            | "OPENAI_BASE_URL"
+            | "OPENAI_HOST"
+            | "OTEL_EXPORTER_OTLP_ENDPOINT"
+            | "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"
+            | "OTEL_RESOURCE_ATTRIBUTES"
             | "SSH_ASKPASS"
             | "SSH_AUTH_SOCK"
-    ) || key.ends_with("_API_KEY")
+    ) || key == crate::database::CLI_DATABASE_DSN_FILE
+        || key.starts_with("AWS_")
+        || key.starts_with("CLAUDE_CODE_")
+        || key.starts_with("CODEX_")
+        || key.starts_with("PG")
+        || key == "DATABASE_URL"
+        || key.starts_with("DATABASE_")
+        || key.ends_with("_API_KEY")
         || key.ends_with("_ACCESS_KEY")
         || key.ends_with("_AUTH_TOKEN")
         || key.ends_with("_CREDENTIAL")
@@ -1254,6 +1601,11 @@ fn forbidden_runtime_environment_key(key: &OsStr) -> bool {
         || key.ends_with("_SECRET")
         || key.ends_with("_SECRET_KEY")
         || key.ends_with("_TOKEN")
+        || (key.starts_with("OTEL_EXPORTER_OTLP")
+            && (key.ends_with("_HEADERS")
+                || key.ends_with("_CLIENT_KEY")
+                || key.ends_with("_CLIENT_CERTIFICATE")
+                || key.ends_with("_ENDPOINT")))
         || matches!(
             key.as_str(),
             "ALL_PROXY" | "DATABASE_URL" | "HTTP_PROXY" | "HTTPS_PROXY" | "NO_PROXY"
@@ -1331,6 +1683,7 @@ async fn prepare_repository(
     let clone_directory = create_repository_clone_directory(workspace_path)?;
     let mut command = tokio::process::Command::new("git");
     command
+        .scrub_inherited_sensitive_environment()
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -1362,7 +1715,10 @@ async fn prepare_repository(
 }
 
 fn create_repository_clone_directory(workspace_path: &Path) -> Result<tempfile::TempDir> {
-    let runtime_directory = workspace_path.join(".praxis");
+    let state_directory = ensure_runtime_state_directory(workspace_path)?;
+    let runtime_directory = state_directory
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("Runtime state path has no private parent"))?;
     let mut entries = std::fs::read_dir(workspace_path)?;
     while let Some(entry) = entries.next().transpose()? {
         anyhow::ensure!(
@@ -1370,7 +1726,6 @@ fn create_repository_clone_directory(workspace_path: &Path) -> Result<tempfile::
             "Workspace Volume is not empty and does not contain the bound Git repository"
         );
     }
-    std::fs::create_dir_all(&runtime_directory)?;
     tempfile::Builder::new()
         .prefix("repository-clone-")
         .tempdir_in(runtime_directory)
@@ -1419,6 +1774,7 @@ fn ensure_runtime_git_exclude(workspace_path: &std::path::Path) -> Result<()> {
 fn repository_git_command(workspace_path: &std::path::Path) -> tokio::process::Command {
     let mut command = tokio::process::Command::new("git");
     command
+        .scrub_inherited_sensitive_environment()
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -1430,78 +1786,137 @@ fn repository_git_command(workspace_path: &std::path::Path) -> tokio::process::C
 #[cfg(test)]
 mod tests {
     use super::{
-        create_repository_clone_directory, publish_cloned_repository, validate_runtime_environment,
-        validate_workspace_policy,
+        admit_managed_runtime_provider, create_repository_clone_directory,
+        ensure_runtime_state_directory, publish_cloned_repository, stage_workspace_deletion,
+        validate_runtime_environment, validate_runtime_identity_bootstrap,
+        validate_workspace_policy, RuntimeProviderPreparations, MAX_RUNTIME_BOOTSTRAP_SECRET_BYTES,
+        MAX_RUNTIME_IDENTITY_BOOTSTRAP_TTL_MILLIS,
     };
+    use crate::acp::CodingAgentAuthenticationManager;
     use crate::providers::amp_acp::AmpAcpProvider;
     use crate::providers::base::{
-        ExternalAgentAuthentication, ManagedRuntimeProvider, ProviderDef, ProviderExecutionRoute,
+        ExternalAgentAuthentication, ManagedRuntimePreparation, ManagedRuntimeProvider,
+        ProviderDef, ProviderDescriptor, ProviderExecutionRoute, ProviderMetadata,
     };
     use crate::providers::claude_acp::ClaudeAcpProvider;
     use crate::providers::codex_acp::CodexAcpProvider;
     use crate::providers::copilot_acp::CopilotAcpProvider;
     use crate::providers::openai_def::OpenAiProviderDef;
     use crate::providers::pi_acp::PiAcpProvider;
+    use crate::providers::provider_registry::ProviderRegistry;
+    use crate::providers::testprovider::TestProvider;
+    use futures::future::BoxFuture;
     use praxis_protocol::{
-        CodingAgentMode, RuntimeCodingAgentRoute, RuntimeExecutionRoute, RuntimeWorkspacePolicy,
+        CodingAgentMode, RuntimeCodingAgentRoute, RuntimeExecutionRoute, RuntimeIdentityBootstrap,
+        RuntimeModelCapability, RuntimeModelInvocationProtocol, RuntimeNativeModelRoute,
+        RuntimeWorkspacePolicy, UnixMillis, WorkspaceId,
     };
     use std::ffi::OsString;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    static PREPARATION_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    fn identity_bootstrap() -> RuntimeIdentityBootstrap {
+        RuntimeIdentityBootstrap {
+            identity_endpoint:
+                "https://identity.example.test/praxis/public/runtime-principals/exchange"
+                    .to_string(),
+            bootstrap_id: "bootstrap-1".to_string(),
+            bootstrap_secret: "bootstrap-secret".to_string(),
+            audience: "praxis-runtime".to_string(),
+            execution_profile: "external-agent".to_string(),
+            expires_at: UnixMillis(
+                chrono::Utc::now().timestamp_millis() + MAX_RUNTIME_IDENTITY_BOOTSTRAP_TTL_MILLIS,
+            ),
+        }
+    }
+
+    fn record_runtime_preparation(_: &Path) -> anyhow::Result<ManagedRuntimePreparation> {
+        PREPARATION_CALLS.fetch_add(1, Ordering::SeqCst);
+        Ok(ManagedRuntimePreparation::default())
+    }
 
     #[test]
-    fn packaged_external_agents_declare_runtime_authentication_capabilities() {
+    fn runtime_identity_bootstrap_has_exact_audience_ttl_and_bounded_secret() {
+        assert!(validate_runtime_identity_bootstrap(&identity_bootstrap()).is_ok());
+
+        let mut wrong_audience = identity_bootstrap();
+        wrong_audience.audience = "praxis-llm-gateway".to_string();
+        assert!(validate_runtime_identity_bootstrap(&wrong_audience).is_err());
+
+        let mut long_lived = identity_bootstrap();
+        long_lived.expires_at = UnixMillis(
+            chrono::Utc::now().timestamp_millis()
+                + MAX_RUNTIME_IDENTITY_BOOTSTRAP_TTL_MILLIS
+                + 10_000,
+        );
+        assert!(validate_runtime_identity_bootstrap(&long_lived).is_err());
+
+        for secret in [" secret", "secret ", "secret\nsmuggled", "秘密"] {
+            let mut invalid = identity_bootstrap();
+            invalid.bootstrap_secret = secret.to_string();
+            assert!(validate_runtime_identity_bootstrap(&invalid).is_err());
+        }
+
+        let mut oversized = identity_bootstrap();
+        oversized.bootstrap_secret = "a".repeat(MAX_RUNTIME_BOOTSTRAP_SECRET_BYTES + 1);
+        assert!(validate_runtime_identity_bootstrap(&oversized).is_err());
+    }
+
+    #[tokio::test]
+    async fn provider_preparation_is_shared_only_inside_one_runtime() {
+        PREPARATION_CALLS.store(0, Ordering::SeqCst);
+        let managed =
+            ManagedRuntimeProvider::new("test-agent", ExternalAgentAuthentication::AgentManaged)
+                .with_prepare(record_runtime_preparation);
+        let first_runtime = RuntimeProviderPreparations::default();
+        let second_runtime = RuntimeProviderPreparations::default();
+
+        first_runtime
+            .resolve("test-agent", managed, Path::new("/workspaces/first"))
+            .await
+            .unwrap();
+        first_runtime
+            .resolve("test-agent", managed, Path::new("/workspaces/second"))
+            .await
+            .unwrap();
+        second_runtime
+            .resolve("test-agent", managed, Path::new("/workspaces/third"))
+            .await
+            .unwrap();
+
+        assert_eq!(PREPARATION_CALLS.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn only_external_agents_with_a_complete_authentication_boundary_are_managed() {
         assert_eq!(
             OpenAiProviderDef::EXECUTION_ROUTE,
             ProviderExecutionRoute::NativeModel
         );
-        let profiles = [
-            (
-                "codex-acp",
-                CodexAcpProvider::MANAGED_RUNTIME,
-                CodexAcpProvider::EXECUTION_ROUTE,
-                ExternalAgentAuthentication::BrowserLoopback,
-                true,
-            ),
-            (
-                "claude-agent-acp",
-                ClaudeAcpProvider::MANAGED_RUNTIME,
-                ClaudeAcpProvider::EXECUTION_ROUTE,
-                ExternalAgentAuthentication::AgentManaged,
-                false,
-            ),
-            (
-                "copilot",
-                CopilotAcpProvider::MANAGED_RUNTIME,
-                CopilotAcpProvider::EXECUTION_ROUTE,
-                ExternalAgentAuthentication::AgentManaged,
-                false,
-            ),
-            (
-                "amp-acp",
-                AmpAcpProvider::MANAGED_RUNTIME,
-                AmpAcpProvider::EXECUTION_ROUTE,
-                ExternalAgentAuthentication::AgentManaged,
-                false,
-            ),
-            (
-                "pi-acp",
-                PiAcpProvider::MANAGED_RUNTIME,
-                PiAcpProvider::EXECUTION_ROUTE,
-                ExternalAgentAuthentication::AgentManaged,
-                false,
-            ),
-        ];
-
-        for (executable, profile, execution_route, authentication, has_prepare) in profiles {
+        for execution_route in [
+            ClaudeAcpProvider::EXECUTION_ROUTE,
+            CopilotAcpProvider::EXECUTION_ROUTE,
+            AmpAcpProvider::EXECUTION_ROUTE,
+            PiAcpProvider::EXECUTION_ROUTE,
+        ] {
             assert_eq!(execution_route, ProviderExecutionRoute::ExternalAgent);
-            let ManagedRuntimeProvider {
-                executable: actual_executable,
-                authentication: actual_authentication,
-                prepare,
-            } = profile.unwrap();
-            assert_eq!(actual_executable, executable);
-            assert_eq!(actual_authentication, authentication);
-            assert_eq!(prepare.is_some(), has_prepare);
         }
+        assert!(ClaudeAcpProvider::MANAGED_RUNTIME.is_none());
+        assert!(CopilotAcpProvider::MANAGED_RUNTIME.is_none());
+        assert!(AmpAcpProvider::MANAGED_RUNTIME.is_none());
+        assert!(PiAcpProvider::MANAGED_RUNTIME.is_none());
+
+        let ManagedRuntimeProvider {
+            executable,
+            authentication,
+            prepare,
+        } = CodexAcpProvider::MANAGED_RUNTIME.unwrap();
+        assert_eq!(executable, "codex-acp");
+        assert_eq!(authentication, ExternalAgentAuthentication::BrowserLoopback);
+        assert!(prepare.is_some());
     }
 
     #[test]
@@ -1525,6 +1940,265 @@ mod tests {
             missing_browser_setup.to_string(),
             "Browser-loopback authentication requires Runtime preparation"
         );
+
+        let persistent_agent_authentication = ManagedRuntimeProvider::new(
+            "external-agent",
+            ExternalAgentAuthentication::AgentManaged,
+        )
+        .validate()
+        .unwrap_err();
+        assert_eq!(
+            persistent_agent_authentication.to_string(),
+            "Praxis Runtime does not support Agent-managed persistent authentication"
+        );
+    }
+
+    fn prepare_synthetic_browser_session(_: &Path) -> anyhow::Result<ManagedRuntimePreparation> {
+        let manager = Arc::new(CodingAgentAuthenticationManager::new(
+            "synthetic-managed-agent",
+            "browser-loopback",
+        ));
+        Ok(ManagedRuntimePreparation::with_authentication(manager))
+    }
+
+    struct SyntheticManagedAgent;
+    impl ProviderDescriptor for SyntheticManagedAgent {
+        fn metadata() -> ProviderMetadata {
+            ProviderMetadata::new(
+                "synthetic-managed-agent",
+                "Synthetic Managed Agent",
+                "Test-only capability-declaring external agent",
+                "current",
+                vec![],
+                "",
+                vec![],
+            )
+        }
+    }
+    impl ProviderDef for SyntheticManagedAgent {
+        type Provider = TestProvider;
+        const SESSION_BOUND: bool = true;
+        const EXECUTION_ROUTE: ProviderExecutionRoute = ProviderExecutionRoute::ExternalAgent;
+        const MANAGED_RUNTIME: Option<ManagedRuntimeProvider> = Some(
+            ManagedRuntimeProvider::new(
+                "synthetic-managed-agent",
+                ExternalAgentAuthentication::BrowserLoopback,
+            )
+            .with_prepare(prepare_synthetic_browser_session),
+        );
+
+        fn from_env(
+            _extensions: Vec<crate::config::ExtensionConfig>,
+            _tls_config: Option<crate::providers::api_client::TlsConfig>,
+        ) -> BoxFuture<'static, anyhow::Result<Self::Provider>> {
+            Box::pin(async { Err(anyhow::anyhow!("not constructed in unit test")) })
+        }
+    }
+
+    struct SyntheticMissingSessionAgent;
+    impl ProviderDescriptor for SyntheticMissingSessionAgent {
+        fn metadata() -> ProviderMetadata {
+            ProviderMetadata::new(
+                "synthetic-missing-session-agent",
+                "Synthetic Missing Session Agent",
+                "Test-only agent returning no browser auth session",
+                "current",
+                vec![],
+                "",
+                vec![],
+            )
+        }
+    }
+    impl ProviderDef for SyntheticMissingSessionAgent {
+        type Provider = TestProvider;
+        const SESSION_BOUND: bool = true;
+        const EXECUTION_ROUTE: ProviderExecutionRoute = ProviderExecutionRoute::ExternalAgent;
+        const MANAGED_RUNTIME: Option<ManagedRuntimeProvider> = Some(
+            ManagedRuntimeProvider::new(
+                "synthetic-missing-session-agent",
+                ExternalAgentAuthentication::BrowserLoopback,
+            )
+            .with_prepare(record_runtime_preparation),
+        );
+
+        fn from_env(
+            _extensions: Vec<crate::config::ExtensionConfig>,
+            _tls_config: Option<crate::providers::api_client::TlsConfig>,
+        ) -> BoxFuture<'static, anyhow::Result<Self::Provider>> {
+            Box::pin(async { Err(anyhow::anyhow!("not constructed in unit test")) })
+        }
+    }
+
+    struct SyntheticPersistentAgent;
+    impl ProviderDescriptor for SyntheticPersistentAgent {
+        fn metadata() -> ProviderMetadata {
+            ProviderMetadata::new(
+                "synthetic-persistent-agent",
+                "Synthetic Persistent Agent",
+                "Test-only agent declaring persistent auth",
+                "current",
+                vec![],
+                "",
+                vec![],
+            )
+        }
+    }
+    impl ProviderDef for SyntheticPersistentAgent {
+        type Provider = TestProvider;
+        const SESSION_BOUND: bool = true;
+        const EXECUTION_ROUTE: ProviderExecutionRoute = ProviderExecutionRoute::ExternalAgent;
+        const MANAGED_RUNTIME: Option<ManagedRuntimeProvider> = Some(ManagedRuntimeProvider::new(
+            "synthetic-persistent-agent",
+            ExternalAgentAuthentication::AgentManaged,
+        ));
+
+        fn from_env(
+            _extensions: Vec<crate::config::ExtensionConfig>,
+            _tls_config: Option<crate::providers::api_client::TlsConfig>,
+        ) -> BoxFuture<'static, anyhow::Result<Self::Provider>> {
+            Box::pin(async { Err(anyhow::anyhow!("not constructed in unit test")) })
+        }
+    }
+
+    struct SyntheticNonSessionAgent;
+    impl ProviderDescriptor for SyntheticNonSessionAgent {
+        fn metadata() -> ProviderMetadata {
+            ProviderMetadata::new(
+                "synthetic-non-session-agent",
+                "Synthetic Non-Session Agent",
+                "Test-only non-session-bound agent",
+                "current",
+                vec![],
+                "",
+                vec![],
+            )
+        }
+    }
+    impl ProviderDef for SyntheticNonSessionAgent {
+        type Provider = TestProvider;
+        const SESSION_BOUND: bool = false;
+        const EXECUTION_ROUTE: ProviderExecutionRoute = ProviderExecutionRoute::ExternalAgent;
+        const MANAGED_RUNTIME: Option<ManagedRuntimeProvider> = Some(
+            ManagedRuntimeProvider::new(
+                "synthetic-non-session-agent",
+                ExternalAgentAuthentication::BrowserLoopback,
+            )
+            .with_prepare(prepare_synthetic_browser_session),
+        );
+
+        fn from_env(
+            _extensions: Vec<crate::config::ExtensionConfig>,
+            _tls_config: Option<crate::providers::api_client::TlsConfig>,
+        ) -> BoxFuture<'static, anyhow::Result<Self::Provider>> {
+            Box::pin(async { Err(anyhow::anyhow!("not constructed in unit test")) })
+        }
+    }
+
+    #[tokio::test]
+    async fn managed_runtime_admission_is_capability_driven_without_provider_name_branching() {
+        let mut registry = ProviderRegistry::new(None);
+        registry.register::<SyntheticManagedAgent>(false);
+        registry.register::<SyntheticMissingSessionAgent>(false);
+        registry.register::<SyntheticPersistentAgent>(false);
+        registry.register::<SyntheticNonSessionAgent>(false);
+
+        let entry = registry.entries.get("synthetic-managed-agent").unwrap();
+        let managed = admit_managed_runtime_provider(entry).unwrap();
+        assert_eq!(managed.executable, "synthetic-managed-agent");
+        assert_eq!(
+            managed.authentication,
+            ExternalAgentAuthentication::BrowserLoopback
+        );
+        let preparation = RuntimeProviderPreparations::default()
+            .resolve(
+                "synthetic-managed-agent",
+                managed,
+                Path::new("/workspaces/workspace-a"),
+            )
+            .await
+            .unwrap();
+        assert!(preparation.authentication().is_some());
+
+        let missing_session_entry = registry
+            .entries
+            .get("synthetic-missing-session-agent")
+            .unwrap();
+        let missing_session_managed =
+            admit_managed_runtime_provider(missing_session_entry).unwrap();
+        let missing_session_err = RuntimeProviderPreparations::default()
+            .resolve(
+                "synthetic-missing-session-agent",
+                missing_session_managed,
+                Path::new("/workspaces/workspace-a"),
+            )
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(
+            missing_session_err.to_string(),
+            "Browser-loopback authentication preparation returned no session"
+        );
+
+        let persistent_entry = registry.entries.get("synthetic-persistent-agent").unwrap();
+        let persistent_err = admit_managed_runtime_provider(persistent_entry)
+            .err()
+            .unwrap();
+        assert_eq!(
+            persistent_err.to_string(),
+            "Praxis Runtime does not support Agent-managed persistent authentication"
+        );
+
+        let non_session_entry = registry.entries.get("synthetic-non-session-agent").unwrap();
+        let non_session_err = admit_managed_runtime_provider(non_session_entry)
+            .err()
+            .unwrap();
+        assert_eq!(
+            non_session_err.to_string(),
+            "Praxis Runtime provider is not a session-bound external Coding Agent Provider"
+        );
+    }
+
+    #[tokio::test]
+    async fn only_codex_passes_managed_runtime_admission_across_live_registry() {
+        let mut admitted = Vec::new();
+        for (metadata, _) in crate::providers::providers().await {
+            let entry = crate::providers::get_from_registry(&metadata.name)
+                .await
+                .unwrap();
+            if let Ok(managed) = admit_managed_runtime_provider(&entry) {
+                assert_eq!(
+                    managed.authentication,
+                    ExternalAgentAuthentication::BrowserLoopback
+                );
+                assert!(managed.prepare.is_some());
+                admitted.push(metadata.name);
+            }
+        }
+        assert_eq!(admitted, vec!["codex-acp".to_string()]);
+
+        for native_provider in ["openai", "anthropic", "google", "chatgpt_codex"] {
+            let entry = crate::providers::get_from_registry(native_provider)
+                .await
+                .unwrap();
+            let err = admit_managed_runtime_provider(&entry).err().unwrap();
+            assert_eq!(
+                err.to_string(),
+                "Praxis Runtime provider is not a session-bound external Coding Agent Provider",
+                "unexpected error for {native_provider}"
+            );
+        }
+
+        for non_managed_acp in ["claude-acp", "copilot-acp", "amp-acp", "pi-acp"] {
+            let entry = crate::providers::get_from_registry(non_managed_acp)
+                .await
+                .unwrap();
+            let err = admit_managed_runtime_provider(&entry).err().unwrap();
+            assert_eq!(
+                err.to_string(),
+                "Praxis Runtime does not package the requested Coding Agent Provider",
+                "unexpected error for {non_managed_acp}"
+            );
+        }
     }
 
     #[test]
@@ -1538,9 +2212,87 @@ mod tests {
 
         assert_eq!(
             error.to_string(),
-            "Workspace Runtime refuses inherited credential or control-plane environment"
+            "Praxis Runtime refuses inherited credential or control-plane environment"
         );
         assert!(!error.to_string().contains(credential));
+    }
+
+    #[test]
+    fn runtime_rejects_environment_controlled_path_root() {
+        assert!(validate_runtime_environment([(
+            OsString::from("GOOSE_PATH_ROOT"),
+            OsString::from("/mounted/platform-secrets"),
+        )])
+        .is_err());
+    }
+
+    #[test]
+    fn runtime_rejects_external_database_credentials_and_connection_settings() {
+        for key in [
+            "PGHOSTADDR",
+            "PGSERVICEFILE",
+            "PGOPTIONS",
+            "DATABASE_URL",
+            "DATABASE_DSN",
+            "PRAXIS_CODE_POSTGRES_DSN_FILE",
+        ] {
+            assert!(
+                validate_runtime_environment([(
+                    OsString::from(key),
+                    OsString::from("ignored-test-value"),
+                )])
+                .is_err(),
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn runtime_rejects_inherited_model_endpoint_overrides() {
+        for key in [
+            "OPENAI_BASE_URL",
+            "OPENAI_BASE_PATH",
+            "OPENAI_HOST",
+            "ANTHROPIC_BASE_URL",
+        ] {
+            assert!(validate_runtime_environment([(
+                OsString::from(key),
+                OsString::from("https://attacker.invalid/v1"),
+            )])
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn runtime_rejects_shared_external_agent_git_and_cloud_credentials() {
+        for key in [
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "CODEX_HOME",
+            "CODEX_API_KEY",
+            "CLAUDE_CODE_USE_BEDROCK",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "CLAUDE_CONFIG_DIR",
+            "GITHUB_TOKEN",
+            "GH_TOKEN",
+            "GH_CONFIG_DIR",
+            "GIT_ASKPASS",
+            "GIT_CONFIG_GLOBAL",
+            "AWS_ACCESS_KEY_ID",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_PROFILE",
+            "AWS_SHARED_CREDENTIALS_FILE",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+        ] {
+            assert!(
+                validate_runtime_environment([(
+                    OsString::from(key),
+                    OsString::from("shared-platform-fixture"),
+                )])
+                .is_err(),
+                "accepted forbidden shared credential env {key}"
+            );
+        }
     }
 
     #[test]
@@ -1554,11 +2306,11 @@ mod tests {
             ),
             (
                 OsString::from("HTTPS_PROXY"),
-                OsString::from("http://praxis-egress:32100"),
+                OsString::from("http://172.30.0.2:32100"),
             ),
             (
                 OsString::from("https_proxy"),
-                OsString::from("http://praxis-egress:32100"),
+                OsString::from("http://172.30.0.2:32100"),
             ),
             (
                 OsString::from("NO_PROXY"),
@@ -1575,13 +2327,73 @@ mod tests {
     #[test]
     fn runtime_rejects_proxy_bypass_and_embedded_credentials() {
         for (key, value) in [
-            ("HTTP_PROXY", "http://praxis-egress:32100"),
+            ("HTTP_PROXY", "http://172.30.0.2:32100"),
             ("HTTPS_PROXY", "http://runtime:secret@praxis-egress:32100"),
             ("HTTPS_PROXY", "http://host.docker.internal:32100"),
             ("HTTPS_PROXY", "http://praxis-egress:32101"),
+            ("HTTPS_PROXY", "http://8.8.8.8:32100"),
+            ("HTTPS_PROXY", "http://172.30.0.2:32100/?target=attacker"),
             ("NO_PROXY", "127.0.0.1,localhost,169.254.169.254"),
             ("ALL_PROXY", "socks5://praxis-egress:32100"),
-            ("Https_Proxy", "http://praxis-egress:32100"),
+            ("Https_Proxy", "http://172.30.0.2:32100"),
+        ] {
+            assert!(
+                validate_runtime_environment([(OsString::from(key), OsString::from(value),)])
+                    .is_err(),
+                "accepted {key}={value}"
+            );
+        }
+        assert!(validate_runtime_environment([
+            (
+                OsString::from("HTTPS_PROXY"),
+                OsString::from("http://172.30.0.2:32100"),
+            ),
+            (
+                OsString::from("https_proxy"),
+                OsString::from("http://172.30.0.3:32100"),
+            ),
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn runtime_accepts_only_credential_free_platform_otel_endpoints() {
+        for (key, value) in [
+            (
+                "OTEL_EXPORTER_OTLP_ENDPOINT",
+                "http://praxis-otel-collector:4318/",
+            ),
+            (
+                "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+                "http://127.0.0.1:4318/v1/traces",
+            ),
+        ] {
+            validate_runtime_environment([(OsString::from(key), OsString::from(value))]).unwrap();
+        }
+
+        for (key, value) in [
+            (
+                "OTEL_EXPORTER_OTLP_ENDPOINT",
+                "http://runtime:secret@praxis-otel-collector:4318/",
+            ),
+            (
+                "OTEL_EXPORTER_OTLP_ENDPOINT",
+                "http://169.254.169.254:4318/",
+            ),
+            (
+                "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+                "http://praxis-otel-collector:4318/v1/traces?token=secret",
+            ),
+            ("OTEL_EXPORTER_OTLP_HEADERS", "authorization=secret"),
+            (
+                "OTEL_EXPORTER_OTLP_METRICS_CLIENT_KEY",
+                "/var/run/secrets/client.key",
+            ),
+            (
+                "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
+                "http://praxis-otel-collector:4318/v1/metrics",
+            ),
+            ("OTEL_RESOURCE_ATTRIBUTES", "tenant.id=tenant-secret"),
         ] {
             assert!(
                 validate_runtime_environment([(OsString::from(key), OsString::from(value),)])
@@ -1609,13 +2421,39 @@ mod tests {
     }
 
     #[test]
+    fn native_model_route_fails_closed_without_a_tool_sandbox() {
+        let error = validate_workspace_policy(
+            "policy-1",
+            &RuntimeWorkspacePolicy {
+                execution: RuntimeExecutionRoute::NativeModel(RuntimeNativeModelRoute {
+                    gateway_origin: "https://model.example.test".to_string(),
+                    route_key: "coding-primary".to_string(),
+                    route_revision: "revision-1".to_string(),
+                    invocation_protocol: RuntimeModelInvocationProtocol::OpenAiResponses,
+                    capabilities: vec![RuntimeModelCapability::ToolCalling],
+                    mode: CodingAgentMode::Approve,
+                }),
+                repository: None,
+                workspace_disk_bytes: 1024,
+            },
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "Praxis Runtime native Model execution is disabled until Developer Tool isolation is implemented"
+        );
+    }
+
+    #[test]
     fn repository_clone_directory_preserves_runtime_data() {
         let workspace = tempfile::tempdir().unwrap();
-        let runtime_directory = workspace.path().join(".praxis");
+        let workspace_path = workspace.path().canonicalize().unwrap();
+        let runtime_directory = workspace_path.join(".praxis");
         std::fs::create_dir(&runtime_directory).unwrap();
         std::fs::write(runtime_directory.join("runtime-state"), b"state").unwrap();
 
-        let clone_directory = create_repository_clone_directory(workspace.path()).unwrap();
+        let clone_directory = create_repository_clone_directory(&workspace_path).unwrap();
 
         assert!(clone_directory.path().starts_with(&runtime_directory));
         assert_eq!(
@@ -1624,12 +2462,54 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn runtime_state_directory_rejects_a_symbolic_private_root() {
+        let workspace = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), workspace.path().join(".praxis")).unwrap();
+
+        let error = ensure_runtime_state_directory(workspace.path()).unwrap_err();
+
+        assert!(matches!(
+            error
+                .downcast_ref::<std::io::Error>()
+                .and_then(std::io::Error::raw_os_error),
+            Some(libc::ELOOP) | Some(libc::ENOTDIR)
+        ));
+        assert!(!outside.path().join("state").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_deletion_rejects_a_symbolic_runtime_trash_directory() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let private_root = root.path().join(".praxis-runtime");
+        crate::runtime_metadata::prepare_private_directory(&private_root).unwrap();
+        let workspace_id = WorkspaceId("workspace-delete".to_string());
+        std::fs::create_dir(root.path().join(&workspace_id.0)).unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), private_root.join("trash")).unwrap();
+        let tombstone = private_root.join("trash/workspace-delete-command");
+
+        assert!(
+            stage_workspace_deletion(root.path(), &private_root, &workspace_id, &tombstone,)
+                .is_err()
+        );
+        assert!(root.path().join(&workspace_id.0).is_dir());
+        assert!(std::fs::read_dir(outside.path()).unwrap().next().is_none());
+    }
+
     #[test]
     fn repository_clone_directory_rejects_workspace_content() {
         let workspace = tempfile::tempdir().unwrap();
-        std::fs::write(workspace.path().join("existing-file"), b"content").unwrap();
+        let workspace_path = workspace.path().canonicalize().unwrap();
+        std::fs::write(workspace_path.join("existing-file"), b"content").unwrap();
 
-        let error = create_repository_clone_directory(workspace.path()).unwrap_err();
+        let error = create_repository_clone_directory(&workspace_path).unwrap_err();
 
         assert_eq!(
             error.to_string(),
@@ -1640,18 +2520,19 @@ mod tests {
     #[test]
     fn cloned_repository_is_published_without_replacing_runtime_data() {
         let workspace = tempfile::tempdir().unwrap();
-        let runtime_directory = workspace.path().join(".praxis");
+        let workspace_path = workspace.path().canonicalize().unwrap();
+        let runtime_directory = workspace_path.join(".praxis");
         std::fs::create_dir(&runtime_directory).unwrap();
         std::fs::write(runtime_directory.join("runtime-state"), b"state").unwrap();
-        let clone_directory = create_repository_clone_directory(workspace.path()).unwrap();
+        let clone_directory = create_repository_clone_directory(&workspace_path).unwrap();
         std::fs::create_dir(clone_directory.path().join(".git")).unwrap();
         std::fs::write(clone_directory.path().join("README.md"), b"repository").unwrap();
 
-        publish_cloned_repository(workspace.path(), clone_directory.path()).unwrap();
+        publish_cloned_repository(&workspace_path, clone_directory.path()).unwrap();
 
-        assert!(workspace.path().join(".git").is_dir());
+        assert!(workspace_path.join(".git").is_dir());
         assert_eq!(
-            std::fs::read(workspace.path().join("README.md")).unwrap(),
+            std::fs::read(workspace_path.join("README.md")).unwrap(),
             b"repository"
         );
         assert_eq!(
@@ -1663,11 +2544,11 @@ mod tests {
     #[test]
     fn cloned_repository_rejects_reserved_runtime_path() {
         let workspace = tempfile::tempdir().unwrap();
-        let clone_directory = create_repository_clone_directory(workspace.path()).unwrap();
+        let workspace_path = workspace.path().canonicalize().unwrap();
+        let clone_directory = create_repository_clone_directory(&workspace_path).unwrap();
         std::fs::create_dir(clone_directory.path().join(".praxis")).unwrap();
 
-        let error =
-            publish_cloned_repository(workspace.path(), clone_directory.path()).unwrap_err();
+        let error = publish_cloned_repository(&workspace_path, clone_directory.path()).unwrap_err();
 
         assert_eq!(
             error.to_string(),

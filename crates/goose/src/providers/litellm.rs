@@ -4,6 +4,7 @@ use futures::future::BoxFuture;
 use oi_kit_providers::cache_semantics::apply_chat_payload_breakpoints;
 use oi_kit_providers::conversation::token_usage::ProviderUsage;
 use oi_kit_providers::errors::ProviderError;
+use oi_kit_providers::http_status::read_json_response;
 use oi_kit_providers::images::ImageFormat;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -14,9 +15,7 @@ use super::base::{
     ConfigKey, MessageStream, ModelInfo, Provider, ProviderDef, ProviderMetadata,
     DEFAULT_PROVIDER_TIMEOUT_SECS,
 };
-use super::openai_compatible::{
-    handle_response_openai_compat, handle_status, stream_openai_compat,
-};
+use super::openai_compatible::{handle_response, handle_status, stream_openai_compat};
 use super::retry::ProviderRetry;
 use super::utils::get_model;
 use crate::conversation::message::Message;
@@ -55,26 +54,22 @@ impl LiteLLMProvider {
         tls_config: Option<crate::providers::api_client::TlsConfig>,
     ) -> Result<Self> {
         let config = crate::config::Config::global();
-        let secrets = config
-            .get_secrets("LITELLM_API_KEY", &["LITELLM_CUSTOM_HEADERS"])
-            .unwrap_or_default();
+        let secrets = match config.get_secrets("LITELLM_API_KEY", &["LITELLM_CUSTOM_HEADERS"]) {
+            Ok(secrets) => secrets,
+            Err(crate::config::ConfigError::NotFound(_)) => HashMap::new(),
+            Err(error) => return Err(error.into()),
+        };
         let api_key = secrets.get("LITELLM_API_KEY").cloned().unwrap_or_default();
-        let host: String = config
-            .get_param("LITELLM_HOST")
-            .unwrap_or_else(|_| LITELLM_DEFAULT_HOST.to_string());
-        let base_path: String = config
-            .get_param("LITELLM_BASE_PATH")
-            .unwrap_or_else(|_| "v1/chat/completions".to_string());
+        let host: String = config.get_param_or("LITELLM_HOST", LITELLM_DEFAULT_HOST.to_string())?;
+        let base_path: String =
+            config.get_param_or("LITELLM_BASE_PATH", "v1/chat/completions".to_string())?;
         let custom_headers: Option<HashMap<String, String>> = secrets
             .get("LITELLM_CUSTOM_HEADERS")
             .cloned()
             .map(parse_custom_headers);
-        let timeout_secs: u64 = config
-            .get_param("LITELLM_TIMEOUT")
-            .unwrap_or(DEFAULT_PROVIDER_TIMEOUT_SECS);
-        let supports_streaming: bool = config
-            .get_param("LITELLM_SUPPORTS_STREAMING")
-            .unwrap_or(true);
+        let timeout_secs: u64 =
+            config.get_param_or("LITELLM_TIMEOUT", DEFAULT_PROVIDER_TIMEOUT_SECS)?;
+        let supports_streaming: bool = config.get_param_or("LITELLM_SUPPORTS_STREAMING", true)?;
 
         let auth = if api_key.is_empty() {
             AuthMethod::NoAuth
@@ -145,16 +140,11 @@ impl LiteLLMProvider {
     async fn fetch_models_from_api(&self) -> Result<Vec<ModelInfo>, ProviderError> {
         let response = self.api_client.request("model/info").response_get().await?;
 
-        if !response.status().is_success() {
-            return Err(ProviderError::RequestFailed(format!(
-                "Models endpoint returned status: {}",
-                response.status()
-            )));
-        }
-
-        let response_json: Value = response.json().await.map_err(|e| {
-            ProviderError::RequestFailed(format!("Failed to parse models response: {}", e))
-        })?;
+        let response_json: Value = read_json_response(handle_status(response).await?)
+            .await
+            .map_err(|_| {
+                ProviderError::RequestFailed("LiteLLM models response is invalid".to_string())
+            })?;
 
         let models_data = response_json["data"].as_array().ok_or_else(|| {
             ProviderError::RequestFailed("Missing data field in models response".to_string())
@@ -342,8 +332,8 @@ impl Provider for LiteLLMProvider {
                     handle_status(response).await
                 })
                 .await
-                .inspect_err(|error| {
-                    let _ = log.error(error);
+                .inspect_err(|_| {
+                    let _ = log.request_failed();
                 })?;
 
             return stream_openai_compat(response, log);
@@ -353,11 +343,11 @@ impl Provider for LiteLLMProvider {
             .with_retry(|| async {
                 let payload_clone = payload.clone();
                 let response = self.post(model_config, &payload_clone).await?;
-                handle_response_openai_compat(response).await
+                handle_response(response).await
             })
             .await
-            .inspect_err(|error| {
-                let _ = log.error(error);
+            .inspect_err(|_| {
+                let _ = log.request_failed();
             })?;
 
         let message = oi_kit_providers::formats::openai::response_to_message(&response)?;

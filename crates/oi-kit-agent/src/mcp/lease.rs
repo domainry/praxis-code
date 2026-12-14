@@ -11,8 +11,8 @@ use futures::stream;
 use futures::{FutureExt, Stream};
 use rmcp::model::{
     CallToolRequestParams, CallToolResult, ErrorCode, ErrorData, GetPromptResult,
-    ListResourcesResult, ListToolsResult, Prompt, ReadResourceResult, Resource, ServerNotification,
-    Tool,
+    ListResourcesResult, ListToolsResult, Prompt, ReadResourceResult, Resource, ResourceContents,
+    ServerNotification, Tool,
 };
 use rmcp::service::ServiceError;
 use serde_json::Value;
@@ -23,8 +23,9 @@ use tracing::warn;
 
 use super::{
     get_tool_meta_value, get_tool_owner, get_tool_resource_uri, insert_trusted_tool_update_meta,
-    recover_mangled_tool_name, remove_untrusted_mcp_app_meta, ActionRequiredStream, Extension,
-    ExtensionHost, ExtensionLoadResult, ExtensionSlot, ExtensionSpec, GooseMcpAppToolAttachment,
+    json_value_within_budget, recover_mangled_tool_name, remove_untrusted_mcp_app_meta,
+    ActionRequiredStream, Extension, ExtensionHost, ExtensionLoadResult, ExtensionSlot,
+    ExtensionSpec, GooseMcpAppToolAttachment, GooseMcpAppToolAttachmentError,
     ToolCallNotificationEmitter, ToolCallResult, TOOL_CALL_NOTIFICATION_CHANNEL_CAPACITY,
 };
 use crate::action_required_manager::ActionRequiredManager;
@@ -342,10 +343,10 @@ impl<C: ExtensionSpec> ExtensionLease<C> {
             .await?
             .list_tools(&self.scope_id, None, cancellation_token)
             .await
-            .map_err(|error| {
+            .map_err(|_| {
                 ErrorData::new(
                     ErrorCode::INTERNAL_ERROR,
-                    format!("Unable to list tools for {extension_name}, {error:?}"),
+                    "Unable to list extension tools".to_string(),
                     None,
                 )
             })
@@ -361,10 +362,10 @@ impl<C: ExtensionSpec> ExtensionLease<C> {
             .list_prompts(&self.scope_id, None, cancellation_token)
             .await
             .map(|result| result.prompts)
-            .map_err(|error| {
+            .map_err(|_| {
                 ErrorData::new(
                     ErrorCode::INTERNAL_ERROR,
-                    format!("Unable to list prompts for {extension_name}, {error:?}"),
+                    "Unable to list extension prompts".to_string(),
                     None,
                 )
             })
@@ -392,7 +393,7 @@ impl<C: ExtensionSpec> ExtensionLease<C> {
                 Ok(listed) => {
                     prompts.insert(key, listed);
                 }
-                Err(error) => tracing::debug!(?error, "failed to list prompts"),
+                Err(_) => tracing::debug!("Failed to list extension prompts"),
             }
         }
         prompts
@@ -409,7 +410,7 @@ impl<C: ExtensionSpec> ExtensionLease<C> {
             .await?
             .get_prompt(&self.scope_id, name, arguments, cancellation_token)
             .await
-            .map_err(|e| anyhow::anyhow!("Failed to get prompt: {}", e))
+            .map_err(|_| anyhow::anyhow!("Failed to get extension prompt"))
     }
 
     pub async fn ui_resources(&self) -> Vec<(String, Resource)> {
@@ -427,7 +428,7 @@ impl<C: ExtensionSpec> ExtensionLease<C> {
                         .filter(|resource| resource.uri.starts_with("ui://"))
                         .map(|resource| (extension.key.clone(), resource)),
                 ),
-                Err(error) => warn!(extension = %extension.key, ?error, "failed to list resources"),
+                Err(_) => warn!("Failed to list extension resources"),
             }
         }
         ui_resources
@@ -442,10 +443,10 @@ impl<C: ExtensionSpec> ExtensionLease<C> {
             .await?
             .list_resources(&self.scope_id, None, cancellation_token)
             .await
-            .map_err(|error| {
+            .map_err(|_| {
                 ErrorData::new(
                     ErrorCode::INTERNAL_ERROR,
-                    format!("Unable to list resources for {extension_name}, {error:?}"),
+                    "Unable to list extension resources".to_string(),
                     None,
                 )
             })
@@ -708,16 +709,75 @@ struct McpAppCall {
     tool_meta: Option<serde_json::Value>,
 }
 
+const MAX_MCP_APP_RESOURCE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_MCP_APP_RESOURCE_METADATA_BYTES: usize = 64 * 1024;
+
+fn metadata_within_budget(meta: Option<&rmcp::model::MetaObject>, remaining: &mut usize) -> bool {
+    let Some(meta) = meta else {
+        return true;
+    };
+    meta.0.iter().all(|(key, value)| {
+        let Some(next) = remaining.checked_sub(key.len()) else {
+            return false;
+        };
+        *remaining = next;
+        json_value_within_budget(value, remaining)
+    })
+}
+
+fn is_mcp_app_mime_type(value: Option<&str>) -> bool {
+    let Some(value) = value else {
+        return false;
+    };
+    let mut parts = value.split(';').map(str::trim);
+    parts
+        .next()
+        .is_some_and(|part| part.eq_ignore_ascii_case("text/html"))
+        && parts.any(|part| part.eq_ignore_ascii_case("profile=mcp-app"))
+}
+
+fn bounded_mcp_app_resource_value(
+    expected_uri: &str,
+    result: &ReadResourceResult,
+) -> Option<Value> {
+    if result.contents.len() != 1 {
+        return None;
+    }
+    let ResourceContents::TextResourceContents {
+        uri,
+        mime_type,
+        text,
+        meta,
+    } = &result.contents[0]
+    else {
+        return None;
+    };
+    if uri != expected_uri
+        || text.len() > MAX_MCP_APP_RESOURCE_BYTES
+        || !is_mcp_app_mime_type(mime_type.as_deref())
+    {
+        return None;
+    }
+    let mut remaining = MAX_MCP_APP_RESOURCE_METADATA_BYTES;
+    if !metadata_within_budget(result.meta.as_ref(), &mut remaining)
+        || !metadata_within_budget(meta.as_ref(), &mut remaining)
+    {
+        return None;
+    }
+    serde_json::to_value(result).ok()
+}
+
 impl McpAppCall {
     fn from_resolved<C>(resolved: &ResolvedTool<'_, C>, host_supports_apps: bool) -> Option<Self> {
         if !host_supports_apps {
             return None;
         }
+        let tool_meta = get_tool_meta_value(resolved.tool)?;
         Some(Self {
             server_tool_name: resolved.server_name.to_string(),
             extension_key: resolved.extension.key.clone(),
             resource_uri: get_tool_resource_uri(resolved.tool)?,
-            tool_meta: get_tool_meta_value(resolved.tool),
+            tool_meta: Some(tool_meta),
         })
     }
 
@@ -745,9 +805,17 @@ impl McpAppCall {
             .await
         {
             Ok(resource_result) => {
-                attachment.resource_result = serde_json::to_value(&resource_result).ok();
+                match bounded_mcp_app_resource_value(&self.resource_uri, &resource_result) {
+                    Some(resource_result) => attachment.resource_result = Some(resource_result),
+                    None => {
+                        attachment.read_error =
+                            Some(GooseMcpAppToolAttachmentError::ResourceRejected)
+                    }
+                }
             }
-            Err(error) => attachment.read_error = Some(error.to_string()),
+            Err(_) => {
+                attachment.read_error = Some(GooseMcpAppToolAttachmentError::ResourceReadFailed)
+            }
         }
         insert_trusted_tool_update_meta(result, &attachment);
     }
@@ -760,5 +828,67 @@ impl From<&McpCallContext> for CallRequest {
             notification_emitter: context.notification_emitter().cloned(),
             container: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod mcp_app_resource_boundary_tests {
+    use super::{bounded_mcp_app_resource_value, MAX_MCP_APP_RESOURCE_BYTES};
+    use rmcp::model::{MetaObject, ReadResourceResult, ResourceContents};
+
+    const URI: &str = "ui://example/app";
+
+    fn html_resource(text: String) -> ReadResourceResult {
+        ReadResourceResult::new(vec![ResourceContents::TextResourceContents {
+            uri: URI.to_string(),
+            mime_type: Some("text/html;profile=mcp-app".to_string()),
+            text,
+            meta: None,
+        }])
+    }
+
+    #[test]
+    fn accepts_one_bounded_exact_mcp_app_text_resource() {
+        assert!(
+            bounded_mcp_app_resource_value(URI, &html_resource("<html></html>".to_string()))
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn rejects_oversized_mismatched_binary_and_metadata_heavy_resources() {
+        assert!(bounded_mcp_app_resource_value(
+            URI,
+            &html_resource("x".repeat(MAX_MCP_APP_RESOURCE_BYTES + 1))
+        )
+        .is_none());
+
+        let mismatched = ReadResourceResult::new(vec![ResourceContents::TextResourceContents {
+            uri: "ui://other/app".to_string(),
+            mime_type: Some("text/html;profile=mcp-app".to_string()),
+            text: "<html></html>".to_string(),
+            meta: None,
+        }]);
+        assert!(bounded_mcp_app_resource_value(URI, &mismatched).is_none());
+
+        let binary = ReadResourceResult::new(vec![ResourceContents::BlobResourceContents {
+            uri: URI.to_string(),
+            mime_type: Some("text/html;profile=mcp-app".to_string()),
+            blob: "AA==".to_string(),
+            meta: None,
+        }]);
+        assert!(bounded_mcp_app_resource_value(URI, &binary).is_none());
+
+        let metadata_heavy =
+            ReadResourceResult::new(vec![ResourceContents::TextResourceContents {
+                uri: URI.to_string(),
+                mime_type: Some("text/html;profile=mcp-app".to_string()),
+                text: "<html></html>".to_string(),
+                meta: Some(MetaObject(serde_json::Map::from_iter([(
+                    "sentinel".to_string(),
+                    serde_json::Value::String("x".repeat(65 * 1024)),
+                )]))),
+            }]);
+        assert!(bounded_mcp_app_resource_value(URI, &metadata_heavy).is_none());
     }
 }

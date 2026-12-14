@@ -182,6 +182,7 @@ impl Connection for AcpProviderConnection {
             env_remove: vec![],
             clear_env: false,
             suppress_diagnostic_content: false,
+            require_permission_confirmation: false,
             authentication: None,
             authentication_manager: None,
             work_dir: cwd_path.clone(),

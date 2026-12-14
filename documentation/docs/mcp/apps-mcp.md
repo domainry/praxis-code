@@ -17,7 +17,7 @@ Custom apps are single-file HTML applications with JavaScript, CSS, and HTML (no
 
 You can create, modify, and delete apps through chat without needing to edit files directly. Behind the scenes, the Apps extension stores each app as an HTML file in:
 
-- **macOS/Linux:** `~/.local/share/goose/apps/`
+- **macOS/Linux:** `~/.local/share/praxis-code/apps/`
 - **Windows:** `%APPDATA%\Block\goose\data\apps\`
 
 ## Configuration

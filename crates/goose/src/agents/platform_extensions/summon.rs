@@ -7,7 +7,7 @@ use crate::config::{resolve_extensions_for_new_session, Config, GooseMode};
 use crate::conversation::message::Message;
 use crate::providers;
 use crate::recipe::build_recipe::build_recipe_from_template;
-use crate::recipe::local_recipes::load_local_recipe_file;
+use crate::recipe::local_recipes::{configured_recipe_dirs, load_local_recipe_file};
 use crate::recipe::{Recipe, RecipeParameter, Response, Settings, RECIPE_FILE_EXTENSIONS};
 use crate::session::extension_data::{EnabledExtensionsState, ExtensionData, ExtensionState};
 use crate::session::{Session, SessionType};
@@ -98,13 +98,13 @@ fn parse_agent_content(content: &str, path: &Path) -> Option<SourceEntry> {
     let (metadata, body): (AgentMetadata, String) = match parse_frontmatter(content) {
         Ok(Some(parsed)) => parsed,
         Ok(None) => return None,
-        Err(e) => {
+        Err(error) => {
             // Missing fields means this file has valid YAML but isn't an agent — skip silently.
             // Only warn on actual YAML syntax errors.
-            if e.to_string().contains("missing field") {
+            if error.to_string().contains("missing field") {
                 return None;
             }
-            warn!("Failed to parse agent file {}: {}", path.display(), e);
+            warn!("Failed to parse agent file");
             return None;
         }
     };
@@ -138,6 +138,7 @@ fn parse_agent_content(content: &str, path: &Path) -> Option<SourceEntry> {
 
 fn scan_recipes_from_dir(
     dir: &Path,
+    project_boundary: Option<&Path>,
     kind: SourceType,
     suppress_config_warnings: bool,
     sources: &mut Vec<SourceEntry>,
@@ -146,6 +147,14 @@ fn scan_recipes_from_dir(
     let Ok(source_dir) = dir.canonicalize() else {
         return;
     };
+    if project_boundary.is_some_and(|boundary| {
+        boundary
+            .canonicalize()
+            .map_or(true, |boundary| !source_dir.starts_with(boundary))
+    }) {
+        warn!("Skipping recipe source directory outside the project");
+        return;
+    }
     let entries = match std::fs::read_dir(&source_dir) {
         Ok(e) => e,
         Err(_) => return,
@@ -172,8 +181,8 @@ fn scan_recipes_from_dir(
 
         let content = match crate::skills::read_source_file(&source_dir, Path::new(&file_name)) {
             Ok(content) => content,
-            Err(error) => {
-                warn!("Failed to read recipe {}: {}", path.display(), error);
+            Err(_) => {
+                warn!("Failed to read recipe");
                 continue;
             }
         };
@@ -193,15 +202,15 @@ fn scan_recipes_from_dir(
                     properties: std::collections::HashMap::new(),
                 });
             }
-            Err(e) => {
+            Err(error) => {
                 // The working directory commonly contains project config like package.json
                 // and tsconfig.json, which parse as valid JSON but lack Recipe fields. In that
                 // case treat them as "not a recipe" rather than warning. Dedicated recipe
                 // directories still warn so a real recipe with a typo is not silently dropped.
-                if suppress_config_warnings && e.to_string().contains("missing field") {
+                if suppress_config_warnings && error.to_string().contains("missing field") {
                     continue;
                 }
-                warn!("Failed to parse recipe {}: {}", path.display(), e);
+                warn!("Failed to parse recipe");
             }
         }
     }
@@ -209,12 +218,21 @@ fn scan_recipes_from_dir(
 
 fn scan_agents_from_dir(
     dir: &Path,
+    project_boundary: Option<&Path>,
     sources: &mut Vec<SourceEntry>,
     seen: &mut std::collections::HashSet<String>,
 ) {
     let Ok(source_dir) = dir.canonicalize() else {
         return;
     };
+    if project_boundary.is_some_and(|boundary| {
+        boundary
+            .canonicalize()
+            .map_or(true, |boundary| !source_dir.starts_with(boundary))
+    }) {
+        warn!("Skipping agent source directory outside the project");
+        return;
+    }
     let entries = match std::fs::read_dir(&source_dir) {
         Ok(e) => e,
         Err(_) => return,
@@ -231,11 +249,17 @@ fn scan_agents_from_dir(
 
         let content = match crate::skills::read_source_file(&source_dir, Path::new(&file_name)) {
             Ok(c) => c,
-            Err(e) => {
-                warn!("Failed to read agent file {}: {}", path.display(), e);
+            Err(_) => {
+                warn!("Failed to read agent file");
                 continue;
             }
         };
+        if crate::security::prompt_source::PromptSourcePolicy::inspect(Some(&path), &content)
+            .is_err()
+        {
+            warn!("Skipping unsafe agent prompt source");
+            continue;
+        }
 
         if let Some(source) = parse_agent_content(&content, &path) {
             if !seen.contains(&source.name) {
@@ -246,28 +270,19 @@ fn scan_agents_from_dir(
     }
 }
 
-pub fn discover_filesystem_sources(working_dir: &Path) -> Vec<SourceEntry> {
+pub fn discover_filesystem_sources(working_dir: &Path) -> Result<Vec<SourceEntry>> {
     let mut sources: Vec<SourceEntry> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     let home = dirs::home_dir();
     let config = Paths::config_dir();
 
-    let local_recipe_dirs: Vec<PathBuf> = vec![
-        working_dir.join(".goose/recipes"),
-        working_dir.join(".agents/recipes"),
-    ];
+    let local_recipe_dirs: Vec<PathBuf> = vec![working_dir.join(".agents/recipes")];
 
-    let global_recipe_dirs: Vec<PathBuf> = std::env::var("GOOSE_RECIPE_PATH")
-        .ok()
+    let global_recipe_dirs: Vec<PathBuf> = configured_recipe_dirs()?
         .into_iter()
-        .flat_map(|p| {
-            let sep = if cfg!(windows) { ';' } else { ':' };
-            p.split(sep).map(PathBuf::from).collect::<Vec<_>>()
-        })
         .chain(
             [
-                home.as_ref().map(|h| h.join(".goose/recipes")),
                 Some(config.join("recipes")),
                 home.as_ref().map(|h| h.join(".agents/recipes")),
             ]
@@ -277,13 +292,11 @@ pub fn discover_filesystem_sources(working_dir: &Path) -> Vec<SourceEntry> {
         .collect();
 
     let local_agent_dirs: Vec<PathBuf> = vec![
-        working_dir.join(".goose/agents"),
         working_dir.join(".claude/agents"),
         working_dir.join(".agents/agents"),
     ];
 
     let global_agent_dirs: Vec<PathBuf> = [
-        home.as_ref().map(|h| h.join(".goose/agents")),
         home.as_ref().map(|h| h.join(".agents/agents")),
         Some(config.join("agents")),
         home.as_ref().map(|h| h.join(".claude/agents")),
@@ -294,6 +307,7 @@ pub fn discover_filesystem_sources(working_dir: &Path) -> Vec<SourceEntry> {
 
     scan_recipes_from_dir(
         working_dir,
+        Some(working_dir),
         SourceType::Recipe,
         true,
         &mut sources,
@@ -301,22 +315,36 @@ pub fn discover_filesystem_sources(working_dir: &Path) -> Vec<SourceEntry> {
     );
 
     for dir in local_recipe_dirs {
-        scan_recipes_from_dir(&dir, SourceType::Recipe, false, &mut sources, &mut seen);
+        scan_recipes_from_dir(
+            &dir,
+            Some(working_dir),
+            SourceType::Recipe,
+            false,
+            &mut sources,
+            &mut seen,
+        );
     }
 
     for dir in local_agent_dirs {
-        scan_agents_from_dir(&dir, &mut sources, &mut seen);
+        scan_agents_from_dir(&dir, Some(working_dir), &mut sources, &mut seen);
     }
 
     for dir in global_recipe_dirs {
-        scan_recipes_from_dir(&dir, SourceType::Recipe, false, &mut sources, &mut seen);
+        scan_recipes_from_dir(
+            &dir,
+            None,
+            SourceType::Recipe,
+            false,
+            &mut sources,
+            &mut seen,
+        );
     }
 
     for dir in global_agent_dirs {
-        scan_agents_from_dir(&dir, &mut sources, &mut seen);
+        scan_agents_from_dir(&dir, None, &mut sources, &mut seen);
     }
 
-    sources
+    Ok(sources)
 }
 
 fn delegated_result(text: String, subagent_id: &str) -> CallToolResult {
@@ -552,8 +580,12 @@ impl SummonClient {
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
     }
 
-    async fn get_sources(&self, session_id: &str, working_dir: &Path) -> Vec<SourceEntry> {
-        let fs_sources = self.get_filesystem_sources(working_dir).await;
+    async fn get_sources(
+        &self,
+        session_id: &str,
+        working_dir: &Path,
+    ) -> Result<Vec<SourceEntry>, String> {
+        let fs_sources = self.get_filesystem_sources(working_dir).await?;
 
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut sources: Vec<SourceEntry> = Vec::new();
@@ -569,19 +601,19 @@ impl SummonClient {
         }
 
         sources.sort_by(|a, b| (&a.source_type, &a.name).cmp(&(&b.source_type, &b.name)));
-        sources
+        Ok(sources)
     }
 
-    async fn get_filesystem_sources(&self, working_dir: &Path) -> Vec<SourceEntry> {
+    async fn get_filesystem_sources(&self, working_dir: &Path) -> Result<Vec<SourceEntry>, String> {
         let mut cache = self.source_cache.lock().await;
         if let Some((cached_at, cached_dir, sources)) = cache.as_ref() {
             if cached_dir == working_dir && cached_at.elapsed() < Duration::from_secs(60) {
-                return sources.clone();
+                return Ok(sources.clone());
             }
         }
-        let sources = self.discover_filesystem_sources(working_dir);
+        let sources = self.discover_filesystem_sources(working_dir)?;
         *cache = Some((Instant::now(), working_dir.to_path_buf(), sources.clone()));
-        sources
+        Ok(sources)
     }
 
     async fn resolve_source(
@@ -590,7 +622,7 @@ impl SummonClient {
         name: &str,
         working_dir: &Path,
     ) -> Result<Option<SourceEntry>, String> {
-        let sources = self.get_sources(session_id, working_dir).await;
+        let sources = self.get_sources(session_id, working_dir).await?;
 
         Ok(sources.iter().find(|s| s.name == name).cloned())
     }
@@ -635,8 +667,9 @@ impl SummonClient {
         Ok(content)
     }
 
-    fn discover_filesystem_sources(&self, working_dir: &Path) -> Vec<SourceEntry> {
+    fn discover_filesystem_sources(&self, working_dir: &Path) -> Result<Vec<SourceEntry>, String> {
         discover_filesystem_sources(working_dir)
+            .map_err(|_| "Recipe search-path configuration is invalid".to_string())
     }
 
     async fn add_subrecipes(
@@ -757,7 +790,7 @@ impl SummonClient {
             *cache = None;
         }
 
-        let sources = self.get_sources(session_id, working_dir).await;
+        let sources = self.get_sources(session_id, working_dir).await?;
 
         if sources.is_empty() {
             return Ok(vec![ContentBlock::text(
@@ -817,7 +850,7 @@ impl SummonClient {
                 Ok(vec![ContentBlock::text(output)])
             }
             None => {
-                let sources = self.get_sources(session_id, working_dir).await;
+                let sources = self.get_sources(session_id, working_dir).await?;
 
                 let suggestions: Vec<&str> = sources
                     .iter()
@@ -1248,8 +1281,8 @@ impl SummonClient {
             Some(EnabledExtensionsState::extensions_or_default(
                 Some(&session.extension_data),
                 Config::global(),
-            )),
-        );
+            )?),
+        )?;
 
         if let Some(filter) = &params.extensions {
             if filter.is_empty() {
@@ -1276,7 +1309,7 @@ impl SummonClient {
             .resolve_provider_config(params, recipe, session)
             .await?;
 
-        let max_turns = Self::resolve_max_turns(params, recipe, Config::global());
+        let max_turns = Self::resolve_max_turns(params, recipe, Config::global())?;
 
         if max_turns == 0 || max_turns > u32::MAX as usize {
             anyhow::bail!(
@@ -1308,18 +1341,16 @@ impl SummonClient {
         provider_name: &str,
         provider_default_model: Option<&str>,
     ) -> Result<oi_kit_providers::model::ModelConfig, anyhow::Error> {
-        let env_model = std::env::var("GOOSE_SUBAGENT_MODEL").ok();
-        let env_provider = std::env::var("GOOSE_SUBAGENT_PROVIDER").ok();
+        let config = Config::global();
+        let env_model: Option<String> =
+            config.get_optional_runtime_or_env_param("GOOSE_SUBAGENT_MODEL")?;
+        let env_provider: Option<String> =
+            config.get_optional_runtime_or_env_param("GOOSE_SUBAGENT_PROVIDER")?;
         let recipe_settings = recipe.settings.as_ref();
-        let configured = Config::global().all_values().ok();
-        let configured_provider = configured
-            .as_ref()
-            .and_then(|values| values.get("GOOSE_SUBAGENT_PROVIDER"))
-            .and_then(serde_json::Value::as_str);
-        let configured_model = configured
-            .as_ref()
-            .and_then(|values| values.get("GOOSE_SUBAGENT_MODEL"))
-            .and_then(serde_json::Value::as_str);
+        let configured_provider: Option<String> =
+            config.get_optional_persisted_param("GOOSE_SUBAGENT_PROVIDER")?;
+        let configured_model: Option<String> =
+            config.get_optional_persisted_param("GOOSE_SUBAGENT_MODEL")?;
         let matches_provider =
             |candidate: Option<&str>| candidate.is_none() || candidate == Some(provider_name);
         let model = recipe_settings
@@ -1341,9 +1372,7 @@ impl SummonClient {
                     .filter(|_| matches_provider(params.provider.as_deref()))
             })
             .or_else(|| {
-                configured_model
-                    .filter(|_| matches_provider(configured_provider))
-                    .map(str::to_string)
+                configured_model.filter(|_| matches_provider(configured_provider.as_deref()))
             })
             .or_else(|| {
                 session
@@ -1400,18 +1429,18 @@ impl SummonClient {
         recipe: &Recipe,
         session: &crate::session::Session,
     ) -> Result<(String, oi_kit_providers::model::ModelConfig)> {
-        let env_provider = std::env::var("GOOSE_SUBAGENT_PROVIDER").ok();
+        let config = Config::global();
+        let runtime_provider: Option<String> =
+            config.get_optional_runtime_or_env_param("GOOSE_SUBAGENT_PROVIDER")?;
+        let configured_provider: Option<String> =
+            config.get_optional_persisted_param("GOOSE_SUBAGENT_PROVIDER")?;
         let provider_name = recipe
             .settings
             .as_ref()
             .and_then(|s| s.goose_provider.clone())
-            .or_else(|| env_provider.clone())
+            .or(runtime_provider)
             .or_else(|| params.provider.clone())
-            .or_else(|| {
-                Config::global()
-                    .get_param::<String>("GOOSE_SUBAGENT_PROVIDER")
-                    .ok()
-            })
+            .or(configured_provider)
             .or_else(|| session.provider_name.clone())
             .ok_or_else(|| anyhow::anyhow!("No provider configured"))?;
 
@@ -1430,12 +1459,21 @@ impl SummonClient {
         Ok((provider_name, model_config))
     }
 
-    fn resolve_max_turns(params: &DelegateParams, recipe: &Recipe, config: &Config) -> usize {
-        params
-            .max_turns
-            .or_else(|| recipe.settings.as_ref().and_then(|s| s.max_turns))
-            .or_else(|| config.get_param::<usize>("GOOSE_SUBAGENT_MAX_TURNS").ok())
-            .unwrap_or_else(|| config.default_max_turns() as usize)
+    fn resolve_max_turns(
+        params: &DelegateParams,
+        recipe: &Recipe,
+        config: &Config,
+    ) -> Result<usize> {
+        if let Some(max_turns) = params.max_turns {
+            return Ok(max_turns);
+        }
+        if let Some(max_turns) = recipe.settings.as_ref().and_then(|s| s.max_turns) {
+            return Ok(max_turns);
+        }
+        if let Some(max_turns) = config.get_optional_param::<usize>("GOOSE_SUBAGENT_MAX_TURNS")? {
+            return Ok(max_turns);
+        }
+        Ok(config.get_param_or::<u32>("GOOSE_MAX_TURNS", 1000)? as usize)
     }
 }
 
@@ -1500,7 +1538,7 @@ impl PlatformExtension for SummonClient {
     }
 
     async fn get_instructions(&self, session_id: &str, working_dir: &Path) -> Option<String> {
-        let sources = self.get_sources(session_id, working_dir).await;
+        let sources = self.get_sources(session_id, working_dir).await.ok()?;
         let instructions = build_subagent_instructions(&sources);
         (!instructions.is_empty()).then_some(instructions)
     }
@@ -1645,8 +1683,7 @@ mod tests {
         .clone();
 
         let result = {
-            let _env =
-                env_lock::lock_env([("OPENAI_HOST", None), ("OPENAI_BASE_URL", Some("http://"))]);
+            let _env = env_lock::lock_env([("OPENAI_BASE_URL", Some("http://"))]);
             assert!(providers::create("openai", Vec::new()).await.is_err());
             client
                 .handle_delegate(&parent.id, temp_dir.path(), Some(args))
@@ -1689,6 +1726,7 @@ mod tests {
         );
         assert!(
             EnabledExtensionsState::from_extension_data(&child.extension_data)
+                .unwrap()
                 .unwrap()
                 .extensions
                 .is_empty()
@@ -1981,7 +2019,7 @@ mod tests {
             (old_working_dir.path(), "old-agent"),
             (new_working_dir.path(), "new-agent"),
         ] {
-            let agents = working_dir.join(".goose/agents");
+            let agents = working_dir.join(".agents/agents");
             fs::create_dir_all(&agents).unwrap();
             fs::write(
                 agents.join(format!("{name}.md")),
@@ -2013,7 +2051,7 @@ mod tests {
             (old_working_dir.path(), "old instructions"),
             (new_working_dir.path(), "new instructions"),
         ] {
-            let agents = working_dir.join(".goose/agents");
+            let agents = working_dir.join(".agents/agents");
             fs::create_dir_all(&agents).unwrap();
             fs::write(
                 agents.join("reviewer.md"),
@@ -2166,7 +2204,7 @@ You review code."#;
 
         let mut sources = Vec::new();
         let mut seen = HashSet::new();
-        scan_agents_from_dir(&agents_dir, &mut sources, &mut seen);
+        scan_agents_from_dir(&agents_dir, None, &mut sources, &mut seen);
 
         assert_eq!(sources.len(), 1);
         assert_eq!(sources[0].name, "reviewer");
@@ -2190,7 +2228,44 @@ You review code."#;
 
         let mut sources = Vec::new();
         let mut seen = HashSet::new();
-        scan_agents_from_dir(temp_dir.path(), &mut sources, &mut seen);
+        scan_agents_from_dir(temp_dir.path(), None, &mut sources, &mut seen);
+
+        assert!(sources.is_empty());
+    }
+
+    #[test]
+    fn agent_scan_rejects_credential_bearing_prompt_source() {
+        let temp_dir = TempDir::new().unwrap();
+        fs::write(
+            temp_dir.path().join("credential.md"),
+            "---\nname: credential\n---\nOPENAI_API_KEY=sk-abcdefghijklmnopqrstuvwxyz012345",
+        )
+        .unwrap();
+
+        let mut sources = Vec::new();
+        let mut seen = HashSet::new();
+        scan_agents_from_dir(temp_dir.path(), None, &mut sources, &mut seen);
+
+        assert!(sources.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_agent_scan_rejects_directory_alias_outside_project() {
+        let project = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        fs::write(
+            outside.path().join("outside.md"),
+            "---\nname: outside\n---\nOUTSIDE_AGENT_SENTINEL",
+        )
+        .unwrap();
+        let local = project.path().join(".agents/agents");
+        fs::create_dir_all(local.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(outside.path(), &local).unwrap();
+
+        let mut sources = Vec::new();
+        let mut seen = HashSet::new();
+        scan_agents_from_dir(&local, Some(project.path()), &mut sources, &mut seen);
 
         assert!(sources.is_empty());
     }
@@ -2218,6 +2293,7 @@ You review code."#;
         let mut seen = HashSet::new();
         scan_recipes_from_dir(
             temp_dir.path(),
+            None,
             SourceType::Recipe,
             true,
             &mut sources,
@@ -2249,6 +2325,7 @@ You review code."#;
         let mut seen = HashSet::new();
         scan_recipes_from_dir(
             temp_dir.path(),
+            None,
             SourceType::Recipe,
             false,
             &mut sources,
@@ -2262,7 +2339,7 @@ You review code."#;
     async fn test_discover_recipes_and_agents() {
         let temp_dir = TempDir::new().unwrap();
 
-        let recipes = temp_dir.path().join(".goose/recipes");
+        let recipes = temp_dir.path().join(".agents/recipes");
         fs::create_dir_all(&recipes).unwrap();
         fs::write(
             recipes.join("deploy.yaml"),
@@ -2270,7 +2347,7 @@ You review code."#;
         )
         .unwrap();
 
-        let agents = temp_dir.path().join(".goose/agents");
+        let agents = temp_dir.path().join(".agents/agents");
         fs::create_dir_all(&agents).unwrap();
         fs::write(
             agents.join("reviewer.md"),
@@ -2279,7 +2356,7 @@ You review code."#;
         .unwrap();
 
         let client = SummonClient::new(create_test_context()).unwrap();
-        let sources = client.discover_filesystem_sources(temp_dir.path());
+        let sources = client.discover_filesystem_sources(temp_dir.path()).unwrap();
 
         let recipe = sources
             .iter()
@@ -2297,37 +2374,62 @@ You review code."#;
     }
 
     #[tokio::test]
+    async fn retired_goose_source_directories_are_not_discovered() {
+        let temp_dir = TempDir::new().unwrap();
+        let recipes = temp_dir.path().join(".goose/recipes");
+        let agents = temp_dir.path().join(".goose/agents");
+        fs::create_dir_all(&recipes).unwrap();
+        fs::create_dir_all(&agents).unwrap();
+        fs::write(
+            recipes.join("retired-recipe.yaml"),
+            "title: Retired Recipe\ndescription: must not load\ninstructions: untrusted",
+        )
+        .unwrap();
+        fs::write(
+            agents.join("retired-agent.md"),
+            "---\nname: retired-agent\ndescription: must not load\n---\nuntrusted",
+        )
+        .unwrap();
+
+        let client = SummonClient::new(create_test_context()).unwrap();
+        let sources = client.discover_filesystem_sources(temp_dir.path()).unwrap();
+
+        assert!(!sources
+            .iter()
+            .any(|source| source.name == "retired-recipe" || source.name == "retired-agent"));
+    }
+
+    #[tokio::test]
     async fn test_recipe_deduplication_local_wins() {
         let temp_dir = TempDir::new().unwrap();
 
-        let local = temp_dir.path().join(".goose/recipes");
-        fs::create_dir_all(&local).unwrap();
         fs::write(
-            local.join("deploy.yaml"),
+            temp_dir.path().join("deploy.yaml"),
             "title: Deploy\ndescription: Local deploy\ninstructions: local steps",
         )
         .unwrap();
 
-        let also_local = temp_dir.path().join(".agents/recipes");
-        fs::create_dir_all(&also_local).unwrap();
+        let local = temp_dir.path().join(".agents/recipes");
+        fs::create_dir_all(&local).unwrap();
         fs::write(
-            also_local.join("deploy.yaml"),
+            local.join("deploy.yaml"),
             "title: Deploy\ndescription: Agents deploy\ninstructions: agents steps",
         )
         .unwrap();
 
         let client = SummonClient::new(create_test_context()).unwrap();
-        let sources = client.discover_filesystem_sources(temp_dir.path());
+        let sources = client.discover_filesystem_sources(temp_dir.path()).unwrap();
 
         let deploys: Vec<_> = sources.iter().filter(|s| s.name == "deploy").collect();
         assert_eq!(deploys.len(), 1);
+        assert_eq!(deploys[0].description, "Local deploy");
     }
 
     #[tokio::test]
     async fn test_load_recipe_source() {
         let temp_dir = TempDir::new().unwrap();
 
-        let recipes = temp_dir.path().join(".goose/recipes");
+        let recipes = temp_dir.path().join(".agents/recipes");
         fs::create_dir_all(&recipes).unwrap();
         fs::write(
             recipes.join("deploy.yaml"),
@@ -2382,7 +2484,7 @@ You review code."#;
     async fn test_load_agent_source() {
         let temp_dir = TempDir::new().unwrap();
 
-        let agents = temp_dir.path().join(".goose/agents");
+        let agents = temp_dir.path().join(".agents/agents");
         fs::create_dir_all(&agents).unwrap();
         fs::write(
             agents.join("reviewer.md"),
@@ -2406,7 +2508,7 @@ You review code."#;
     async fn test_load_nonexistent_source_suggests_similar() {
         let temp_dir = TempDir::new().unwrap();
 
-        let recipes = temp_dir.path().join(".goose/recipes");
+        let recipes = temp_dir.path().join(".agents/recipes");
         fs::create_dir_all(&recipes).unwrap();
         fs::write(
             recipes.join("deploy.yaml"),
@@ -2574,7 +2676,7 @@ You review code."#;
                 max_turns: recipe_limit,
             });
             assert_eq!(
-                SummonClient::resolve_max_turns(&params, &recipe, &config),
+                SummonClient::resolve_max_turns(&params, &recipe, &config).unwrap(),
                 expected
             );
         }
@@ -2603,7 +2705,8 @@ You review code."#;
                     &DelegateParams::default(),
                     &empty_recipe(),
                     &config
-                ),
+                )
+                .unwrap(),
                 expected
             );
         }

@@ -2,6 +2,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use rmcp::model::Role;
 use serde_json::{json, Value};
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
@@ -15,7 +16,7 @@ use super::catalog::ProviderSetupMetadata;
 use super::utils::filter_extensions_from_system_prompt;
 use crate::config::search_path::SearchPaths;
 use crate::conversation::message::{Message, MessageContent};
-use crate::subprocess::configure_subprocess;
+use crate::subprocess::{configure_subprocess, SubprocessExt};
 use futures::future::BoxFuture;
 use oi_kit_providers::conversation::token_usage::{ProviderUsage, Usage};
 use oi_kit_providers::errors::ProviderError;
@@ -42,6 +43,8 @@ const CURSOR_AGENT_LIST_TIMEOUT: Duration = Duration::from_secs(10);
 pub struct CursorAgentProvider {
     command: PathBuf,
     #[serde(skip)]
+    search_path: OsString,
+    #[serde(skip)]
     name: String,
 }
 
@@ -50,19 +53,23 @@ impl CursorAgentProvider {
         _tls_config: Option<crate::providers::api_client::TlsConfig>,
     ) -> Result<Self> {
         let config = crate::config::Config::global();
-        let command: String = config.get_cursor_agent_command().unwrap_or_default().into();
-        let resolved_command = SearchPaths::builder().with_npm().resolve(&command)?;
+        let command: String = config.get_cursor_agent_command()?.into();
+        let search_paths = SearchPaths::builder()?.with_npm();
+        let resolved_command = search_paths.resolve(&command)?;
+        let search_path = search_paths.path()?;
 
         Ok(Self {
             command: resolved_command,
+            search_path,
             name: CURSOR_AGENT_PROVIDER_NAME.to_string(),
         })
     }
 
     /// Get authentication status from cursor-agent
     async fn get_authentication_status(&self) -> bool {
-        Command::new(&self.command)
-            .arg("status")
+        let mut command = self.prepare_cli_command();
+        command.arg("status");
+        command
             .output()
             .await
             .ok()
@@ -72,10 +79,9 @@ impl CursorAgentProvider {
 
     fn prepare_cli_command(&self) -> Command {
         let mut cmd = Command::new(&self.command);
+        cmd.scrub_inherited_sensitive_environment();
         configure_subprocess(&mut cmd);
-        if let Ok(path) = SearchPaths::builder().with_npm().path() {
-            cmd.env("PATH", path);
-        }
+        cmd.env("PATH", &self.search_path);
         cmd
     }
 
@@ -89,30 +95,20 @@ impl CursorAgentProvider {
 
             let output = match tokio::time::timeout(CURSOR_AGENT_LIST_TIMEOUT, cmd.output()).await {
                 Ok(Ok(output)) => output,
-                Ok(Err(e)) => {
-                    return Err(ProviderError::RequestFailed(format!(
-                        "Failed to spawn cursor-agent for model listing: {e}"
-                    )));
+                Ok(Err(_)) => {
+                    return Err(ProviderError::RequestFailed(
+                        "Failed to start cursor-agent model discovery".to_string(),
+                    ));
                 }
                 Err(_) => {
-                    tracing::debug!(
-                        args = ?args,
-                        timeout_secs = CURSOR_AGENT_LIST_TIMEOUT.as_secs(),
-                        "cursor-agent model listing timed out"
-                    );
+                    tracing::debug!("cursor-agent model listing timed out");
                     continue;
                 }
             };
 
             let stdout = String::from_utf8_lossy(&output.stdout);
-            let stderr = String::from_utf8_lossy(&output.stderr);
             if !output.status.success() {
-                tracing::debug!(
-                    args = ?args,
-                    status = ?output.status.code(),
-                    stderr = %stderr,
-                    "cursor-agent model listing command failed"
-                );
+                tracing::debug!("cursor-agent model listing command failed");
                 continue;
             }
 
@@ -122,11 +118,7 @@ impl CursorAgentProvider {
             }
 
             if !stdout.trim().is_empty() {
-                tracing::debug!(
-                    args = ?args,
-                    stdout = %stdout,
-                    "cursor-agent model listing returned no parseable models"
-                );
+                tracing::debug!("cursor-agent model listing returned no parseable models");
             }
         }
 
@@ -220,7 +212,9 @@ impl CursorAgentProvider {
                                 result_str
                             }
                         } else {
-                            format!("Raw cursor-agent response: {}", line)
+                            return Err(ProviderError::RequestFailed(
+                                "cursor-agent returned an invalid result".to_string(),
+                            ));
                         };
 
                         let message_content = vec![MessageContent::text(text_content)];
@@ -238,17 +232,9 @@ impl CursorAgentProvider {
             }
         }
 
-        // If no valid result line found, fall back to joining all lines
-        let response_text = lines.join("\n");
-
-        let message_content = vec![MessageContent::text(response_text)];
-        let response_message = Message::new(
-            Role::Assistant,
-            chrono::Utc::now().timestamp(),
-            message_content,
-        );
-        let usage = Usage::default();
-        Ok((response_message, usage))
+        Err(ProviderError::RequestFailed(
+            "cursor-agent returned no valid result".to_string(),
+        ))
     }
 
     async fn execute_command(
@@ -259,19 +245,6 @@ impl CursorAgentProvider {
         _tools: &[Tool],
     ) -> Result<Vec<String>, ProviderError> {
         let prompt = self.messages_to_cursor_agent_format(system, messages);
-
-        if std::env::var("GOOSE_CURSOR_AGENT_DEBUG").is_ok() {
-            println!("=== CURSOR AGENT PROVIDER DEBUG ===");
-            println!("Command: {:?}", self.command);
-            println!("Original system prompt length: {} chars", system.len());
-            println!(
-                "Filtered system prompt length: {} chars",
-                filter_extensions_from_system_prompt(system).len()
-            );
-            println!("Full prompt: {}", prompt);
-            println!("Model: {}", model.model_name);
-            println!("================================");
-        }
 
         let mut cmd = self.prepare_cli_command();
         cmd.arg("--model").arg(&model.model_name);
@@ -285,14 +258,12 @@ impl CursorAgentProvider {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        let mut child = cmd
-                .kill_on_drop(true)
-                .spawn()
-                .map_err(|e| ProviderError::RequestFailed(format!(
-                    "Failed to spawn cursor-agent CLI command '{:?}': {}. \
-                    Make sure the cursor-agent CLI is installed and available in the configured search paths, or set CURSOR_AGENT_COMMAND in your config to the correct path.",
-                    self.command, e
-                )))?;
+        let mut child = cmd.kill_on_drop(true).spawn().map_err(|_| {
+            ProviderError::RequestFailed(
+                "Failed to start cursor-agent CLI; verify that it is installed and configured"
+                    .to_string(),
+            )
+        })?;
 
         let mut stdin = child
             .stdin
@@ -330,17 +301,16 @@ impl CursorAgentProvider {
                         lines.push(trimmed.to_string());
                     }
                 }
-                Err(e) => {
-                    return Err(ProviderError::RequestFailed(format!(
-                        "Failed to read output: {}",
-                        e
-                    )));
+                Err(_) => {
+                    return Err(ProviderError::RequestFailed(
+                        "Failed to read cursor-agent output".to_string(),
+                    ));
                 }
             }
         }
 
-        let exit_status = child.wait().await.map_err(|e| {
-            ProviderError::RequestFailed(format!("Failed to wait for command: {}", e))
+        let exit_status = child.wait().await.map_err(|_| {
+            ProviderError::RequestFailed("Failed to wait for cursor-agent".to_string())
         })?;
         let prompt_write_result = prompt_write.await;
         let _stderr = stderr_drain.await.unwrap_or_default();
@@ -351,24 +321,20 @@ impl CursorAgentProvider {
                     "You are not logged in to cursor-agent. Please run 'cursor-agent login' to authenticate first."
                         .to_string()));
             }
-            return Err(ProviderError::RequestFailed(format!(
-                "Command failed with exit code: {:?}",
-                exit_status.code()
-            )));
+            return Err(ProviderError::RequestFailed(
+                "cursor-agent command failed".to_string(),
+            ));
         }
 
         prompt_write_result
-            .map_err(|e| {
-                ProviderError::RequestFailed(format!("Failed to write prompt to stdin: {e}"))
+            .map_err(|_| {
+                ProviderError::RequestFailed("Failed to write cursor-agent prompt".to_string())
             })?
-            .map_err(|e| {
-                ProviderError::RequestFailed(format!("Failed to write prompt to stdin: {e}"))
+            .map_err(|_| {
+                ProviderError::RequestFailed("Failed to write cursor-agent prompt".to_string())
             })?;
 
         tracing::debug!("Command executed successfully, got {} lines", lines.len());
-        for (i, line) in lines.iter().enumerate() {
-            tracing::debug!("Line {}: {}", i, line);
-        }
 
         Ok(lines)
     }
@@ -523,10 +489,9 @@ impl Provider for CursorAgentProvider {
                 );
                 Ok(static_known_models())
             }
-            Err(error) => {
+            Err(_) => {
                 tracing::debug!(
-                    error = %error,
-                    "failed to list models via cursor-agent; falling back to known static models"
+                    "Failed to list models via cursor-agent; falling back to known static models"
                 );
                 Ok(static_known_models())
             }
@@ -596,6 +561,7 @@ printf '%s\n' '{"type":"result","result":"ok"}'
         let directory = tempfile::tempdir().unwrap();
         let provider = CursorAgentProvider {
             command: recording_cli(directory.path()),
+            search_path: std::env::var_os("PATH").unwrap_or_default(),
             name: CURSOR_AGENT_PROVIDER_NAME.to_string(),
         };
 
@@ -640,6 +606,7 @@ printf '%s\n' '{"type":"result","result":"ok"}'
     fn session_naming_is_local() {
         let provider = CursorAgentProvider {
             command: PathBuf::from("cursor-agent"),
+            search_path: std::env::var_os("PATH").unwrap_or_default(),
             name: CURSOR_AGENT_PROVIDER_NAME.to_string(),
         };
 
@@ -651,6 +618,7 @@ printf '%s\n' '{"type":"result","result":"ok"}'
         let directory = tempfile::tempdir().unwrap();
         let provider = CursorAgentProvider {
             command: recording_cli(directory.path()),
+            search_path: std::env::var_os("PATH").unwrap_or_default(),
             name: CURSOR_AGENT_PROVIDER_NAME.to_string(),
         };
 

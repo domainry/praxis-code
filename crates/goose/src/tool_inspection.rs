@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use crate::config::GooseMode;
 use crate::conversation::message::{Message, ToolRequest};
 use crate::permission::permission_inspector::PermissionInspector;
-use crate::permission::permission_judge::PermissionCheckResult;
+use crate::permission::PermissionCheckResult;
 
 /// Result of inspecting a tool call
 #[derive(Debug, Clone)]
@@ -104,13 +104,19 @@ impl ToolInspectionManager {
                     );
                     all_results.extend(results);
                 }
-                Err(e) => {
-                    tracing::error!(
-                        inspector_name = inspector.name(),
-                        error = %e,
-                        "Tool inspector failed"
-                    );
-                    // Continue with other inspectors even if one fails
+                Err(_) => {
+                    tracing::error!(inspector_name = inspector.name(), "Tool inspector failed");
+                    all_results.extend(tool_requests.iter().map(|request| InspectionResult {
+                        tool_request_id: request.id.clone(),
+                        action: InspectionAction::RequireApproval(Some(
+                            "Security inspection was unavailable. Review the tool call before allowing it."
+                                .to_string(),
+                        )),
+                        reason: "Tool inspection was unavailable".to_string(),
+                        confidence: 0.0,
+                        inspector_name: inspector.name().to_string(),
+                        finding_id: None,
+                    }));
                 }
             }
         }
@@ -203,10 +209,7 @@ pub fn apply_inspection_results_to_permissions(
             security.event_type = "inspection_result",
             security.action = action_str,
             security.confidence = result.confidence,
-            security.finding_id = ?result.finding_id,
-            tool.request_id = %request_id,
             inspector.name = result.inspector_name,
-            inspector.reason = %result.reason,
             "inspection result applied"
         );
 
@@ -258,18 +261,6 @@ pub fn apply_inspection_results_to_permissions(
     }
 
     permission_result
-}
-
-pub fn get_security_finding_id_from_results(
-    tool_request_id: &str,
-    inspection_results: &[InspectionResult],
-) -> Option<String> {
-    inspection_results
-        .iter()
-        .find(|result| {
-            result.tool_request_id == tool_request_id && result.inspector_name == "security"
-        })
-        .and_then(|result| result.finding_id.clone())
 }
 
 #[cfg(test)]

@@ -114,9 +114,10 @@ endpoint. Replace the example URL and model metadata with the real values:
 ```
 
 Create the provider with `declarative::from_json`, or inspect definitions with
-`deserialize_provider_config`. `EnvKeyResolver` reads credentials from the
-environment; your application can supply another `KeyResolver` for its own
-credential store. `load_custom_providers` reads definitions from a directory.
+`deserialize_provider_config`. `MapKeyResolver` accepts an explicit value map;
+your application can supply another `KeyResolver` for its own credential store.
+The provider library never discovers ambient credentials itself.
+`load_custom_providers` reads definitions from a directory.
 Treat definitions as trusted configuration: they choose where requests and
 credentials go, and can include a credential-fetching command.
 

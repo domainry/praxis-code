@@ -53,7 +53,7 @@ impl HandleDispatchFrom<Client> for AcpConnectionHandler {
                                         let session_setup = connection
                                             .prepare_session_setup_by_id(&session_id)
                                             .await;
-                                        if let Err(error) = session_setup.and_then(|(session, totals, context_limit)| {
+                                        if session_setup.and_then(|(session, totals, context_limit)| {
                                             send_session_setup_notifications(
                                                 &cx_clone,
                                                 &session,
@@ -61,12 +61,8 @@ impl HandleDispatchFrom<Client> for AcpConnectionHandler {
                                                 context_limit,
                                                 connection.supports_goose_custom_notifications(),
                                             )
-                                        }) {
-                                            tracing::warn!(
-                                                session_id = %session_id,
-                                                error = ?error,
-                                                "Failed to send ACP session setup notifications"
-                                            );
+                                        }).is_err() {
+                                            tracing::warn!("Failed to send ACP session setup notifications");
                                         }
                                     }
                                 }
@@ -93,7 +89,7 @@ impl HandleDispatchFrom<Client> for AcpConnectionHandler {
                                         let session_setup = connection
                                             .prepare_session_setup_by_id(&session_id)
                                             .await;
-                                        if let Err(error) = session_setup.and_then(
+                                        if session_setup.and_then(
                                             |(session, totals, context_limit)| {
                                                 send_session_setup_notifications(
                                                     &cx_clone,
@@ -103,21 +99,13 @@ impl HandleDispatchFrom<Client> for AcpConnectionHandler {
                                                     connection.supports_goose_custom_notifications(),
                                                 )
                                             },
-                                        ) {
-                                            tracing::warn!(
-                                                session_id = %session_id,
-                                                error = ?error,
-                                                "Failed to send ACP session setup notifications"
-                                            );
+                                        ).is_err() {
+                                            tracing::warn!("Failed to send ACP session setup notifications");
                                         }
                                     }
                                 }
                                 Err(e) => {
-                                    tracing::error!(
-                                        session_id = %session_id,
-                                        error = ?e,
-                                        "ACP load_session failed"
-                                    );
+                                    tracing::error!("ACP load_session failed");
                                     responder.respond_with_error(e)?;
                                 }
                             }
@@ -198,8 +186,9 @@ impl HandleDispatchFrom<Client> for AcpConnectionHandler {
                                     }
                                 }
                                 other => {
+                                    let _ = other;
                                     responder.respond_with_error(
-                                        agent_client_protocol::Error::invalid_params().data(format!("Unsupported config option: {}", other))
+                                        agent_client_protocol::Error::invalid_params().data("Config option is unsupported")
                                     )?;
                                     return Ok(());
                                 }
@@ -208,12 +197,7 @@ impl HandleDispatchFrom<Client> for AcpConnectionHandler {
                             let (notification, config_options) = match connection.build_config_update(&session_id).await {
                                 Ok(update) => update,
                                 Err(e) => {
-                                    warn!(
-                                        session_id = %session_id.0,
-                                        config_id = %config_id,
-                                        error = ?e,
-                                        "failed to build config update after config change"
-                                    );
+                                    warn!("Failed to build config update after config change");
                                     responder.respond_with_error(e)?;
                                     return Ok(());
                                 }
@@ -276,22 +260,25 @@ impl HandleDispatchFrom<Client> for AcpConnectionHandler {
                                         )
                                         .await
                                         {
-                                            Ok(()) => match AssertUnwindSafe(
-                                                provider.fetch_recommended_models(
-                                                    crate::model_config::global_toolshim(),
-                                                ),
-                                            )
-                                            .catch_unwind()
-                                            .await
-                                            {
-                                                Ok(Ok(models)) => Ok(models),
-                                                Ok(Err(error)) => {
-                                                    Err(anyhow::anyhow!(error.to_string()))
+                                            Ok(()) => {
+                                                match crate::model_config::global_toolshim() {
+                                                    Ok(toolshim) => match AssertUnwindSafe(
+                                                        provider.fetch_recommended_models(toolshim),
+                                                    )
+                                                    .catch_unwind()
+                                                    .await
+                                                    {
+                                                        Ok(Ok(models)) => Ok(models),
+                                                        Ok(Err(_)) => Err(anyhow::anyhow!(
+                                                            "Provider inventory fetch failed"
+                                                        )),
+                                                        Err(_) => Err(anyhow::anyhow!(
+                                                            "provider inventory refresh task panicked"
+                                                        )),
+                                                    },
+                                                    Err(error) => Err(error),
                                                 }
-                                                Err(_) => Err(anyhow::anyhow!(
-                                                    "provider inventory refresh task panicked"
-                                                )),
-                                            },
+                                            }
                                             Err(error) => Err(error),
                                         }
                                     }
@@ -315,42 +302,24 @@ impl HandleDispatchFrom<Client> for AcpConnectionHandler {
                                                     let _ = cx_bg
                                                         .send_notification(fresh_notification);
                                                 }
-                                                Err(error) => warn!(
-                                                    provider = %refresh_provider_id,
-                                                    error = %error,
-                                                    "failed to build config update after provider inventory refresh"
-                                                ),
+                                                Err(_) => warn!("Failed to build config update after provider inventory refresh"),
                                             }
                                         }
-                                        Err(error) => warn!(
-                                            provider = %refresh_provider_id,
-                                            error = %error,
-                                            "failed to store refreshed provider inventory after config change"
-                                        ),
+                                        Err(_) => warn!("Failed to store refreshed provider inventory after config change"),
                                     },
-                                    Err(error) => {
-                                        let error_message = error.to_string();
+                                    Err(_) => {
                                         match connection_bg
                                             .provider_inventory
                                             .store_refresh_error_for_identity(
                                                 &refresh_identity,
-                                                error_message.clone(),
+                                                "provider inventory refresh failed",
                                             )
                                             .await
                                         {
                                             Ok(()) => refresh_guard.complete(),
-                                            Err(store_error) => warn!(
-                                                provider = %refresh_provider_id,
-                                                error = %store_error,
-                                                refresh_error = %error_message,
-                                                "failed to store provider inventory refresh error after config change"
-                                            ),
+                                            Err(_) => warn!("Failed to store provider inventory refresh error after config change"),
                                         }
-                                        warn!(
-                                            provider = %refresh_provider_id,
-                                            error = %error_message,
-                                            "provider inventory refresh failed after config change"
-                                        );
+                                        warn!("Provider inventory refresh failed after config change");
                                     }
                                 }
                                 });
@@ -449,7 +418,7 @@ impl HandleDispatchFrom<Client> for AcpConnectionHandler {
                                     responder.respond(response)?;
                                     let session_setup =
                                         connection.prepare_session_setup_by_id(&session_id).await;
-                                    if let Err(error) = session_setup.and_then(|(session, totals, context_limit)| {
+                                    if session_setup.and_then(|(session, totals, context_limit)| {
                                         send_session_setup_notifications(
                                             &cx_spawn,
                                             &session,
@@ -457,12 +426,8 @@ impl HandleDispatchFrom<Client> for AcpConnectionHandler {
                                             context_limit,
                                             connection.supports_goose_custom_notifications(),
                                         )
-                                    }) {
-                                        tracing::warn!(
-                                            session_id = %session_id,
-                                            error = ?error,
-                                            "Failed to send ACP forked session setup notifications"
-                                        );
+                                    }).is_err() {
+                                        tracing::warn!("Failed to send ACP forked session setup notifications");
                                     }
                                 }
                                 Err(error) => {
@@ -499,12 +464,12 @@ impl HandleDispatchFrom<Client> for AcpConnectionHandler {
                                 Ok(())
                             }
                             Dispatch::Response(result, router) => {
-                                debug!(method = %router.method(), id = %router.id(), ok = result.is_ok(), "routing response");
+                                debug!(ok = result.is_ok(), "Routing ACP response");
                                 router.route_with_result(result)?;
                                 Ok(())
                             }
-                            Dispatch::Notification(notif) => {
-                                debug!(method = %notif.method, "unhandled notification");
+                            Dispatch::Notification(_) => {
+                                debug!("Unhandled ACP notification");
                                 Ok(())
                             }
                         }

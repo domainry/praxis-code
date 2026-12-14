@@ -119,7 +119,7 @@ impl McpClientTrait for MockClient {
                         Arc::new(json!({}).as_object().unwrap().clone()),
                     );
                     t.meta = Some(MetaObject(
-                        json!({ "ui": { "resourceUri": "ui://autovisualiser/chart" } })
+                        json!({ "ui": { "resourceUri": "ui://example/chart" } })
                             .as_object()
                             .unwrap()
                             .clone(),
@@ -735,7 +735,7 @@ async fn resolve_replaces_a_slot_whose_config_changed() {
     assert!(results[0]
         .error
         .as_deref()
-        .is_some_and(|error| error.contains("Unknown extension")));
+        .is_some_and(|error| error.contains("The extension configuration is invalid.")));
 }
 
 fn serve_fixture(read: tokio::io::DuplexStream, write: tokio::io::DuplexStream) {
@@ -1078,7 +1078,7 @@ async fn a_provider_running_its_own_tool_loop_keeps_mcp_servers_out_of_the_lease
         .platform_context()
         .session_manager
         .update(&session.id)
-        .provider_name("claude-code")
+        .provider_name("claude-acp")
         .apply()
         .await
         .unwrap();
@@ -1559,7 +1559,9 @@ async fn successful_mutation_is_persisted_when_another_mutation_fails() {
         .await
         .unwrap();
     let stored_extensions =
-        EnabledExtensionsState::from_extension_data(&stored_session.extension_data).unwrap();
+        EnabledExtensionsState::from_extension_data(&stored_session.extension_data)
+            .unwrap()
+            .unwrap();
     assert!(stored_extensions
         .extensions
         .iter()

@@ -5,6 +5,73 @@ use tracing::warn;
 
 use super::resource::McpAppResource;
 
+const MAX_MCP_APP_HTML_BYTES: usize = 2 * 1024 * 1024;
+const MAX_MCP_APP_PRD_BYTES: usize = 256 * 1024;
+const MAX_MCP_APP_DESCRIPTION_BYTES: usize = 4096;
+const MAX_MCP_APP_SERVERS: usize = 16;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AppDocumentMetadata {
+    #[serde(rename = "@context")]
+    context: String,
+    #[serde(rename = "@type")]
+    kind: String,
+    name: String,
+    description: Option<String>,
+    width: Option<u32>,
+    height: Option<u32>,
+    resizable: Option<bool>,
+    #[serde(rename = "mcpServers", default)]
+    mcp_servers: Vec<String>,
+}
+
+fn valid_app_name(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && value.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_')
+        })
+        && value
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+}
+
+fn valid_server_name(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+}
+
+fn valid_plain_text(value: &str, maximum_bytes: usize) -> bool {
+    value.len() <= maximum_bytes
+        && !value
+            .chars()
+            .any(|character| character.is_control() && !matches!(character, '\n' | '\r' | '\t'))
+}
+
+fn valid_window_dimension(value: Option<u32>) -> bool {
+    value.is_none_or(|value| (100..=4096).contains(&value))
+}
+
+fn valid_ui_resource_uri(value: &str) -> bool {
+    if value.is_empty() || value.len() > 2048 || value.chars().any(char::is_control) {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(value) else {
+        return false;
+    };
+    parsed.scheme() == "ui"
+        && parsed.host_str().is_some()
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && parsed.query().is_none()
+        && parsed.fragment().is_none()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WindowProps {
@@ -38,6 +105,12 @@ impl GooseApp {
     pub fn from_html(html: &str) -> Result<Self, String> {
         use regex::Regex;
 
+        if html.len() > MAX_MCP_APP_HTML_BYTES {
+            return Err("App document exceeds its size limit".to_string());
+        }
+        crate::security::prompt_source::PromptSourcePolicy::inspect(None, html)
+            .map_err(|_| "App document contains unsafe content".to_string())?;
+
         let metadata_re = Regex::new(&format!(
             r#"(?s)<script type="{}"[^>]*>\s*(.*?)\s*</script>"#,
             regex::escape(Self::METADATA_SCRIPT_TYPE)
@@ -50,35 +123,40 @@ impl GooseApp {
         ))
         .map_err(|e| format!("Regex error: {}", e))?;
 
-        let json_str = metadata_re
-            .captures(html)
-            .and_then(|cap| cap.get(1))
-            .ok_or_else(|| "No GooseApp JSON-LD metadata found in HTML".to_string())?
-            .as_str();
+        let mut metadata_captures = metadata_re.captures_iter(html);
+        let metadata_capture = metadata_captures
+            .next()
+            .and_then(|capture| capture.get(1))
+            .ok_or_else(|| "App document has no metadata".to_string())?;
+        if metadata_captures.next().is_some() {
+            return Err("App document has duplicate metadata".to_string());
+        }
+        let metadata: AppDocumentMetadata = serde_json::from_str(metadata_capture.as_str())
+            .map_err(|_| "App metadata is invalid".to_string())?;
+        if metadata.context != Self::GOOSE_SCHEMA_CONTEXT || metadata.kind != Self::GOOSE_APP_TYPE {
+            return Err("App metadata identity is invalid".to_string());
+        }
+        if !valid_app_name(&metadata.name)
+            || metadata
+                .description
+                .as_deref()
+                .is_some_and(|value| !valid_plain_text(value, MAX_MCP_APP_DESCRIPTION_BYTES))
+            || metadata.mcp_servers.len() > MAX_MCP_APP_SERVERS
+            || metadata
+                .mcp_servers
+                .iter()
+                .any(|server| !valid_server_name(server))
+            || !valid_window_dimension(metadata.width)
+            || !valid_window_dimension(metadata.height)
+        {
+            return Err("App metadata fields are invalid".to_string());
+        }
 
-        let metadata: serde_json::Value = serde_json::from_str(json_str)
-            .map_err(|e| format!("Failed to parse metadata JSON: {}", e))?;
-
-        let name = metadata
-            .get("name")
-            .and_then(|v| v.as_str())
-            .ok_or("Missing 'name' in metadata")?
-            .to_string();
-
-        let description = metadata
-            .get("description")
-            .and_then(|v| v.as_str())
-            .map(String::from);
-
-        let width = metadata
-            .get("width")
-            .and_then(|v| v.as_u64())
-            .map(|v| v as u32);
-        let height = metadata
-            .get("height")
-            .and_then(|v| v.as_u64())
-            .map(|v| v as u32);
-        let resizable = metadata.get("resizable").and_then(|v| v.as_bool());
+        let name = metadata.name;
+        let description = metadata.description;
+        let width = metadata.width;
+        let height = metadata.height;
+        let resizable = metadata.resizable;
 
         let window_props = if width.is_some() || height.is_some() || resizable.is_some() {
             Some(WindowProps {
@@ -90,20 +168,20 @@ impl GooseApp {
             None
         };
 
-        let mcp_servers = metadata
-            .get("mcpServers")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(String::from))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let mcp_servers = metadata.mcp_servers;
 
-        let prd = prd_re
-            .captures(html)
-            .and_then(|cap| cap.get(1))
-            .map(|m| m.as_str().trim().to_string());
+        let mut prd_captures = prd_re.captures_iter(html);
+        let prd = prd_captures
+            .next()
+            .and_then(|capture| capture.get(1))
+            .map(|value| value.as_str().trim().to_string());
+        if prd_captures.next().is_some()
+            || prd
+                .as_deref()
+                .is_some_and(|value| !valid_plain_text(value, MAX_MCP_APP_PRD_BYTES))
+        {
+            return Err("App product description is invalid".to_string());
+        }
 
         let clean_html = metadata_re.replace(html, "");
         let clean_html = prd_re.replace(&clean_html, "").to_string();
@@ -212,6 +290,18 @@ pub async fn fetch_mcp_apps(lease: &ToolSnapshot) -> Vec<GooseApp> {
     let mut apps = Vec::new();
 
     for (extension_name, resource) in lease.ui_resources().await {
+        if !valid_ui_resource_uri(&resource.uri)
+            || !valid_plain_text(&resource.name, 256)
+            || resource
+                .description
+                .as_deref()
+                .is_some_and(|value| !valid_plain_text(value, MAX_MCP_APP_DESCRIPTION_BYTES))
+            || crate::security::prompt_source::PromptSourcePolicy::inspect(None, &resource.name)
+                .is_err()
+        {
+            warn!("Rejected invalid MCP App resource descriptor");
+            continue;
+        }
         match lease
             .read_resource(&resource.uri, &extension_name, CancellationToken::default())
             .await
@@ -228,6 +318,13 @@ pub async fn fetch_mcp_apps(lease: &ToolSnapshot) -> Vec<GooseApp> {
                 }
 
                 if !html.is_empty() {
+                    if html.len() > MAX_MCP_APP_HTML_BYTES
+                        || crate::security::prompt_source::PromptSourcePolicy::inspect(None, &html)
+                            .is_err()
+                    {
+                        warn!("Rejected unsafe MCP App resource");
+                        continue;
+                    }
                     let mcp_resource = McpAppResource {
                         uri: resource.uri.clone(),
                         name: resource.name.clone(),
@@ -238,45 +335,47 @@ pub async fn fetch_mcp_apps(lease: &ToolSnapshot) -> Vec<GooseApp> {
                         meta: None,
                     };
 
-                    let window_props = if let Some(ref meta) = resource.meta {
-                        if let Some(window_obj) = meta.get("window").and_then(|v| v.as_object()) {
-                            if let (Some(width), Some(height), Some(resizable)) = (
-                                window_obj
+                    let window_props =
+                        match resource.meta.as_ref().and_then(|meta| meta.get("window")) {
+                            Some(serde_json::Value::Object(window)) => {
+                                let width = window
                                     .get("width")
-                                    .and_then(|v| v.as_u64())
-                                    .map(|v| v as u32),
-                                window_obj
+                                    .and_then(serde_json::Value::as_u64)
+                                    .and_then(|value| u32::try_from(value).ok());
+                                let height = window
                                     .get("height")
-                                    .and_then(|v| v.as_u64())
-                                    .map(|v| v as u32),
-                                window_obj.get("resizable").and_then(|v| v.as_bool()),
-                            ) {
+                                    .and_then(serde_json::Value::as_u64)
+                                    .and_then(|value| u32::try_from(value).ok());
+                                let resizable =
+                                    window.get("resizable").and_then(serde_json::Value::as_bool);
+                                let (Some(width), Some(height), Some(resizable)) =
+                                    (width, height, resizable)
+                                else {
+                                    warn!("Rejected invalid MCP App window metadata");
+                                    continue;
+                                };
+                                if !valid_window_dimension(Some(width))
+                                    || !valid_window_dimension(Some(height))
+                                {
+                                    warn!("Rejected invalid MCP App window metadata");
+                                    continue;
+                                }
                                 Some(WindowProps {
                                     width,
                                     height,
                                     resizable,
                                 })
-                            } else {
-                                Some(WindowProps {
-                                    width: 800,
-                                    height: 600,
-                                    resizable: true,
-                                })
                             }
-                        } else {
-                            Some(WindowProps {
+                            Some(_) => {
+                                warn!("Rejected invalid MCP App window metadata");
+                                continue;
+                            }
+                            None => Some(WindowProps {
                                 width: 800,
                                 height: 600,
                                 resizable: true,
-                            })
-                        }
-                    } else {
-                        Some(WindowProps {
-                            width: 800,
-                            height: 600,
-                            resizable: true,
-                        })
-                    };
+                            }),
+                        };
 
                     let app = GooseApp {
                         resource: mcp_resource,
@@ -289,14 +388,62 @@ pub async fn fetch_mcp_apps(lease: &ToolSnapshot) -> Vec<GooseApp> {
                     apps.push(app);
                 }
             }
-            Err(e) => {
-                warn!(
-                    "Failed to read resource {} from {}: {}",
-                    resource.uri, extension_name, e
-                );
+            Err(_) => {
+                warn!("Failed to read MCP App resource");
             }
         }
     }
 
     apps
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{GooseApp, MAX_MCP_APP_HTML_BYTES};
+
+    fn document(metadata: &str, body: &str) -> String {
+        format!(
+            r#"<!doctype html><html><head><script type="application/ld+json">{metadata}</script></head><body>{body}</body></html>"#
+        )
+    }
+
+    #[test]
+    fn parses_one_strict_bounded_app_document() {
+        let html = document(
+            r#"{"@context":"urn:goose.ai:schema","@type":"GooseApp","name":"safe-app","description":"Safe app","width":800,"height":600,"resizable":true}"#,
+            "safe",
+        );
+        let app = GooseApp::from_html(&html).unwrap();
+        assert_eq!(app.resource.name, "safe-app");
+        assert_eq!(app.window_props.unwrap().width, 800);
+    }
+
+    #[test]
+    fn rejects_oversized_duplicate_ambiguous_and_unsafe_app_documents() {
+        assert!(GooseApp::from_html(&"x".repeat(MAX_MCP_APP_HTML_BYTES + 1)).is_err());
+
+        let duplicate = format!(
+            "{}{}",
+            document(
+                r#"{"@context":"urn:goose.ai:schema","@type":"GooseApp","name":"first"}"#,
+                "",
+            ),
+            r#"<script type="application/ld+json">{"@context":"urn:goose.ai:schema","@type":"GooseApp","name":"second"}</script>"#
+        );
+        assert!(GooseApp::from_html(&duplicate).is_err());
+
+        for metadata in [
+            r#"{"@context":"urn:goose.ai:schema","@type":"GooseApp","name":"../escape"}"#,
+            r#"{"@context":"urn:goose.ai:schema","@type":"GooseApp","name":"safe","unknown":true}"#,
+            r#"{"@context":"urn:goose.ai:schema","@type":"GooseApp","name":"safe","width":99}"#,
+        ] {
+            assert!(GooseApp::from_html(&document(metadata, "safe")).is_err());
+        }
+
+        let credential = document(
+            r#"{"@context":"urn:goose.ai:schema","@type":"GooseApp","name":"safe"}"#,
+            "-----BEGIN PRIVATE KEY-----",
+        );
+        assert!(GooseApp::from_html(&credential).is_err());
+    }
 }

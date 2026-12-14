@@ -29,7 +29,10 @@ use crate::providers::base::ProviderDef;
 use crate::providers::oauth_device_flow::{
     run_device_flow, DeviceFlowConfig, DeviceFlowTokens, RequestEncoding,
 };
-use crate::providers::private_file::write_private_file;
+use crate::providers::oauth_transport::{
+    client_for_endpoints, parse_bounded_json, validate_oauth_credential,
+};
+use crate::providers::private_file::{read_private_credential_file, write_private_file};
 
 pub const MUSE_CODE_PROVIDER_NAME: &str = "muse_code";
 pub const MUSE_CODE_API_HOST: &str = "https://api.meta.ai";
@@ -67,7 +70,10 @@ pub struct MuseCodeProvider {
     auth: Arc<MuseCodeAuth>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+const TOKEN_CACHE_VERSION: u32 = 1;
+
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 struct MuseToken {
     access_token: String,
     #[serde(default)]
@@ -77,14 +83,64 @@ struct MuseToken {
     expires_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Deserialize)]
+impl std::fmt::Debug for MuseToken {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("MuseToken")
+            .field("access_token", &"[REDACTED]")
+            .field("refresh_token", &"[REDACTED]")
+            .field("api_key", &"[REDACTED]")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+fn validate_muse_token(token: &MuseToken) -> Result<()> {
+    anyhow::ensure!(
+        !token.access_token.is_empty() || !token.api_key.is_empty(),
+        "Muse credential is invalid"
+    );
+    for credential in [&token.access_token, &token.refresh_token, &token.api_key] {
+        if !credential.is_empty() {
+            validate_oauth_credential(credential)?;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredMuseToken {
+    version: u32,
+    token: MuseToken,
+}
+
+#[derive(Deserialize)]
 struct MintedKey {
     api_key: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+impl std::fmt::Debug for MintedKey {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("MintedKey")
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
+#[derive(Clone)]
 pub(crate) struct TokenCache {
     path: PathBuf,
+}
+
+impl std::fmt::Debug for TokenCache {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("TokenCache")
+            .field("path", &"[REDACTED]")
+            .finish()
+    }
 }
 
 struct MuseCodeAuth {
@@ -117,11 +173,11 @@ fn minted_key_expiry() -> DateTime<Utc> {
     Utc::now() + Duration::seconds(API_KEY_LIFETIME_SECS)
 }
 
-fn mint_error(status: reqwest::StatusCode, body: &str) -> ProviderError {
-    let details = format!("key mint failed ({status}): {body}");
+fn mint_error(status: reqwest::StatusCode) -> ProviderError {
+    let details = format!("key mint failed ({status})");
     if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
         return ProviderError::Authentication(format!(
-            "Meta session expired ({status}). Sign in to Muse Code again. {body}"
+            "Meta session expired ({status}). Sign in to Muse Code again."
         ));
     }
     if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
@@ -141,33 +197,41 @@ fn join_url(host: &str, path: &str) -> String {
 }
 
 pub(crate) fn has_configured_token() -> bool {
-    TokenCache::new().has_token() || muse_cli_token().is_some()
+    TokenCache::new().has_token() || matches!(muse_cli_token(), Ok(Some(_)))
 }
 
-fn muse_cli_auth_path() -> PathBuf {
-    if let Ok(path) = std::env::var("MUSE_AUTH_PATH") {
-        if !path.is_empty() {
-            return PathBuf::from(path);
+fn muse_cli_auth_path() -> Result<PathBuf> {
+    if let Some(path) =
+        crate::config::Config::global().get_optional_param::<String>("MUSE_AUTH_PATH")?
+    {
+        if !path.trim().is_empty() {
+            return Ok(PathBuf::from(path));
         }
     }
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
         if !xdg.is_empty() {
-            return PathBuf::from(xdg).join("muse/auth.json");
+            return Ok(PathBuf::from(xdg).join("muse/auth.json"));
         }
     }
-    PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".to_string()))
-        .join(".config/muse/auth.json")
+    dirs::home_dir()
+        .map(|home| home.join(".config/muse/auth.json"))
+        .ok_or_else(|| anyhow::anyhow!("Muse CLI credential path is unavailable"))
 }
 
-fn muse_cli_keychain_token() -> Option<MuseToken> {
+fn muse_cli_keychain_token() -> Result<Option<MuseToken>> {
     #[cfg(feature = "system-keyring")]
     {
-        if std::env::var("MUSE_AUTH_PATH").is_ok() || std::env::var("GOOSE_DISABLE_KEYRING").is_ok()
-        {
-            return None;
+        let custom_auth_path =
+            crate::config::Config::global().get_optional_param::<String>("MUSE_AUTH_PATH")?;
+        let keyring_disabled = crate::config::Config::global()
+            .get_optional_param::<bool>("GOOSE_DISABLE_KEYRING")?
+            .unwrap_or(false);
+        if custom_auth_path.is_some() || keyring_disabled {
+            return Ok(None);
         }
 
         #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
         struct Stored {
             #[serde(default)]
             api_key: String,
@@ -175,29 +239,33 @@ fn muse_cli_keychain_token() -> Option<MuseToken> {
             access_token: String,
         }
 
-        let entry = keyring::Entry::new("ai.meta.dev.credentials", "meta").ok()?;
-        let raw = entry.get_password().ok()?;
-        let stored: Stored = serde_json::from_str(&raw).ok()?;
+        let entry = keyring::Entry::new("ai.meta.dev.credentials", "meta")?;
+        let raw = match entry.get_password() {
+            Ok(raw) => raw,
+            Err(keyring::Error::NoEntry) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let stored: Stored = serde_json::from_str(&raw)?;
         if stored.api_key.is_empty() {
-            return None;
+            return Ok(None);
         }
-        Some(MuseToken {
+        Ok(Some(MuseToken {
             access_token: stored.access_token,
             refresh_token: String::new(),
             api_key: stored.api_key,
             expires_at: minted_key_expiry(),
-        })
+        }))
     }
 
     #[cfg(not(feature = "system-keyring"))]
     {
-        None
+        Ok(None)
     }
 }
 
-fn muse_cli_token() -> Option<MuseToken> {
-    if let Some(token) = muse_cli_keychain_token() {
-        return Some(token);
+fn muse_cli_token() -> Result<Option<MuseToken>> {
+    if let Some(token) = muse_cli_keychain_token()? {
+        return Ok(Some(token));
     }
 
     #[derive(Deserialize)]
@@ -218,28 +286,37 @@ fn muse_cli_token() -> Option<MuseToken> {
         expires_at: Option<f64>,
     }
 
-    let raw = std::fs::read_to_string(muse_cli_auth_path()).ok()?;
-    let parsed: AuthFile = serde_json::from_str(&raw).ok()?;
+    let path = muse_cli_auth_path()?;
+    let raw = match read_private_credential_file(&path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(anyhow::anyhow!("Muse CLI credentials could not be loaded")),
+    };
+    let parsed: AuthFile = serde_json::from_str(&raw)?;
     if parsed.providers.meta.mechanism != "oauth" {
-        return None;
+        return Ok(None);
     }
     let api_key = parsed.providers.meta.api_key;
     let access_token = parsed.providers.meta.access_token;
     if api_key.is_empty() && access_token.is_empty() {
-        return None;
+        return Ok(None);
     }
-    let expires_at = parsed
-        .providers
-        .meta
-        .expires_at
-        .and_then(|ts| DateTime::from_timestamp(ts as i64, 0))
-        .unwrap_or_else(minted_key_expiry);
-    Some(MuseToken {
+    let expires_at = match parsed.providers.meta.expires_at {
+        Some(timestamp) if timestamp.is_finite() => {
+            DateTime::from_timestamp(timestamp as i64, 0)
+                .ok_or_else(|| anyhow::anyhow!("Muse CLI credential expiry is invalid"))?
+        }
+        Some(_) => return Err(anyhow::anyhow!("Muse CLI credential expiry is invalid")),
+        None => minted_key_expiry(),
+    };
+    let token = MuseToken {
         access_token,
         refresh_token: String::new(),
         api_key,
         expires_at,
-    })
+    };
+    validate_muse_token(&token)?;
+    Ok(Some(token))
 }
 
 impl TokenCache {
@@ -249,30 +326,37 @@ impl TokenCache {
         }
     }
 
-    fn load(&self) -> Option<MuseToken> {
-        let raw = std::fs::read_to_string(&self.path).ok()?;
-        match serde_json::from_str(&raw) {
-            Ok(token) => Some(token),
-            Err(e) => {
-                tracing::warn!(
-                    "muse_code token cache at {:?} is corrupted ({}); ignoring",
-                    self.path,
-                    e
-                );
-                None
-            }
-        }
+    fn load(&self) -> Result<Option<MuseToken>> {
+        let raw = match read_private_credential_file(&self.path) {
+            Ok(raw) => raw,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(anyhow::anyhow!("Muse token cache could not be loaded")),
+        };
+        let stored: StoredMuseToken = serde_json::from_str(&raw)?;
+        anyhow::ensure!(
+            stored.version == TOKEN_CACHE_VERSION,
+            "unsupported Muse Code token cache version"
+        );
+        validate_muse_token(&stored.token)?;
+        Ok(Some(stored.token))
     }
 
     pub(crate) fn has_token(&self) -> bool {
-        self.load().is_some()
+        self.load().map(|token| token.is_some()).unwrap_or(true)
     }
 
     fn save(&self, token: &MuseToken) -> Result<()> {
+        validate_muse_token(token)?;
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        write_private_file(&self.path, &serde_json::to_string(token)?)?;
+        write_private_file(
+            &self.path,
+            &serde_json::to_string(&StoredMuseToken {
+                version: TOKEN_CACHE_VERSION,
+                token: token.clone(),
+            })?,
+        )?;
         Ok(())
     }
 
@@ -336,11 +420,10 @@ impl MuseCodeAuth {
             .send()
             .await?;
         let status = response.status();
-        let bytes = response.bytes().await?;
         if !status.is_success() {
-            return Err(mint_error(status, &String::from_utf8_lossy(&bytes)).into());
+            return Err(mint_error(status).into());
         }
-        let minted: MintedKey = serde_json::from_slice(&bytes)?;
+        let (_, minted) = parse_bounded_json::<MintedKey>(response).await?;
         minted
             .api_key
             .filter(|key| !key.is_empty())
@@ -371,7 +454,11 @@ impl MuseCodeAuth {
 
     async fn get_valid_token(&self) -> Result<MuseToken, ProviderError> {
         let generation = MUSE_TOKEN_GENERATION.load(Ordering::SeqCst);
-        if let Some(token) = self.cache.load() {
+        if let Some(token) = self.cache.load().map_err(|_| {
+            ProviderError::Authentication(
+                "Muse Code credential cache could not be loaded".to_string(),
+            )
+        })? {
             match self.use_or_refresh(token, generation).await {
                 Ok(token) => return self.ensure_api_key(token, generation).await,
                 Err(ProviderError::NotConfigured) => {}
@@ -379,7 +466,9 @@ impl MuseCodeAuth {
             }
         }
 
-        if let Some(token) = muse_cli_token() {
+        if let Some(token) = muse_cli_token().map_err(|_| {
+            ProviderError::Authentication("Muse CLI credential could not be loaded".to_string())
+        })? {
             if token.expires_at > Utc::now() {
                 return self.ensure_api_key(token, generation).await;
             }
@@ -452,7 +541,11 @@ impl MuseCodeAuth {
                 "Muse Code credential was removed during authentication".to_string(),
             ));
         }
-        if let Some(reloaded) = self.cache.load() {
+        if let Some(reloaded) = self.cache.load().map_err(|_| {
+            ProviderError::Authentication(
+                "Muse Code credential cache could not be loaded".to_string(),
+            )
+        })? {
             if reloaded != token
                 && !reloaded.api_key.is_empty()
                 && reloaded.expires_at - Utc::now() > Duration::seconds(REFRESH_THRESHOLD_SECS)
@@ -507,19 +600,15 @@ impl MuseCodeProvider {
 
 async fn from_env(tls_config: Option<TlsConfig>) -> Result<MuseCodeProvider> {
     let config = Config::global();
-    let host: String = config
-        .get_param("MUSE_CODE_HOST")
-        .unwrap_or_else(|_| MUSE_CODE_API_HOST.to_string());
-    let auth_host: String = config
-        .get_param("MUSE_CODE_AUTH_HOST")
-        .unwrap_or_else(|_| MUSE_CODE_AUTH_HOST.to_string());
-    let client_id: String = config
-        .get_param("MUSE_CODE_CLIENT_ID")
-        .unwrap_or_else(|_| MUSE_CODE_CLIENT_ID.to_string());
+    let host: String = config.get_param_or("MUSE_CODE_HOST", MUSE_CODE_API_HOST.to_string())?;
+    let auth_host: String =
+        config.get_param_or("MUSE_CODE_AUTH_HOST", MUSE_CODE_AUTH_HOST.to_string())?;
+    let client_id: String =
+        config.get_param_or("MUSE_CODE_CLIENT_ID", MUSE_CODE_CLIENT_ID.to_string())?;
 
     let auth = Arc::new(MuseCodeAuth {
         cache: TokenCache::new(),
-        client: ApiClient::http_client(tls_config.as_ref())?,
+        client: client_for_endpoints(&[&auth_host, &host], tls_config.as_ref())?,
         api_host: host.clone(),
         auth_host,
         client_id,
@@ -643,7 +732,7 @@ impl Provider for MuseCodeProvider {
             .auth
             .device_flow_login()
             .await
-            .map_err(|e| ProviderError::Authentication(format!("OAuth flow failed: {e}")))?;
+            .map_err(|_| ProviderError::Authentication("OAuth flow failed".to_string()))?;
         self.auth.save_unless_cleaned(&token, generation).await
     }
 }
@@ -659,10 +748,47 @@ mod tests {
     fn fresh_token(access: &str) -> MuseToken {
         MuseToken {
             access_token: access.to_string(),
-            refresh_token: "refresh".to_string(),
+            refresh_token: "refresh-secret".to_string(),
             api_key: access.to_string(),
             expires_at: Utc::now() + Duration::hours(1),
         }
+    }
+
+    #[test]
+    fn token_debug_redacts_credentials() {
+        let debug = format!("{:?}", fresh_token("access-secret"));
+        assert!(!debug.contains("access-secret"));
+        assert!(!debug.contains("refresh-secret"));
+    }
+
+    #[test]
+    fn minted_key_debug_redacts_api_key() {
+        let debug = format!(
+            "{:?}",
+            MintedKey {
+                api_key: Some("minted-api-key-secret".to_string()),
+            }
+        );
+
+        assert!(!debug.contains("minted-api-key-secret"));
+        assert!(debug.contains("[REDACTED]"));
+    }
+
+    #[tokio::test]
+    async fn corrupt_cache_is_not_replaced_by_cli_credentials() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache_path = directory.path().join("token.json");
+        write_private_file(&cache_path, "{}").unwrap();
+        let auth = MuseCodeAuth {
+            cache: TokenCache { path: cache_path },
+            client: reqwest::Client::new(),
+            api_host: MUSE_CODE_API_HOST.to_string(),
+            auth_host: MUSE_CODE_AUTH_HOST.to_string(),
+            client_id: MUSE_CODE_CLIENT_ID.to_string(),
+        };
+
+        let error = auth.get_valid_token().await.unwrap_err();
+        assert!(matches!(error, ProviderError::Authentication(_)));
     }
 
     #[test]
@@ -785,8 +911,15 @@ mod tests {
             ("XDG_CONFIG_HOME", None::<&str>),
         ]);
         let temp_dir = tempfile::tempdir().expect("tempdir should be created");
-        std::env::set_var("GOOSE_PATH_ROOT", temp_dir.path());
+        std::env::set_var(
+            "GOOSE_PATH_ROOT",
+            temp_dir
+                .path()
+                .canonicalize()
+                .expect("tempdir should canonicalize"),
+        );
         std::env::set_var("MUSE_CODE_HOST", server.uri());
+        std::env::set_var("MUSE_CODE_AUTH_HOST", server.uri());
         TokenCache::new()
             .save(&fresh_token("test-key"))
             .expect("token should save");
@@ -822,8 +955,15 @@ mod tests {
             ("XDG_CONFIG_HOME", None::<&str>),
         ]);
         let temp_dir = tempfile::tempdir().expect("tempdir should be created");
-        std::env::set_var("GOOSE_PATH_ROOT", temp_dir.path());
+        std::env::set_var(
+            "GOOSE_PATH_ROOT",
+            temp_dir
+                .path()
+                .canonicalize()
+                .expect("tempdir should canonicalize"),
+        );
         std::env::set_var("MUSE_CODE_HOST", server.uri());
+        std::env::set_var("MUSE_CODE_AUTH_HOST", server.uri());
         std::env::set_var(
             "MUSE_AUTH_PATH",
             temp_dir
@@ -882,7 +1022,13 @@ mod tests {
             ("XDG_CONFIG_HOME", None::<&str>),
         ]);
         let temp_dir = tempfile::tempdir().expect("tempdir should be created");
-        std::env::set_var("GOOSE_PATH_ROOT", temp_dir.path());
+        std::env::set_var(
+            "GOOSE_PATH_ROOT",
+            temp_dir
+                .path()
+                .canonicalize()
+                .expect("tempdir should canonicalize"),
+        );
         std::env::set_var("MUSE_CODE_HOST", server.uri());
         std::env::set_var("MUSE_CODE_AUTH_HOST", server.uri());
         std::env::set_var(
@@ -904,7 +1050,10 @@ mod tests {
             .await
             .expect("device flow should complete");
 
-        let stored = TokenCache::new().load().expect("token should be cached");
+        let stored = TokenCache::new()
+            .load()
+            .expect("token cache should be readable")
+            .expect("token should be cached");
         assert_eq!(stored.access_token, "muse-access");
         assert!(
             stored.refresh_token.is_empty(),
@@ -935,7 +1084,13 @@ mod tests {
             ("XDG_CONFIG_HOME", None::<&str>),
         ]);
         let temp_dir = tempfile::tempdir().expect("tempdir should be created");
-        std::env::set_var("GOOSE_PATH_ROOT", temp_dir.path());
+        std::env::set_var(
+            "GOOSE_PATH_ROOT",
+            temp_dir
+                .path()
+                .canonicalize()
+                .expect("tempdir should canonicalize"),
+        );
         std::env::set_var("MUSE_CODE_HOST", server.uri());
         std::env::set_var("MUSE_CODE_AUTH_HOST", server.uri());
         std::env::set_var(
@@ -958,6 +1113,7 @@ mod tests {
 
         let stored = TokenCache::new()
             .load()
+            .expect("token cache should be readable")
             .expect("previous token should remain");
         assert_eq!(stored.access_token, "old-access");
     }
@@ -982,9 +1138,9 @@ mod tests {
         ]);
         let temp_dir = tempfile::tempdir().expect("tempdir should be created");
         let cli_path = temp_dir.path().join("muse-auth.json");
-        std::fs::write(
+        write_private_file(
             &cli_path,
-            serde_json::to_string(&json!({
+            &serde_json::to_string(&json!({
                 "providers": {
                     "meta": {
                         "mechanism": "oauth",
@@ -997,8 +1153,15 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        std::env::set_var("GOOSE_PATH_ROOT", temp_dir.path());
+        std::env::set_var(
+            "GOOSE_PATH_ROOT",
+            temp_dir
+                .path()
+                .canonicalize()
+                .expect("tempdir should canonicalize"),
+        );
         std::env::set_var("MUSE_CODE_HOST", server.uri());
+        std::env::set_var("MUSE_CODE_AUTH_HOST", server.uri());
         std::env::set_var("MUSE_AUTH_PATH", cli_path);
 
         let provider = MuseCodeProviderDef::from_env(Vec::new(), None)
@@ -1046,8 +1209,15 @@ mod tests {
             ("XDG_CONFIG_HOME", None::<&str>),
         ]);
         let temp_dir = tempfile::tempdir().expect("tempdir should be created");
-        std::env::set_var("GOOSE_PATH_ROOT", temp_dir.path());
+        std::env::set_var(
+            "GOOSE_PATH_ROOT",
+            temp_dir
+                .path()
+                .canonicalize()
+                .expect("tempdir should canonicalize"),
+        );
         std::env::set_var("MUSE_CODE_HOST", server.uri());
+        std::env::set_var("MUSE_CODE_AUTH_HOST", server.uri());
         std::env::set_var(
             "MUSE_AUTH_PATH",
             temp_dir
@@ -1075,6 +1245,7 @@ mod tests {
 
         let stored = TokenCache::new()
             .load()
+            .expect("token cache should be readable")
             .expect("renewed token should be cached");
         assert_eq!(stored.api_key, "LLM-renewed");
         assert_eq!(stored.access_token, "identity-token");
@@ -1104,8 +1275,15 @@ mod tests {
             ("XDG_CONFIG_HOME", None::<&str>),
         ]);
         let temp_dir = tempfile::tempdir().expect("tempdir should be created");
-        std::env::set_var("GOOSE_PATH_ROOT", temp_dir.path());
+        std::env::set_var(
+            "GOOSE_PATH_ROOT",
+            temp_dir
+                .path()
+                .canonicalize()
+                .expect("tempdir should canonicalize"),
+        );
         std::env::set_var("MUSE_CODE_HOST", server.uri());
+        std::env::set_var("MUSE_CODE_AUTH_HOST", server.uri());
         std::env::set_var(
             "MUSE_AUTH_PATH",
             temp_dir
@@ -1128,7 +1306,7 @@ mod tests {
             .expect("provider should build");
         let err = provider.fetch_supported_models().await.unwrap_err();
         assert!(matches!(err, ProviderError::Authentication(_)));
-        assert!(TokenCache::new().load().is_none());
+        assert!(TokenCache::new().load().unwrap().is_none());
         assert!(server.received_requests().await.unwrap().is_empty());
     }
 
@@ -1176,7 +1354,13 @@ mod tests {
             ("XDG_CONFIG_HOME", None::<&str>),
         ]);
         let temp_dir = tempfile::tempdir().expect("tempdir should be created");
-        std::env::set_var("GOOSE_PATH_ROOT", temp_dir.path());
+        std::env::set_var(
+            "GOOSE_PATH_ROOT",
+            temp_dir
+                .path()
+                .canonicalize()
+                .expect("tempdir should canonicalize"),
+        );
         std::env::set_var("MUSE_CODE_HOST", server.uri());
         std::env::set_var("MUSE_CODE_AUTH_HOST", server.uri());
         std::env::set_var(
@@ -1208,7 +1392,7 @@ mod tests {
             .expect_err("in-flight sign-in should not undo disconnect");
         assert!(matches!(err, ProviderError::Authentication(_)));
         assert!(
-            TokenCache::new().load().is_none(),
+            TokenCache::new().load().unwrap().is_none(),
             "disconnect during sign-in must not be overwritten"
         );
     }

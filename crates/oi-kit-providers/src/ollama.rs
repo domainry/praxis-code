@@ -8,6 +8,7 @@ use crate::conversation::message::Message;
 use crate::declarative::{DeclarativeProviderConfig, KeyResolver};
 use crate::errors::ProviderError;
 use crate::formats::ollama::{create_request, response_to_streaming_message_ollama};
+use crate::http_status::read_json_response;
 use crate::images::ImageFormat;
 use crate::model::ModelConfig;
 use crate::request_log::{start_log, LoggerHandleExt, RequestLogHandle};
@@ -265,7 +266,7 @@ impl OllamaProvider {
         if !response.status().is_success() {
             return None;
         }
-        response.json().await.ok()
+        read_json_response(response).await.ok()
     }
 
     fn parse_capabilities(json: &Value) -> Option<OllamaCapabilities> {
@@ -311,17 +312,11 @@ pub async fn fetch_ollama_model_names(
         ));
     }
 
-    if !response.status().is_success() {
-        return Err(ProviderError::RequestFailed(format!(
-            "Failed to fetch models: HTTP {}",
-            response.status()
-        )));
-    }
-
-    let json: Value = response
-        .json()
+    let json: Value = read_json_response(handle_status(response).await?)
         .await
-        .map_err(|e| ProviderError::RequestFailed(format!("Failed to parse response: {}", e)))?;
+        .map_err(|_| {
+            ProviderError::RequestFailed("Ollama models response is invalid".to_string())
+        })?;
 
     let Some(models) = json.get("models").and_then(|m| m.as_array()) else {
         return Ok(None);
@@ -428,7 +423,11 @@ pub fn from_declarative_config(
         None
     } else {
         match key_resolver.resolve_key(config.api_key_env.as_str()) {
-            Ok(key) => Some(key),
+            Ok(key) if !key.trim().is_empty() => Some(key),
+            Ok(_) if config.requires_auth => {
+                anyhow::bail!("required key {} was empty", config.api_key_env);
+            }
+            Ok(_) => None,
             Err(err) => {
                 if config.requires_auth {
                     anyhow::bail!("missing required key {}: {}", config.api_key_env, err);
@@ -551,8 +550,8 @@ impl Provider for OllamaProvider {
                 handle_status(resp).await
             })
             .await
-            .inspect_err(|e| {
-                let _ = log.error(e);
+            .inspect_err(|_| {
+                let _ = log.request_failed();
             })?;
         stream_ollama(response, self.options.chunk_timeout_secs, log)
     }
@@ -744,7 +743,7 @@ mod tests {
                 vec![ModelInfo::new("static-model").with_context_limit(4096)],
             ),
             None,
-            crate::declarative::EnvKeyResolver,
+            crate::declarative::MapKeyResolver::default(),
         )
         .unwrap()
         .build();
@@ -765,7 +764,7 @@ mod tests {
         let provider = from_declarative_config(
             ollama_config(Some(false), vec![declared]),
             None,
-            crate::declarative::EnvKeyResolver,
+            crate::declarative::MapKeyResolver::default(),
         )
         .unwrap()
         .build();
@@ -783,7 +782,7 @@ mod tests {
         let err = from_declarative_config(
             ollama_config(Some(false), vec![]),
             None,
-            crate::declarative::EnvKeyResolver,
+            crate::declarative::MapKeyResolver::default(),
         )
         .err()
         .expect("expected static models validation error");
@@ -810,7 +809,7 @@ mod tests {
                 &server.uri(),
             ),
             None,
-            crate::declarative::EnvKeyResolver,
+            crate::declarative::MapKeyResolver::default(),
         )
         .unwrap()
         .build();
@@ -855,7 +854,7 @@ mod tests {
         from_declarative_config(
             ollama_config_with_base_url(None, vec![], &server.uri()),
             None,
-            crate::declarative::EnvKeyResolver,
+            crate::declarative::MapKeyResolver::default(),
         )
         .unwrap()
         .build()

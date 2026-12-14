@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 /// Virtual check name prefix for `REVIEW.md`-derived checks. Findings emitted
 /// by these checks should be attributed to the originating `REVIEW.md`.
 pub const REVIEW_MD_CHECK_PREFIX: &str = "repo-rules";
+const MAX_CHECK_SOURCE_BYTES: usize = 128 * 1024;
 
 /// Parsed YAML frontmatter for a check file.
 #[derive(Debug, Deserialize, Default)]
@@ -73,8 +74,14 @@ impl Check {
         let file_name = path
             .file_name()
             .ok_or_else(|| anyhow!("check {}: invalid filename", path.display()))?;
-        let content = crate::skills::read_source_file(parent, Path::new(file_name))
-            .with_context(|| format!("read check file: {}", path.display()))?;
+        let content = crate::skills::read_source_file_with_limit(
+            parent,
+            Path::new(file_name),
+            MAX_CHECK_SOURCE_BYTES,
+        )
+        .with_context(|| format!("read check file: {}", path.display()))?;
+        crate::security::prompt_source::PromptSourcePolicy::inspect(Some(path), &content)
+            .map_err(|_| anyhow!("check source is unsafe for model context"))?;
         Self::parse(&content, path)
     }
 
@@ -246,19 +253,49 @@ fn synthesize_review_md_check(scope_dir: &str, path: &Path, body: &str) -> Check
     }
 }
 
-fn read_review_md(path: &Path, canonical_repo_root: &Path) -> Result<Option<String>> {
-    let canonical_path = match path.canonicalize() {
-        Ok(path) => path,
+fn is_review_boundary_error(error: &std::io::Error) -> bool {
+    if matches!(
+        error.kind(),
+        std::io::ErrorKind::InvalidInput
+            | std::io::ErrorKind::PermissionDenied
+            | std::io::ErrorKind::NotADirectory
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    if error.raw_os_error() == Some(libc::ELOOP) {
+        return true;
+    }
+    false
+}
+
+fn read_review_md(
+    path: &Path,
+    repo_root: &Path,
+    canonical_repo_root: &Path,
+) -> Result<Option<String>> {
+    let relative = match path.strip_prefix(repo_root) {
+        Ok(relative) => relative,
         Err(_) => return Ok(None),
     };
-
-    if !canonical_path.starts_with(canonical_repo_root) || !canonical_path.is_file() {
+    let content = match crate::skills::read_source_file_with_limit(
+        canonical_repo_root,
+        relative,
+        MAX_CHECK_SOURCE_BYTES,
+    ) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if is_review_boundary_error(&error) => return Ok(None),
+        Err(error) => {
+            return Err(error).with_context(|| format!("read REVIEW.md {}", path.display()))
+        }
+    };
+    if crate::security::prompt_source::PromptSourcePolicy::inspect(Some(relative), &content)
+        .is_err()
+    {
         return Ok(None);
     }
-
-    fs::read_to_string(&canonical_path)
-        .map(Some)
-        .with_context(|| format!("read REVIEW.md {}", path.display()))
+    Ok(Some(content))
 }
 
 /// Locations searched for global checks, in priority order.
@@ -347,13 +384,13 @@ pub fn discover_with_globals(
     }
 
     let root_review = repo_root.join(".agents").join("REVIEW.md");
-    if let Some(body) = read_review_md(&root_review, &canonical_repo_root)? {
+    if let Some(body) = read_review_md(&root_review, repo_root, &canonical_repo_root)? {
         let check = synthesize_review_md_check("", &root_review, &body);
         record(check, scope_priority(""));
     }
     for scope in &scope_dirs {
         let path = repo_root.join(scope).join(".agents").join("REVIEW.md");
-        if let Some(body) = read_review_md(&path, &canonical_repo_root)? {
+        if let Some(body) = read_review_md(&path, repo_root, &canonical_repo_root)? {
             let check = synthesize_review_md_check(scope, &path, &body);
             let p = scope_priority(scope);
             record(check, p);
@@ -420,9 +457,7 @@ fn read_checks_dir(
             Ok(check) => out.push(check),
             Err(e) => match mode {
                 LoadMode::Strict => return Err(e),
-                LoadMode::Lenient => {
-                    eprintln!("goose: skipping check {}: {e}", path.display());
-                }
+                LoadMode::Lenient => eprintln!("goose: skipping invalid check"),
             },
         }
     }
@@ -839,7 +874,7 @@ tools: [Bash, Read, Grep]
 
     #[cfg(unix)]
     #[test]
-    fn allows_review_md_symlinks_within_repo() {
+    fn rejects_review_md_symlinks_within_repo() {
         use std::os::unix::fs::symlink;
 
         let dir = tempdir().unwrap();
@@ -850,7 +885,6 @@ tools: [Bash, Read, Grep]
 
         let result = discover_with_globals(root, &[], &[]).unwrap();
 
-        assert_eq!(result.checks.len(), 1);
-        assert!(result.checks[0].body.ends_with("review rules"));
+        assert!(result.checks.is_empty());
     }
 }

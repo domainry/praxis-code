@@ -251,21 +251,17 @@ Search allows you to find specific content within sessions or find specific sess
 
     ```bash
     # Search session descriptions
-    sqlite3 ~/.local/share/goose/sessions/sessions.db \
+    sqlite3 ~/.local/share/praxis-code/sessions/praxis-code.db \
       "SELECT id, description FROM sessions WHERE description LIKE '%your search term%';"
 
     # Search by working directory
-    sqlite3 ~/.local/share/goose/sessions/sessions.db \
+    sqlite3 ~/.local/share/praxis-code/sessions/praxis-code.db \
       "SELECT id, description, working_dir FROM sessions WHERE working_dir LIKE '%project-name%';"
 
     # List recent sessions
-    sqlite3 ~/.local/share/goose/sessions/sessions.db \
+    sqlite3 ~/.local/share/praxis-code/sessions/praxis-code.db \
       "SELECT id, description, created_at FROM sessions ORDER BY created_at DESC LIMIT 10;"
     ```
-
-    :::info Session Storage Migration
-    Starting with version 1.10.0, goose uses a SQLite database (`sessions.db`) instead of individual `.jsonl` files. Legacy `.jsonl` files remain on disk but are no longer managed by goose.
-    :::
 
   </TabItem>
 </Tabs>

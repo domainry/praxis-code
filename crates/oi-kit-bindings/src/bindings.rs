@@ -8,6 +8,7 @@ use std::{collections::HashMap, future::Future, sync::Arc, sync::OnceLock, time:
 
 use base64::Engine as _;
 use futures::StreamExt;
+use oi_kit_providers::retry::RetryConfig;
 use oi_kit_providers::{
     anthropic::AnthropicProviderBuilder,
     api_client::{ApiClient, AuthMethod},
@@ -24,7 +25,7 @@ use oi_kit_providers::{
         DecisionQuestion as GooseDecisionQuestion, DecisionRequest as GooseDecisionRequest,
         NoulCriteria as GooseNoulCriteria,
     },
-    declarative::{DeclarativeProviderConfig, EnvKeyResolver},
+    declarative::{DeclarativeProviderConfig, MapKeyResolver},
     documents::{document_media_type_is_supported, SUPPORTED_DOCUMENT_MEDIA_TYPES},
     http_status::{parse_request_id_suffix, request_id_message_suffix},
     model::ModelConfig,
@@ -1282,8 +1283,12 @@ pub fn default_compaction_templates() -> CompactionTemplates {
 }
 
 #[uniffi::export]
-pub fn declarative_provider_from_json(json: String) -> Result<Arc<Provider>, OiKitError> {
-    let provider = oi_kit_providers::declarative::from_json(&json, None, EnvKeyResolver {})?;
+pub fn declarative_provider_from_json(
+    json: String,
+    values: HashMap<String, String>,
+) -> Result<Arc<Provider>, OiKitError> {
+    let provider =
+        oi_kit_providers::declarative::from_json(&json, None, MapKeyResolver::new(values))?;
     let config = oi_kit_providers::declarative::deserialize_provider_config(&json)?;
     let declared = DeclaredVision {
         catalog_provider_id: config.catalog_provider_id,
@@ -1377,7 +1382,8 @@ pub fn openai_provider(
         auth,
         Duration::from_secs(oi_kit_providers::api_client::DEFAULT_PROVIDER_TIMEOUT_SECS),
         None,
-    )?;
+    )?
+    .with_same_origin_redirects()?;
 
     if !query_params.is_empty() {
         api_client = api_client.with_query(query_params);
@@ -1470,14 +1476,10 @@ pub fn groq_default_model() -> String {
 
 #[uniffi::export]
 pub fn groq_provider(api_key: String) -> Result<Arc<Provider>, OiKitError> {
-    let json = oi_kit_providers::groq::JSON.replace("${GROQ_API_KEY}", &api_key);
     let provider = oi_kit_providers::declarative::from_json(
-        &json,
+        oi_kit_providers::groq::JSON,
         None,
-        StaticKeyResolver {
-            key_name: "GROQ_API_KEY".to_string(),
-            key: api_key,
-        },
+        MapKeyResolver::new(HashMap::from([("GROQ_API_KEY".to_string(), api_key)])),
     )?;
     Ok(Provider::new(provider))
 }
@@ -1487,23 +1489,6 @@ fn groq_config() -> DeclarativeProviderConfig {
         .expect("bundled groq provider config is valid")
 }
 
-struct StaticKeyResolver {
-    key_name: String,
-    key: String,
-}
-
-impl oi_kit_providers::declarative::KeyResolver for StaticKeyResolver {
-    type Error = std::env::VarError;
-
-    fn resolve_key(&self, key: &str) -> std::result::Result<String, Self::Error> {
-        if key == self.key_name {
-            Ok(self.key.clone())
-        } else {
-            std::env::var(key)
-        }
-    }
-}
-
 #[uniffi::export]
 pub fn databricks_default_model() -> String {
     oi_kit_providers::databricks::DATABRICKS_DEFAULT_MODEL.to_string()
@@ -1511,11 +1496,10 @@ pub fn databricks_default_model() -> String {
 
 #[uniffi::export]
 pub fn databricks_provider(host: String, token: String) -> Result<Arc<Provider>, OiKitError> {
-    let retry_config = GooseDatabricksProvider::load_retry_config(|key| std::env::var(key).ok());
     let provider = GooseDatabricksProvider::new(
         host,
         DatabricksAuth::token(token),
-        retry_config,
+        RetryConfig::default(),
         None,
         None,
         None,
@@ -1539,11 +1523,10 @@ pub fn databricks_v2_provider(
     token: String,
     gateway_path: Option<String>,
 ) -> Result<Arc<Provider>, OiKitError> {
-    let retry_config = GooseDatabricksV2Provider::load_retry_config(|key| std::env::var(key).ok());
     let provider = GooseDatabricksV2Provider::new(
         host,
         DatabricksAuth::token(token),
-        retry_config,
+        RetryConfig::default(),
         None,
         None,
         None,
@@ -1831,7 +1814,7 @@ mod tests {
         })
         .to_string();
 
-        let provider = declarative_provider_from_json(json).unwrap();
+        let provider = declarative_provider_from_json(json, HashMap::new()).unwrap();
         let model = provider
             .handle
             .model_config(&ProviderModelConfig {

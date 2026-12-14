@@ -175,7 +175,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn setup_catalog_preserves_curated_providers_and_hides_deprecated_ones() {
+    async fn setup_catalog_preserves_curated_providers_and_excludes_retired_ones() {
         let provider_ids = get_setup_catalog_entries()
             .await
             .into_iter()
@@ -186,21 +186,11 @@ mod tests {
             assert!(provider_ids.contains(provider_id), "missing {provider_id}");
         }
 
-        for (provider_id, replacement) in [
-            ("claude-code", "claude-acp"),
-            ("codex", "codex-acp"),
-            ("gemini-cli", "gemini_oauth"),
-        ] {
+        for provider_id in ["claude-code", "codex", "gemini-cli", "gemini_oauth"] {
             assert!(!provider_ids.contains(provider_id));
-            let metadata = crate::providers::get_from_registry(provider_id)
+            assert!(crate::providers::get_from_registry(provider_id)
                 .await
-                .unwrap()
-                .metadata()
-                .clone();
-            assert_eq!(
-                metadata.deprecated.and_then(|value| value.replacement),
-                Some(replacement.to_string())
-            );
+                .is_err());
         }
     }
 }

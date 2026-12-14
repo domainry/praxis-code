@@ -29,9 +29,12 @@ pub(super) async fn connect(
             "goose",
             &["mcp".to_string(), key],
         );
-        if let Ok(path) = SearchPaths::builder().path() {
-            command.env("PATH", path);
-        }
+        let path = SearchPaths::builder()
+            .and_then(|paths| paths.path())
+            .map_err(|_| {
+                ExtensionError::ConfigError("Extension search path is invalid".to_string())
+            })?;
+        command.env("PATH", path);
         return Ok(Box::new(spawn_stdio(command, ctx).await?));
     }
 

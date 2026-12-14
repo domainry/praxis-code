@@ -1,4 +1,5 @@
 use rmcp::transport::TokioChildProcess;
+use std::ffi::OsStr;
 use std::io;
 #[cfg(target_os = "linux")]
 use std::sync::{mpsc, OnceLock};
@@ -29,13 +30,67 @@ fn configure_parent_death_signal(command: &mut Command) {
 
 pub trait SubprocessExt {
     fn set_no_window(&mut self) -> &mut Self;
+    fn scrub_inherited_sensitive_environment(&mut self) -> &mut Self;
+}
+
+pub fn is_sensitive_environment_key(key: &OsStr) -> bool {
+    let key = key.to_string_lossy().to_ascii_uppercase();
+    matches!(
+        key.as_str(),
+        "AUTHORIZATION"
+            | "AWS_ACCESS_KEY_ID"
+            | "AWS_CONTAINER_AUTHORIZATION_TOKEN"
+            | "AWS_CONTAINER_CREDENTIALS_FULL_URI"
+            | "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI"
+            | "AWS_SECRET_ACCESS_KEY"
+            | "AWS_SESSION_TOKEN"
+            | "AWS_WEB_IDENTITY_TOKEN_FILE"
+            | "AZURE_CLIENT_SECRET"
+            | "AZURE_FEDERATED_TOKEN_FILE"
+            | "GOOGLE_APPLICATION_CREDENTIALS"
+            | "GOOSE_SERVER__SECRET_KEY"
+            | "KUBECONFIG"
+            | "MSI_SECRET"
+    ) || key.ends_with("_API_KEY")
+        || key.ends_with("_ACCESS_KEY")
+        || key.ends_with("_AUTH_TOKEN")
+        || key.ends_with("_CLIENT_SECRET")
+        || key.ends_with("_CREDENTIAL")
+        || key.ends_with("_CREDENTIALS")
+        || key.ends_with("_DATABASE_URL")
+        || key.ends_with("_DSN")
+        || key.ends_with("_PASSWORD")
+        || key.ends_with("_PRIVATE_KEY")
+        || key.ends_with("_SECRET")
+        || key.ends_with("_SECRET_KEY")
+        || key.ends_with("_TOKEN")
+        || (key.starts_with("OTEL_EXPORTER_OTLP")
+            && (key.ends_with("_HEADERS")
+                || key.ends_with("_CLIENT_KEY")
+                || key.ends_with("_CLIENT_CERTIFICATE")))
+}
+
+fn scrub_tokio_command_environment(command: &mut Command) {
+    for (key, _) in std::env::vars_os() {
+        if is_sensitive_environment_key(&key) {
+            command.env_remove(key);
+        }
+    }
+}
+
+fn scrub_std_command_environment(command: &mut std::process::Command) {
+    for (key, _) in std::env::vars_os() {
+        if is_sensitive_environment_key(&key) {
+            command.env_remove(key);
+        }
+    }
 }
 
 /// Creates a Git command that rejects implicit bare repositories and cannot run a
 /// repository-configured fsmonitor hook.
 pub fn git_command() -> std::process::Command {
     let mut command = std::process::Command::new("git");
-    command.args([
+    command.scrub_inherited_sensitive_environment().args([
         "-c",
         "safe.bareRepository=explicit",
         "-c",
@@ -52,6 +107,11 @@ impl SubprocessExt for Command {
         }
         self
     }
+
+    fn scrub_inherited_sensitive_environment(&mut self) -> &mut Self {
+        scrub_tokio_command_environment(self);
+        self
+    }
 }
 
 impl SubprocessExt for std::process::Command {
@@ -61,6 +121,11 @@ impl SubprocessExt for std::process::Command {
             use std::os::windows::process::CommandExt;
             self.creation_flags(CREATE_NO_WINDOW_FLAG);
         }
+        self
+    }
+
+    fn scrub_inherited_sensitive_environment(&mut self) -> &mut Self {
+        scrub_std_command_environment(self);
         self
     }
 }
@@ -140,5 +205,38 @@ pub async fn spawn_long_lived_mcp_subprocess(
         TokioChildProcess::builder(command)
             .stderr(std::process::Stdio::piped())
             .spawn()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_sensitive_environment_key;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn credential_environment_keys_are_classified_without_matching_normal_build_state() {
+        for key in [
+            "OPENAI_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "GITHUB_TOKEN",
+            "AWS_SECRET_ACCESS_KEY",
+            "GOOSE_SERVER__SECRET_KEY",
+            "DATABASE_DSN",
+            "OTEL_EXPORTER_OTLP_HEADERS",
+        ] {
+            assert!(is_sensitive_environment_key(OsStr::new(key)), "{key}");
+        }
+
+        for key in [
+            "PATH",
+            "HOME",
+            "LANG",
+            "CARGO_HOME",
+            "GOPATH",
+            "GOOSE_MAX_TOKENS",
+            "NODE_ENV",
+        ] {
+            assert!(!is_sensitive_environment_key(OsStr::new(key)), "{key}");
+        }
     }
 }

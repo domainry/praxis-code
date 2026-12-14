@@ -1,8 +1,9 @@
 use anyhow::Result;
 use futures::StreamExt;
 use oi_kit_providers::{
-    base::Provider, conversation::message::Message, declarative::EnvKeyResolver, model::ModelConfig,
+    base::Provider, conversation::message::Message, declarative::MapKeyResolver, model::ModelConfig,
 };
+use std::collections::HashMap;
 
 async fn complete(provider: &dyn Provider, model: ModelConfig) -> Result<()> {
     let system = "You are a knowledgable geography expert";
@@ -19,8 +20,14 @@ async fn complete(provider: &dyn Provider, model: ModelConfig) -> Result<()> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let api_key = std::env::args()
+        .nth(1)
+        .ok_or_else(|| anyhow::anyhow!("usage: declarative <deepseek-api-key>"))?;
     let model = ModelConfig::new("deepseek-v4-flash");
-    let provider = oi_kit_providers::deepseek::create(None, EnvKeyResolver {})?;
+    let provider = oi_kit_providers::deepseek::create(
+        None,
+        MapKeyResolver::new(HashMap::from([("DEEPSEEK_API_KEY".to_string(), api_key)])),
+    )?;
     complete(provider.as_ref(), model).await?;
 
     Ok(())

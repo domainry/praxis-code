@@ -9,8 +9,7 @@ use crate::acp::{
 };
 use crate::config::{Config, GooseMode};
 use crate::providers::base::{
-    current_working_dir, ExternalAgentAuthentication, ManagedRuntimeProvider, ProviderDef,
-    ProviderDescriptor, ProviderExecutionRoute, ProviderMetadata,
+    current_working_dir, ProviderDef, ProviderDescriptor, ProviderExecutionRoute, ProviderMetadata,
 };
 use crate::providers::catalog::ProviderSetupMetadata;
 
@@ -57,13 +56,14 @@ impl CopilotAcpProvider {
     ) -> BoxFuture<'static, Result<AcpProvider>> {
         Box::pin(async move {
             let config = Config::global();
+            let managed_runtime = config.has_runtime_overrides();
             // with_npm() includes npm global bin dir (desktop app PATH may not)
             let resolved_command = resolve_acp_command(COPILOT_ACP_BINARY)?;
             let goose_mode = config.resolve_goose_mode()?;
             let model = if use_default_model {
                 ACP_CURRENT_MODEL.to_string()
             } else {
-                configured_model_for_provider(config, COPILOT_ACP_PROVIDER_NAME)
+                configured_model_for_provider(config, COPILOT_ACP_PROVIDER_NAME)?
             };
 
             let args = vec!["--acp".to_string()];
@@ -84,8 +84,9 @@ impl CopilotAcpProvider {
                 args,
                 env: vec![],
                 env_remove: vec![],
-                clear_env: config.has_runtime_overrides(),
-                suppress_diagnostic_content: config.has_runtime_overrides(),
+                clear_env: managed_runtime,
+                suppress_diagnostic_content: managed_runtime,
+                require_permission_confirmation: managed_runtime,
                 authentication: None,
                 authentication_manager: None,
                 work_dir: working_dir,
@@ -107,10 +108,6 @@ impl ProviderDef for CopilotAcpProvider {
     type Provider = AcpProvider;
     const SESSION_BOUND: bool = true;
     const EXECUTION_ROUTE: ProviderExecutionRoute = ProviderExecutionRoute::ExternalAgent;
-    const MANAGED_RUNTIME: Option<ManagedRuntimeProvider> = Some(ManagedRuntimeProvider::new(
-        COPILOT_ACP_BINARY,
-        ExternalAgentAuthentication::AgentManaged,
-    ));
 
     fn from_env(
         extensions: Vec<crate::config::ExtensionConfig>,

@@ -57,12 +57,12 @@ impl InventoryResolvers {
     ) -> Self {
         let metadata_for_identity = metadata.clone();
         let default_identity = Arc::new(move || {
-            Ok(default_inventory_identity(
+            default_inventory_identity(
                 &metadata_for_identity.name,
                 &metadata_for_identity.name,
                 &metadata_for_identity.config_keys,
                 Config::global(),
-            ))
+            )
         });
 
         let config_keys = metadata.config_keys.clone();

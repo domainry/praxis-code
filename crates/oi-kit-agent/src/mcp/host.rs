@@ -120,7 +120,7 @@ pub trait ExtensionAuth: Send + Sync {
 /// OAuth client credentials registered with the authorization server out of
 /// band, for servers whose authorization server supports neither Dynamic
 /// Client Registration nor Client ID Metadata Documents.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct StaticOAuthClientConfig {
     pub client_id: String,
     /// Secret paired with the client ID. Optional: public clients using PKCE
@@ -131,10 +131,43 @@ pub struct StaticOAuthClientConfig {
     pub scopes: Vec<String>,
 }
 
+impl std::fmt::Debug for StaticOAuthClientConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("StaticOAuthClientConfig")
+            .field("client_id", &self.client_id)
+            .field(
+                "client_secret",
+                &self.client_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("scopes", &self.scopes)
+            .finish()
+    }
+}
+
 pub(super) struct Secrets<'a, C: ExtensionSpec>(pub(super) &'a dyn ExtensionHost<C>);
 
 impl<C: ExtensionSpec> ExtensionConfigResolver for Secrets<'_, C> {
     fn get_secret(&self, key: &str) -> anyhow::Result<String> {
         self.0.get_secret(key)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn static_oauth_client_debug_redacts_the_secret() {
+        let secret = "mcp-client-secret-sentinel";
+        let config = StaticOAuthClientConfig {
+            client_id: "client-id".to_string(),
+            client_secret: Some(secret.to_string()),
+            scopes: vec!["tools.read".to_string()],
+        };
+
+        let debug = format!("{config:?}");
+        assert!(!debug.contains(secret));
+        assert!(debug.contains("[REDACTED]"));
     }
 }

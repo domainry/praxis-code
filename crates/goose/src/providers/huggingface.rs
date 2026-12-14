@@ -92,7 +92,7 @@ impl HuggingFaceProvider {
                 auth_config,
                 "Authorization",
                 "Bearer ",
-            ))),
+            )?)),
             None => custom_auth_method(&config)?,
         };
         let (host, completions_prefix, query_params) =
@@ -241,9 +241,7 @@ impl ProviderDef for HuggingFaceProvider {
             let config = Config::global();
             let auth_method =
                 refreshable_huggingface_auth_method(huggingface_auth::has_configured_token)?;
-            let host: String = config
-                .get_param("HF_HOST")
-                .unwrap_or_else(|_| HUGGINGFACE_API_HOST.to_string());
+            let host: String = config.get_param_or("HF_HOST", HUGGINGFACE_API_HOST.to_string())?;
             let api_client = ApiClient::new_with_tls(host, auth_method, tls_config)?
                 .with_request_builder(session_id_request_builder());
 

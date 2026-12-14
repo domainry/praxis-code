@@ -24,6 +24,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
 use url::Url;
+use zeroize::Zeroizing;
 
 const GATEWAY_PROVIDER_NAME: &str = "praxis-gateway";
 const GATEWAY_REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
@@ -34,6 +35,8 @@ const RUNTIME_CONTROL_CAPABILITY: &str = "code.runtime.execute";
 const BASE_RENEWAL_MARGIN_MILLIS: i64 = 300_000;
 const TARGET_RENEWAL_MARGIN_MILLIS: i64 = 30_000;
 const BASE_RENEWAL_POLL: Duration = Duration::from_secs(30);
+const MAX_RUNTIME_DPOP_ACCESS_TOKEN_BYTES: usize = 16 * 1024;
+const MAX_RUNTIME_IDENTITY_RESPONSE_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Copy)]
 enum GatewayTransport {
@@ -110,6 +113,11 @@ impl RuntimeIdentityPrincipal {
         signing_key: Ed25519KeyPair,
         bootstrap_exchange_endpoint: &str,
     ) -> Result<Self> {
+        validate_runtime_dpop_access_token(&access.dpop_access_token)?;
+        ensure!(
+            access.audience == RUNTIME_AUDIENCE,
+            "Runtime base principal audience is invalid"
+        );
         let endpoint = Url::parse(bootstrap_exchange_endpoint.trim())?;
         ensure!(
             endpoint.path() == "/praxis/public/runtime-principals/exchange"
@@ -123,7 +131,11 @@ impl RuntimeIdentityPrincipal {
         audience_endpoint.set_path("/praxis/public/runtime-principals/exchange-audience");
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(IDENTITY_REQUEST_TIMEOUT);
+            .timeout(IDENTITY_REQUEST_TIMEOUT)
+            .no_gzip()
+            .no_brotli()
+            .no_deflate()
+            .no_zstd();
         let client = if endpoint.scheme() == "http" {
             client.no_proxy()
         } else {
@@ -231,18 +243,9 @@ impl RuntimeIdentityPrincipal {
             response.status() == reqwest::StatusCode::CREATED,
             "Runtime audience exchange was rejected"
         );
-        if let Some(length) = response.content_length() {
-            ensure!(
-                length <= 64 * 1024,
-                "Runtime audience response is too large"
-            );
-        }
-        let body = response.bytes().await?;
-        ensure!(
-            body.len() <= 64 * 1024,
-            "Runtime audience response is too large"
-        );
+        let body = read_bounded_runtime_identity_json(response).await?;
         let exchanged: AudienceExchangeResponse = serde_json::from_slice(&body)?;
+        validate_runtime_dpop_access_token(&exchanged.access_token)?;
         let now = chrono::Utc::now().timestamp_millis();
         let expires_at = exchanged.expires_at.timestamp_millis();
         ensure!(
@@ -271,7 +274,7 @@ impl RuntimeIdentityPrincipal {
                 && exchanged.support_org_id.len() <= 128
                 && exchanged.support_org_scope_ids.len() <= 128
                 && exchanged.reporting_scope_user_ids.len() <= 128
-                && !exchanged.access_token.trim().is_empty(),
+                && !exchanged.access_token.is_empty(),
             "Runtime audience response does not match the principal binding"
         );
         let principal = Arc::new(RuntimeGatewayPrincipal::from_parts(
@@ -388,11 +391,7 @@ impl RuntimeGatewayPrincipal {
 
 impl std::fmt::Debug for RuntimeGatewayPrincipal {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("RuntimeGatewayPrincipal")
-            .field("runtime_id", &self.access.runtime_id)
-            .field("credentials", &"[redacted]")
-            .finish()
+        formatter.write_str("RuntimeGatewayPrincipal([REDACTED])")
     }
 }
 
@@ -623,6 +622,58 @@ fn valid_identifier(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
+pub(crate) fn validate_runtime_dpop_access_token(value: &str) -> Result<()> {
+    ensure!(
+        !value.is_empty()
+            && value.len() <= MAX_RUNTIME_DPOP_ACCESS_TOKEN_BYTES
+            && value.trim() == value
+            && value.bytes().all(|byte| byte.is_ascii_graphic())
+            && reqwest::header::HeaderValue::try_from(format!("DPoP {value}")).is_ok(),
+        "Runtime DPoP access credential is invalid"
+    );
+    Ok(())
+}
+
+pub(crate) async fn read_bounded_runtime_identity_json(
+    mut response: reqwest::Response,
+) -> Result<Zeroizing<Vec<u8>>> {
+    ensure!(
+        has_exact_runtime_identity_json_headers(response.headers()),
+        "Runtime Identity response metadata is invalid"
+    );
+    if let Some(length) = response.content_length() {
+        ensure!(
+            length <= MAX_RUNTIME_IDENTITY_RESPONSE_BYTES as u64,
+            "Runtime Identity response is too large"
+        );
+    }
+    let mut body = Zeroizing::new(Vec::new());
+    while let Some(chunk) = response.chunk().await? {
+        let next_length = body
+            .len()
+            .checked_add(chunk.len())
+            .ok_or_else(|| anyhow::anyhow!("Runtime Identity response is too large"))?;
+        ensure!(
+            next_length <= MAX_RUNTIME_IDENTITY_RESPONSE_BYTES,
+            "Runtime Identity response is too large"
+        );
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+fn has_exact_runtime_identity_json_headers(headers: &reqwest::header::HeaderMap) -> bool {
+    let mut content_types = headers.get_all(reqwest::header::CONTENT_TYPE).iter();
+    let content_type = content_types.next().and_then(|value| value.to_str().ok());
+    content_types.next().is_none()
+        && content_type == Some("application/json")
+        && headers
+            .get_all(reqwest::header::CONTENT_ENCODING)
+            .iter()
+            .next()
+            .is_none()
+}
+
 fn random_identifier(length: usize) -> Result<String> {
     let mut value = vec![0u8; length];
     SystemRandom::new()
@@ -633,7 +684,10 @@ fn random_identifier(length: usize) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_development_gateway_host, validate_route, GatewayTransport};
+    use super::{
+        normalize_development_gateway_host, validate_route, validate_runtime_dpop_access_token,
+        GatewayTransport, MAX_RUNTIME_DPOP_ACCESS_TOKEN_BYTES,
+    };
     use praxis_protocol::{
         CodingAgentMode, RuntimeModelCapability, RuntimeModelInvocationProtocol,
         RuntimeNativeModelRoute,
@@ -695,5 +749,49 @@ mod tests {
         for host in ["", "localhost", "127.0.0.1", "-gateway", "gateway-", "a..b"] {
             assert!(normalize_development_gateway_host(host).is_err(), "{host}");
         }
+    }
+
+    #[test]
+    fn runtime_dpop_access_tokens_are_bounded_header_values() {
+        assert!(
+            validate_runtime_dpop_access_token("eyJhbGciOiJFZERTQSJ9.payload.signature").is_ok()
+        );
+        for value in ["", " token", "token ", "token\nsmuggled", "令牌"] {
+            assert!(
+                validate_runtime_dpop_access_token(value).is_err(),
+                "{value:?}"
+            );
+        }
+        assert!(validate_runtime_dpop_access_token(
+            &"a".repeat(MAX_RUNTIME_DPOP_ACCESS_TOKEN_BYTES + 1)
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn runtime_identity_responses_require_one_unencoded_json_content_type() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            reqwest::header::CONTENT_TYPE,
+            reqwest::header::HeaderValue::from_static("application/json"),
+        );
+        assert!(super::has_exact_runtime_identity_json_headers(&headers));
+
+        headers.append(
+            reqwest::header::CONTENT_TYPE,
+            reqwest::header::HeaderValue::from_static("application/json"),
+        );
+        assert!(!super::has_exact_runtime_identity_json_headers(&headers));
+
+        headers.clear();
+        headers.insert(
+            reqwest::header::CONTENT_TYPE,
+            reqwest::header::HeaderValue::from_static("application/json"),
+        );
+        headers.insert(
+            reqwest::header::CONTENT_ENCODING,
+            reqwest::header::HeaderValue::from_static("gzip"),
+        );
+        assert!(!super::has_exact_runtime_identity_json_headers(&headers));
     }
 }

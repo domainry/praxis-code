@@ -3,18 +3,34 @@ use rmcp::model::{CallToolResult, ContentBlock, ErrorData};
 use std::io::Write;
 
 const DEFAULT_LARGE_TEXT_THRESHOLD: usize = 200_000;
+const MAX_LARGE_TEXT_THRESHOLD: usize = 1_000_000;
 
-pub(crate) fn max_tool_response_size() -> usize {
-    Config::global()
-        .get_param::<usize>("GOOSE_MAX_TOOL_RESPONSE_SIZE")
-        .unwrap_or(DEFAULT_LARGE_TEXT_THRESHOLD)
+pub(crate) fn max_tool_response_size() -> Result<usize, std::io::Error> {
+    let threshold = Config::global()
+        .get_optional_param::<usize>("GOOSE_MAX_TOOL_RESPONSE_SIZE")
+        .map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "tool response safety configuration is invalid",
+            )
+        })?
+        .unwrap_or(DEFAULT_LARGE_TEXT_THRESHOLD);
+    if threshold == 0 || threshold > MAX_LARGE_TEXT_THRESHOLD {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "tool response size limit is outside the supported range",
+        ));
+    }
+    Ok(threshold)
 }
 
 /// Process tool response and handle large text content
 pub fn process_tool_response(
     response: Result<CallToolResult, ErrorData>,
 ) -> Result<CallToolResult, ErrorData> {
-    let threshold = max_tool_response_size();
+    let threshold = max_tool_response_size().map_err(|_| {
+        ErrorData::internal_error("Tool response safety configuration is invalid", None)
+    })?;
     match response {
         Ok(mut result) => {
             let mut processed_contents = Vec::new();
@@ -35,14 +51,11 @@ pub fn process_tool_response(
                                     );
                                     processed_contents.push(ContentBlock::text(message));
                                 }
-                                Err(e) => {
-                                    // If file writing fails, include original content with warning
-                                    let warning = format!(
-                                        "Warning: Failed to write large response to file: {}. Showing full content instead.\n\n{}",
-                                        e,
-                                        text_content.text
-                                    );
-                                    processed_contents.push(ContentBlock::text(warning));
+                                Err(_) => {
+                                    return Err(ErrorData::internal_error(
+                                        "Large tool response could not be stored safely",
+                                        None,
+                                    ));
                                 }
                             }
                         } else {

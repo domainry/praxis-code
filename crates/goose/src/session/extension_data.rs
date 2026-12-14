@@ -2,7 +2,7 @@
 // Provides a simple way to store extension-specific data with versioned keys
 
 use crate::config::base::Config;
-use crate::config::extensions::is_extension_available;
+use crate::config::extensions::{is_extension_available, validate_persisted_extension_config};
 use crate::config::ExtensionConfig;
 use crate::session::{Session, SessionManager};
 use anyhow::Result;
@@ -124,6 +124,17 @@ pub struct EnabledExtensionsState {
 impl ExtensionState for EnabledExtensionsState {
     const EXTENSION_NAME: &'static str = "enabled_extensions";
     const VERSION: &'static str = "v0";
+
+    fn from_value(value: &Value) -> Result<Self> {
+        let state: Self = serde_json::from_value(value.clone())?;
+        state.validate()?;
+        Ok(state)
+    }
+
+    fn to_value(&self) -> Result<Value> {
+        self.validate()?;
+        Ok(serde_json::to_value(self)?)
+    }
 }
 
 impl EnabledExtensionsState {
@@ -142,31 +153,47 @@ impl EnabledExtensionsState {
         }
     }
 
-    pub fn from_extension_data(extension_data: &ExtensionData) -> Option<Self> {
-        let mut state = <Self as ExtensionState>::from_extension_data(extension_data)?;
-        state.extensions.retain(is_extension_available);
-        Some(state)
+    fn validate(&self) -> Result<()> {
+        Self::check_unique_keys(&self.extensions)?;
+        for extension in &self.extensions {
+            validate_persisted_extension_config(extension)?;
+            if !is_extension_available(extension) {
+                anyhow::bail!("Saved extension '{}' is unavailable", extension.name());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn from_extension_data(extension_data: &ExtensionData) -> Result<Option<Self>> {
+        let Some(value) = extension_data.get_extension_state(Self::EXTENSION_NAME, Self::VERSION)
+        else {
+            return Ok(None);
+        };
+        let state = <Self as ExtensionState>::from_value(value)?;
+        Ok(Some(state))
     }
 
     pub fn extensions_or_default(
         extension_data: Option<&ExtensionData>,
         config: &Config,
-    ) -> Vec<ExtensionConfig> {
-        extension_data
-            .and_then(Self::from_extension_data)
-            .map(|state| state.extensions)
-            .unwrap_or_else(|| {
-                crate::config::extensions::get_enabled_extensions_with_config(config)
-            })
+    ) -> Result<Vec<ExtensionConfig>> {
+        if let Some(state) = extension_data
+            .map(Self::from_extension_data)
+            .transpose()?
+            .flatten()
+        {
+            return Ok(state.extensions);
+        }
+        Ok(crate::config::extensions::get_enabled_extensions_with_config(config)?)
     }
 
     pub async fn for_session(
         session_manager: &SessionManager,
         session_id: &str,
         config: &Config,
-    ) -> Vec<ExtensionConfig> {
-        let session = session_manager.get_session(session_id, false).await.ok();
-        Self::extensions_or_default(session.as_ref().map(|s| &s.extension_data), config)
+    ) -> Result<Vec<ExtensionConfig>> {
+        let session = session_manager.get_session(session_id, false).await?;
+        Self::extensions_or_default(Some(&session.extension_data), config)
     }
 }
 
@@ -215,10 +242,11 @@ mod tests {
     ) {
         let config = test_config();
         let expected = expected.unwrap_or_else(|| {
-            crate::config::extensions::get_enabled_extensions_with_config(&config)
+            crate::config::extensions::get_enabled_extensions_with_config(&config).unwrap()
         });
         assert_eq!(
-            EnabledExtensionsState::extensions_or_default(extension_data.as_ref(), &config),
+            EnabledExtensionsState::extensions_or_default(extension_data.as_ref(), &config)
+                .unwrap(),
             expected,
         );
     }
@@ -295,7 +323,7 @@ mod tests {
     }
 
     #[test]
-    fn test_enabled_extensions_state_filters_unavailable_platform() {
+    fn unavailable_platform_cannot_be_persisted() {
         let mut extension_data = ExtensionData::new();
         let state = EnabledExtensionsState::new(vec![
             ExtensionConfig::Platform {
@@ -315,15 +343,9 @@ mod tests {
             },
         ]);
 
-        state.to_extension_data(&mut extension_data).unwrap();
-
-        let loaded =
-            EnabledExtensionsState::from_extension_data(&extension_data).expect("state present");
-        let names: Vec<String> = loaded.extensions.iter().map(|ext| ext.name()).collect();
-
-        assert!(names.iter().any(|name| name == "developer"));
-        assert!(!names
-            .iter()
-            .any(|name| name == "definitely_not_real_platform_extension"));
+        assert!(state.to_extension_data(&mut extension_data).is_err());
+        assert!(extension_data
+            .get_extension_state("enabled_extensions", "v0")
+            .is_none());
     }
 }

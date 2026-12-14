@@ -46,9 +46,7 @@ impl ProviderDef for XaiProvider {
         Box::pin(async move {
             let config = crate::config::Config::global();
             let api_key: String = config.get_secret("XAI_API_KEY")?;
-            let host: String = config
-                .get_param("XAI_HOST")
-                .unwrap_or_else(|_| XAI_API_HOST.to_string());
+            let host: String = config.get_param_or("XAI_HOST", XAI_API_HOST.to_string())?;
 
             let api_client =
                 ApiClient::new_with_tls(host, AuthMethod::BearerToken(api_key), tls_config)?

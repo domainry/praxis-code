@@ -13,7 +13,6 @@ import YouTubeShortEmbed from '@site/src/components/YouTubeShortEmbed';
 import MacDesktopInstallButtons from '@site/src/components/MacDesktopInstallButtons';
 import WindowsDesktopInstallButtons from '@site/src/components/WindowsDesktopInstallButtons';
 import LinuxDesktopInstallButtons from '@site/src/components/LinuxDesktopInstallButtons';
-import { PanelLeft } from 'lucide-react';
 
 # goose in 5 minutes
 
@@ -247,50 +246,9 @@ create an interactive browser-based tic-tac-toe game in javascript where a playe
 goose will create a plan and then get right to work on implementing it. Once done, your directory should contain a JavaScript file as well as an HTML page for playing.
 
 
-## Enable an Extension
+## Preview the Result
 
-While you're able to manually navigate to your working directory and open the HTML file in a browser, wouldn't it be better if goose did that for you? Let's give goose the ability to open a web browser by enabling the [`Computer Controller` extension](/docs/mcp/computer-controller-mcp).
-
-<Tabs groupId="interface">
-
-    <TabItem value="ui" label="goose Desktop" default>
-        1. Click the <PanelLeft className="inline" size={16} /> button in the top-left to open the sidebar.
-        2. Click `Extensions` in the sidebar menu.
-        3. Toggle the `Computer Controller` extension to enable it. This extension enables webscraping, file caching, and automations.
-        4. Return to your session to continue.
-        5. Now that goose has browser capabilities, let's ask it to launch your game in a browser:
-    </TabItem>
-    <TabItem value="cli" label="goose CLI">
-        1. End the current session by entering `Ctrl+C` so that you can return to the terminal's command prompt.
-        2. Run the configuration command
-        ```sh
-        goose configure
-        ```
-        3. Choose `Add Extension` > `Built-in Extension` > `Computer Controller`, and set the timeout to 300s. This extension enables webscraping, file caching, and automations.
-        ```
-        ┌   goose-configure
-        │
-        ◇  What would you like to configure?
-        │  Add Extension
-        │
-        ◇  What type of extension would you like to add?
-        │  Built-in Extension
-        │
-        ◇  Which built-in extension would you like to enable?
-        │  Computer Controller
-        │
-        ◇  Please set the timeout for this tool (in secs):
-        │  300
-        │
-        └  Enabled computercontroller extension
-        ```
-        4. Now that goose has browser capabilities, let's resume your last session:
-        ```sh
-         goose session -r
-        ```
-        5. Ask goose to launch your game in a browser:
-    </TabItem>
-</Tabs>
+Open the generated HTML file in a browser from your operating system or development environment. Praxis Code does not bundle a desktop-control extension into the Coding Runtime; browser automation must be installed as an explicitly trusted external MCP server and governed by the same tool-approval policy as other external tools.
 
 ```
 open the tic-tac-toe game in a browser

@@ -4,6 +4,7 @@ use crate::config::Config;
 use crate::dictation::whisper::LOCAL_WHISPER_MODEL_CONFIG_KEY;
 use crate::providers::api_client::{ApiClient, AuthMethod};
 use crate::providers::openai::parse_openai_base_url;
+use crate::providers::openai_def::configured_openai_base_url;
 use anyhow::Result;
 use base64::{engine::general_purpose::STANDARD as BASE64_STD, Engine as _};
 use serde::{Deserialize, Serialize};
@@ -14,7 +15,6 @@ use std::time::Duration;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_TRANSCRIPTION_RESPONSE_BYTES: usize = 1024 * 1024;
-const MAX_TRANSCRIPTION_ERROR_PREVIEW_BYTES: usize = 8 * 1024;
 const OPENAI_VERSIONLESS_TRANSCRIPTIONS_PATH: &str = "audio/transcriptions";
 type OpenAiDictationTarget = (String, Vec<(String, String)>, String);
 
@@ -61,7 +61,7 @@ pub const PROVIDERS: &[DictationProviderDef] = &[
         config_key: "OPENAI_API_KEY",
         default_base_url: "https://api.openai.com",
         endpoint_path: "v1/audio/transcriptions",
-        host_key: Some("OPENAI_HOST"),
+        host_key: Some("OPENAI_BASE_URL"),
         description: "Uses OpenAI Whisper API for high-quality transcription.",
         uses_provider_config: true,
         settings_path: Some("Settings > Models"),
@@ -147,16 +147,16 @@ pub fn is_configured(provider: DictationProvider) -> bool {
 
     match provider {
         #[cfg(feature = "local-inference")]
-        DictationProvider::Local => config
-            .get(LOCAL_WHISPER_MODEL_CONFIG_KEY, false)
-            .ok()
-            .and_then(|v| v.as_str().map(|s| s.to_string()))
-            .and_then(|id| super::whisper::get_model(&id))
-            .is_some_and(|m| m.is_downloaded()),
+        DictationProvider::Local => {
+            match config.get_optional_param::<String>(LOCAL_WHISPER_MODEL_CONFIG_KEY) {
+                Ok(Some(id)) => super::whisper::get_model(&id).is_some_and(|m| m.is_downloaded()),
+                Ok(None) | Err(_) => false,
+            }
+        }
         DictationProvider::ModelNative => {
             // Only configured if the active provider can be resolved for
             // model-native dictation (OpenAI-compatible endpoint required).
-            if let Some(name) = crate::config::providers::get_active_provider(config) {
+            if let Ok(Some(name)) = crate::config::providers::get_active_provider(config) {
                 resolve_model_native_config(config, &name).is_ok()
             } else {
                 false
@@ -164,7 +164,10 @@ pub fn is_configured(provider: DictationProvider) -> bool {
         }
         _ => {
             let def = get_provider_def(provider);
-            config.get_secret::<String>(def.config_key).is_ok()
+            matches!(
+                config.get_optional_secret::<String>(def.config_key),
+                Ok(Some(value)) if !value.trim().is_empty()
+            )
         }
     }
 }
@@ -174,18 +177,16 @@ pub async fn transcribe_local(audio_bytes: Vec<u8>) -> Result<String> {
     tokio::task::spawn_blocking(move || {
         let config = Config::global();
         let model_id = config
-            .get(LOCAL_WHISPER_MODEL_CONFIG_KEY, false)
-            .ok()
-            .and_then(|v| v.as_str().map(|s| s.to_string()))
+            .get_optional_param::<String>(LOCAL_WHISPER_MODEL_CONFIG_KEY)?
             .ok_or_else(|| anyhow::anyhow!("Local Whisper model not configured"))?;
 
         let model = super::whisper::get_model(&model_id)
-            .ok_or_else(|| anyhow::anyhow!("Unknown model: {}", model_id))?;
+            .ok_or_else(|| anyhow::anyhow!("Unknown speech model"))?;
         let model_path = model.local_path();
 
         let mut transcriber_lock = LOCAL_TRANSCRIBER
             .lock()
-            .map_err(|e| anyhow::anyhow!("Failed to lock transcriber: {}", e))?;
+            .map_err(|_| anyhow::anyhow!("Failed to access speech transcriber"))?;
 
         let model_path_str = model_path.to_string_lossy().to_string();
         let needs_reload = match transcriber_lock.as_ref() {
@@ -194,7 +195,7 @@ pub async fn transcribe_local(audio_bytes: Vec<u8>) -> Result<String> {
         };
 
         if needs_reload {
-            tracing::info!("Loading Whisper model from: {}", model_path.display());
+            tracing::info!("Loading local speech model");
 
             let transcriber = super::whisper::WhisperTranscriber::new_with_tokenizer(
                 &model_id,
@@ -206,17 +207,17 @@ pub async fn transcribe_local(audio_bytes: Vec<u8>) -> Result<String> {
         }
 
         let (_, transcriber) = transcriber_lock.as_mut().unwrap();
-        let text = transcriber.transcribe(&audio_bytes).map_err(|e| {
-            tracing::error!("Transcription failed: {}", e);
-            e
+        let text = transcriber.transcribe(&audio_bytes).map_err(|_| {
+            tracing::error!("Transcription failed");
+            anyhow::anyhow!("Transcription failed")
         })?;
 
         Ok(text)
     })
     .await
-    .map_err(|e| {
-        tracing::error!("Transcription task failed: {}", e);
-        anyhow::anyhow!(e)
+    .map_err(|_| {
+        tracing::error!("Transcription task failed");
+        anyhow::anyhow!("Transcription task failed")
     })?
 }
 
@@ -230,45 +231,52 @@ fn openai_dictation_target(raw_url: &str) -> Result<OpenAiDictationTarget> {
     Ok((host, query_params, endpoint_path))
 }
 
-fn resolve_openai_base_url_target(raw_url: Option<&str>) -> Result<Option<OpenAiDictationTarget>> {
-    raw_url
-        .map(str::trim)
-        .filter(|raw_url| !raw_url.is_empty())
-        .map(openai_dictation_target)
+fn require_non_empty(value: String, key: &str) -> Result<String> {
+    if value.trim().is_empty() {
+        anyhow::bail!("{} must not be blank", key);
+    }
+    Ok(value)
+}
+
+fn required_secret(config: &Config, key: &str) -> Result<String> {
+    let value = config.get_secret::<String>(key).map_err(|_| {
+        tracing::error!(
+            config_key = key,
+            "Dictation provider credential is unavailable"
+        );
+        anyhow::anyhow!("Dictation provider credential is unavailable")
+    })?;
+    require_non_empty(value, key)
+}
+
+fn optional_secret(config: &Config, key: &str) -> Result<Option<String>> {
+    config
+        .get_optional_secret::<String>(key)?
+        .map(|value| require_non_empty(value, key))
         .transpose()
+}
+
+fn optional_param(config: &Config, key: &str) -> Result<Option<String>> {
+    config
+        .get_optional_param::<String>(key)?
+        .map(|value| require_non_empty(value, key))
+        .transpose()
+}
+
+fn param_or(config: &Config, key: &str, default: &str) -> Result<String> {
+    Ok(optional_param(config, key)?.unwrap_or_else(|| default.to_string()))
 }
 
 fn build_api_client(provider: DictationProvider) -> Result<(ApiClient, String)> {
     let config = Config::global();
     let def = get_provider_def(provider);
 
-    let api_key = config.get_secret(def.config_key).map_err(|e| {
-        tracing::error!("{} not configured: {}", def.config_key, e);
-        anyhow::anyhow!("{} not configured", def.config_key)
-    })?;
+    let api_key = required_secret(config, def.config_key)?;
 
     let (base_url, query_params, endpoint_path) = if provider == DictationProvider::OpenAI {
-        let openai_base_url = config.get_param::<String>("OPENAI_BASE_URL").ok();
-
-        if let Ok(host) = std::env::var("OPENAI_HOST") {
-            (host, vec![], def.endpoint_path.to_string())
-        } else if let Some(target) = resolve_openai_base_url_target(openai_base_url.as_deref())? {
-            target
-        } else if let Ok(host) = config.get_param::<String>("OPENAI_HOST") {
-            (host, vec![], def.endpoint_path.to_string())
-        } else {
-            (
-                def.default_base_url.to_string(),
-                vec![],
-                def.endpoint_path.to_string(),
-            )
-        }
+        openai_dictation_target(&configured_openai_base_url(config)?)?
     } else if let Some(host_key) = def.host_key {
-        let base_url = config
-            .get(host_key, false)
-            .ok()
-            .and_then(|v| v.as_str().map(|s| s.to_string()))
-            .unwrap_or_else(|| def.default_base_url.to_string());
+        let base_url = param_or(config, host_key, def.default_base_url)?;
         (base_url, vec![], def.endpoint_path.to_string())
     } else {
         (
@@ -294,9 +302,10 @@ fn build_api_client(provider: DictationProvider) -> Result<(ApiClient, String)> 
 
     let tls = provider_tls_config_from_config(config)?;
     let mut client = ApiClient::with_timeout_and_tls(base_url, auth, REQUEST_TIMEOUT, tls)
-        .map_err(|e| {
-            tracing::error!("Failed to create API client: {}", e);
-            e
+        .and_then(ApiClient::with_same_origin_redirects)
+        .map_err(|_| {
+            tracing::error!("Failed to create dictation API client");
+            anyhow::anyhow!("Failed to create dictation API client")
         })?;
     if !query_params.is_empty() {
         client = client.with_query(query_params);
@@ -307,7 +316,11 @@ fn build_api_client(provider: DictationProvider) -> Result<(ApiClient, String)> 
 async fn read_transcription_response(mut response: reqwest::Response) -> Result<Vec<u8>> {
     let mut body = Vec::new();
 
-    while let Some(chunk) = response.chunk().await? {
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(reqwest::Error::without_url)?
+    {
         if chunk.len() > MAX_TRANSCRIPTION_RESPONSE_BYTES - body.len() {
             anyhow::bail!(
                 "Transcription response exceeds the {} byte limit",
@@ -318,15 +331,6 @@ async fn read_transcription_response(mut response: reqwest::Response) -> Result<
     }
 
     Ok(body)
-}
-
-fn transcription_error_preview(body: &[u8]) -> String {
-    let preview_len = body.len().min(MAX_TRANSCRIPTION_ERROR_PREVIEW_BYTES);
-    let mut preview = String::from_utf8_lossy(&body[..preview_len]).into_owned();
-    if preview_len < body.len() {
-        preview.push_str("... [truncated]");
-    }
-    preview
 }
 
 async fn parse_transcription_response(response: reqwest::Response) -> Result<String> {
@@ -350,13 +354,13 @@ async fn parse_transcription_response(response: reqwest::Response) -> Result<Str
         } else if error_text.contains("too short") {
             return Ok(String::new());
         } else {
-            anyhow::bail!("API error: {}", transcription_error_preview(&body));
+            anyhow::bail!("Dictation provider rejected the request");
         }
     }
 
-    let data: serde_json::Value = serde_json::from_slice(&body).map_err(|e| {
-        tracing::error!("Failed to parse response: {}", e);
-        anyhow::anyhow!(e)
+    let data: serde_json::Value = serde_json::from_slice(&body).map_err(|_| {
+        tracing::error!("Failed to parse dictation response");
+        anyhow::anyhow!("Failed to parse dictation response")
     })?;
 
     let text = data["text"]
@@ -377,16 +381,12 @@ async fn parse_model_transcription_response(response: reqwest::Response) -> Resu
     let body = read_transcription_response(response).await?;
 
     if !status.is_success() {
-        anyhow::bail!(
-            "Chat completions error ({}): {}",
-            status,
-            transcription_error_preview(&body)
-        );
+        anyhow::bail!("Model-native transcription request was rejected");
     }
 
-    let data: serde_json::Value = serde_json::from_slice(&body).map_err(|e| {
-        tracing::error!("Failed to parse chat completions response: {}", e);
-        anyhow::anyhow!(e)
+    let data: serde_json::Value = serde_json::from_slice(&body).map_err(|_| {
+        tracing::error!("Failed to parse model-native transcription response");
+        anyhow::anyhow!("Failed to parse model-native transcription response")
     })?;
 
     let text = data["choices"][0]["message"]["content"]
@@ -410,9 +410,9 @@ pub async fn transcribe_with_provider(
     let part = reqwest::multipart::Part::bytes(audio_bytes)
         .file_name(format!("audio.{}", extension))
         .mime_str(mime_type)
-        .map_err(|e| {
-            tracing::error!("Failed to create multipart: {}", e);
-            anyhow::anyhow!(e)
+        .map_err(|_| {
+            tracing::error!("Failed to create dictation request");
+            anyhow::anyhow!("Failed to create dictation request")
         })?;
 
     let form = reqwest::multipart::Form::new()
@@ -423,9 +423,9 @@ pub async fn transcribe_with_provider(
         .request(&endpoint_path)
         .multipart_post(form)
         .await
-        .map_err(|e| {
-            tracing::error!("Request failed: {}", e);
-            e
+        .map_err(|_| {
+            tracing::error!("Dictation request failed");
+            anyhow::anyhow!("Dictation request failed")
         })?;
 
     parse_transcription_response(response).await
@@ -438,10 +438,10 @@ const TRANSCRIPTION_SYSTEM_PROMPT: &str =
 pub async fn transcribe_with_model(audio_bytes: Vec<u8>, audio_format: &str) -> Result<String> {
     let config = Config::global();
 
-    let provider_name = crate::config::providers::get_active_provider(config)
+    let provider_name = crate::config::providers::get_active_provider(config)?
         .ok_or_else(|| anyhow::anyhow!("No active provider configured"))?;
 
-    let model_name = crate::config::providers::get_active_model(config)
+    let model_name = crate::config::providers::get_active_model(config)?
         .ok_or_else(|| anyhow::anyhow!("No active model configured"))?;
 
     let resolved = resolve_model_native_config(config, &provider_name)?;
@@ -480,7 +480,8 @@ pub async fn transcribe_with_model(audio_bytes: Vec<u8>, audio_format: &str) -> 
         "chat/completions"
     };
 
-    let mut client = ApiClient::with_timeout_and_tls(host, auth, MODEL_TRANSCRIPTION_TIMEOUT, tls)?;
+    let mut client = ApiClient::with_timeout_and_tls(host, auth, MODEL_TRANSCRIPTION_TIMEOUT, tls)?
+        .with_same_origin_redirects()?;
     if !query_params.is_empty() {
         client = client.with_query(query_params);
     }
@@ -493,9 +494,9 @@ pub async fn transcribe_with_model(audio_bytes: Vec<u8>, audio_format: &str) -> 
     let response = client
         .response_post(endpoint, &request_body)
         .await
-        .map_err(|e| {
-            tracing::error!("Model-native transcription request failed: {}", e);
-            anyhow::anyhow!("Transcription request failed: {}", e)
+        .map_err(|_| {
+            tracing::error!("Model-native transcription request failed");
+            anyhow::anyhow!("Transcription request failed")
         })?;
 
     parse_model_transcription_response(response).await
@@ -523,88 +524,64 @@ fn resolve_model_native_config(
 ) -> Result<ModelNativeResolved> {
     // Try loading the declarative/custom provider config first — this handles
     // custom_* providers whose base_url lives in a JSON file, not in env vars.
-    if let Ok(loaded) = crate::config::declarative_providers::load_provider(provider_name) {
-        let mut cfg = loaded.config;
-        // Only OpenAI-compatible engines support the input_audio content type.
-        // Anthropic uses a different API shape and does not accept input_audio.
-        use oi_kit_providers::declarative::ProviderEngine;
-        match cfg.engine {
-            ProviderEngine::OpenAI | ProviderEngine::Ollama => {}
-            ProviderEngine::Anthropic => {
-                anyhow::bail!(
-                    "Provider '{}' uses the Anthropic engine which does not support \
+    match crate::config::declarative_providers::load_provider(provider_name) {
+        Ok(loaded) => {
+            let mut cfg = loaded.config;
+            // Only OpenAI-compatible engines support the input_audio content type.
+            // Anthropic uses a different API shape and does not accept input_audio.
+            use oi_kit_providers::declarative::ProviderEngine;
+            match cfg.engine {
+                ProviderEngine::OpenAI | ProviderEngine::Ollama => {}
+                ProviderEngine::Anthropic => {
+                    anyhow::bail!(
+                        "Provider '{}' uses the Anthropic engine which does not support \
                      the input_audio content type for model-native dictation",
-                    provider_name
-                )
+                        provider_name
+                    )
+                }
             }
+            // Resolve env var placeholders (e.g. ${LMSTUDIO_HOST}) in base_url
+            if let Some(ref env_vars) = cfg.env_vars {
+                cfg.base_url =
+                    crate::config::declarative_providers::expand_env_vars(&cfg.base_url, env_vars)?;
+            }
+            let api_key = if cfg.api_key_env.is_empty() {
+                String::new()
+            } else if cfg.requires_auth {
+                required_secret(config, &cfg.api_key_env)?
+            } else {
+                optional_secret(config, &cfg.api_key_env)?.unwrap_or_default()
+            };
+            let headers = cfg.headers.clone();
+            return Ok(ModelNativeResolved {
+                api_key,
+                base_url: require_non_empty(cfg.base_url, "provider base_url")?,
+                headers,
+            });
         }
-        // Resolve env var placeholders (e.g. ${LMSTUDIO_HOST}) in base_url
-        if let Some(ref env_vars) = cfg.env_vars {
-            cfg.base_url =
-                crate::config::declarative_providers::expand_env_vars(&cfg.base_url, env_vars)?;
-        }
-        let api_key = if cfg.api_key_env.is_empty() {
-            String::new()
-        } else if cfg.requires_auth {
-            config.get_secret::<String>(&cfg.api_key_env).map_err(|_| {
-                anyhow::anyhow!(
-                    "API key '{}' required for model-native dictation but not configured",
-                    cfg.api_key_env
-                )
-            })?
-        } else {
-            // Auth is optional (e.g. LM Studio, llama-swap) — use the key
-            // if configured, but tolerate it being absent.
-            config
-                .get_secret::<String>(&cfg.api_key_env)
-                .unwrap_or_default()
-        };
-        let headers = cfg.headers.clone();
-        return Ok(ModelNativeResolved {
-            api_key,
-            base_url: cfg.base_url,
-            headers,
-        });
+        Err(error)
+            if error
+                .downcast_ref::<crate::config::declarative_providers::ProviderNotFound>()
+                .is_some() => {}
+        Err(error) => return Err(error),
     }
 
-    // Fallback: well-known providers resolved from env vars.
-    //
-    // OpenAI resolution mirrors openai_def.rs::resolve_base_url():
-    //   1. OPENAI_HOST env var (session override, deprecated but honoured)
-    //   2. OPENAI_BASE_URL (env or config) - ecosystem-standard
-    //   3. OPENAI_HOST from config - persisted by goose configure
-    //   4. Default https://api.openai.com
+    // Fallback: well-known providers resolved from their current configuration keys.
     match provider_name {
         "openai" => {
-            let api_key = config
-                .get_secret::<String>("OPENAI_API_KEY")
-                .unwrap_or_default();
-            let base_url = if let Ok(h) = std::env::var("OPENAI_HOST") {
-                h
-            } else if let Ok(u) = config.get_param::<String>("OPENAI_BASE_URL") {
-                let trimmed = u.trim().to_string();
-                if trimmed.is_empty() {
-                    "https://api.openai.com".to_string()
-                } else {
-                    trimmed
-                }
-            } else {
-                config
-                    .get_param::<String>("OPENAI_HOST")
-                    .unwrap_or_else(|_| "https://api.openai.com".to_string())
-            };
+            let api_key = optional_secret(config, "OPENAI_API_KEY")?.unwrap_or_default();
+            let base_url = configured_openai_base_url(config)?;
             // Forward OPENAI_CUSTOM_HEADERS, OPENAI_ORGANIZATION, and
             // OPENAI_PROJECT so that org/project-scoped and proxy setups
             // work identically to normal chat (see openai_def.rs).
-            let mut headers: std::collections::HashMap<String, String> = config
-                .get_secret::<String>("OPENAI_CUSTOM_HEADERS")
-                .ok()
-                .map(crate::providers::openai::parse_custom_headers)
-                .unwrap_or_default();
-            if let Ok(org) = config.get_param::<String>("OPENAI_ORGANIZATION") {
+            let mut headers: std::collections::HashMap<String, String> =
+                optional_secret(config, "OPENAI_CUSTOM_HEADERS")?
+                    .map(crate::providers::openai::parse_custom_headers)
+                    .unwrap_or_default();
+            if let Some(org) = optional_param(config, "OPENAI_ORGANIZATION")? {
                 headers.insert("OpenAI-Organization".to_string(), org);
             }
-            if let Ok(project) = config.get_param::<String>("OPENAI_PROJECT") {
+            if let Some(project) = optional_param(config, "OPENAI_PROJECT")? {
                 headers.insert("OpenAI-Project".to_string(), project);
             }
             let headers = if headers.is_empty() {
@@ -619,14 +596,12 @@ fn resolve_model_native_config(
             })
         }
         "openrouter" => {
-            let api_key = config
-                .get_secret::<String>("OPENROUTER_API_KEY")
-                .unwrap_or_default();
-            let base_url = normalize_openrouter_base_url(
-                &config
-                    .get_param::<String>("OPENROUTER_HOST")
-                    .unwrap_or_else(|_| "https://openrouter.ai/api/v1".to_string()),
-            );
+            let api_key = required_secret(config, "OPENROUTER_API_KEY")?;
+            let base_url = normalize_openrouter_base_url(&param_or(
+                config,
+                "OPENROUTER_HOST",
+                "https://openrouter.ai/api/v1",
+            )?);
             Ok(ModelNativeResolved {
                 api_key,
                 base_url,
@@ -634,12 +609,8 @@ fn resolve_model_native_config(
             })
         }
         "groq" => {
-            let api_key = config
-                .get_secret::<String>("GROQ_API_KEY")
-                .unwrap_or_default();
-            let base_url = config
-                .get_param::<String>("GROQ_HOST")
-                .unwrap_or_else(|_| "https://api.groq.com/openai".to_string());
+            let api_key = required_secret(config, "GROQ_API_KEY")?;
+            let base_url = param_or(config, "GROQ_HOST", "https://api.groq.com/openai")?;
             Ok(ModelNativeResolved {
                 api_key,
                 base_url,
@@ -647,9 +618,7 @@ fn resolve_model_native_config(
             })
         }
         "ollama" => {
-            let base_url = config
-                .get_param::<String>("OLLAMA_HOST")
-                .unwrap_or_else(|_| "http://localhost:11434".to_string());
+            let base_url = param_or(config, "OLLAMA_HOST", "http://localhost:11434")?;
             Ok(ModelNativeResolved {
                 api_key: String::new(),
                 base_url,
@@ -660,25 +629,16 @@ fn resolve_model_native_config(
             // Google Gemini OpenAI-compatible endpoint lives at /v1beta/openai.
             // The default includes this path so /chat/completions is appended
             // correctly by the caller.
-            let has_custom_host = config.get_param::<String>("GOOGLE_HOST").is_ok();
-            let api_key = if has_custom_host {
+            let custom_host = optional_param(config, "GOOGLE_HOST")?;
+            let api_key = if custom_host.is_some() {
                 // Custom host may not require auth (e.g. local proxy)
-                config
-                    .get_secret::<String>("GOOGLE_API_KEY")
-                    .unwrap_or_default()
+                optional_secret(config, "GOOGLE_API_KEY")?.unwrap_or_default()
             } else {
-                config.get_secret::<String>("GOOGLE_API_KEY").map_err(|_| {
-                    anyhow::anyhow!(
-                        "GOOGLE_API_KEY required for model-native dictation \
-                         with the hosted Gemini endpoint"
-                    )
-                })?
+                required_secret(config, "GOOGLE_API_KEY")?
             };
-            let base_url = config
-                .get_param::<String>("GOOGLE_HOST")
-                .unwrap_or_else(|_| {
-                    "https://generativelanguage.googleapis.com/v1beta/openai".to_string()
-                });
+            let base_url = custom_host.unwrap_or_else(|| {
+                "https://generativelanguage.googleapis.com/v1beta/openai".to_string()
+            });
             Ok(ModelNativeResolved {
                 api_key,
                 base_url,
@@ -703,8 +663,8 @@ mod tests {
     use super::{
         all_providers, build_api_client, get_provider_def, normalize_openrouter_base_url,
         openai_dictation_target, parse_model_transcription_response, parse_transcription_response,
-        resolve_openai_base_url_target, DictationProvider, MAX_TRANSCRIPTION_ERROR_PREVIEW_BYTES,
-        MAX_TRANSCRIPTION_RESPONSE_BYTES, OPENAI_VERSIONLESS_TRANSCRIPTIONS_PATH,
+        DictationProvider, MAX_TRANSCRIPTION_RESPONSE_BYTES,
+        OPENAI_VERSIONLESS_TRANSCRIPTIONS_PATH,
     };
     use test_case::test_case;
     use wiremock::matchers::{method, path};
@@ -736,11 +696,10 @@ mod tests {
 
     #[test]
     fn openai_dictation_target_preserves_prefix_and_query_params() {
-        let (host, query_params, endpoint_path) = openai_dictation_target(
-            "https://user:pass@gateway.example.com/openai/v1?api-version=2024-02-01",
-        )
-        .unwrap();
-        assert_eq!(host, "https://user:pass@gateway.example.com/openai");
+        let (host, query_params, endpoint_path) =
+            openai_dictation_target("https://gateway.example.com/openai/v1?api-version=2024-02-01")
+                .unwrap();
+        assert_eq!(host, "https://gateway.example.com/openai");
         assert_eq!(
             query_params,
             vec![("api-version".to_string(), "2024-02-01".to_string())]
@@ -764,13 +723,6 @@ mod tests {
         assert_eq!(host, "https://api.openai.com");
         assert!(query_params.is_empty());
         assert_eq!(endpoint_path, "v1/audio/transcriptions");
-    }
-
-    #[test]
-    fn resolve_openai_base_url_target_ignores_blank_values() {
-        assert!(resolve_openai_base_url_target(Some("   "))
-            .unwrap()
-            .is_none());
     }
 
     #[test]
@@ -864,9 +816,7 @@ mod tests {
             .unwrap_err()
             .to_string();
 
-        assert!(message.starts_with("API error: "));
-        assert!(message.contains("[truncated]"));
-        assert!(!message.contains("exceeds the 1048576 byte limit"));
+        assert_eq!(message, "Dictation provider rejected the request");
     }
 
     #[tokio::test]
@@ -880,20 +830,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn transcription_truncates_provider_error_diagnostics() {
+    async fn transcription_does_not_expose_provider_error_body() {
         let omitted_detail = "not included in the diagnostic";
-        let body = format!(
-            "provider unavailable: {}{}",
-            "x".repeat(MAX_TRANSCRIPTION_ERROR_PREVIEW_BYTES),
-            omitted_detail
-        );
+        let body = format!("provider unavailable: {omitted_detail}");
         let (_server, response) = mock_transcription_response(500, body).await;
 
         let error = parse_transcription_response(response).await.unwrap_err();
         let message = error.to_string();
 
-        assert!(message.contains("provider unavailable"));
-        assert!(message.contains("[truncated]"));
+        assert_eq!(message, "Dictation provider rejected the request");
         assert!(!message.contains(omitted_detail));
     }
 
@@ -941,13 +886,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn model_transcription_truncates_error_diagnostics() {
+    async fn model_transcription_does_not_expose_provider_error_body() {
         let omitted_detail = "not included in the diagnostic";
-        let body = format!(
-            "model provider unavailable: {}{}",
-            "x".repeat(MAX_TRANSCRIPTION_ERROR_PREVIEW_BYTES),
-            omitted_detail
-        );
+        let body = format!("model provider unavailable: {omitted_detail}");
         let (_server, response) = mock_transcription_response(500, body).await;
 
         let message = parse_model_transcription_response(response)
@@ -955,8 +896,7 @@ mod tests {
             .unwrap_err()
             .to_string();
 
-        assert!(message.contains("model provider unavailable"));
-        assert!(message.contains("[truncated]"));
+        assert_eq!(message, "Model-native transcription request was rejected");
         assert!(!message.contains(omitted_detail));
     }
 }

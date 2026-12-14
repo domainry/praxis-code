@@ -455,8 +455,8 @@ fn build_download_url(repo_id: &str, filename: &str) -> String {
 
 async fn optional_hf_token(
     token: impl std::future::Future<Output = Result<Option<String>>>,
-) -> Option<String> {
-    token.await.ok().flatten()
+) -> Result<Option<String>> {
+    token.await
 }
 
 fn parent_components(filename: &str) -> Vec<&str> {
@@ -1751,17 +1751,19 @@ mod tests {
 
     #[tokio::test]
     async fn optional_hf_token_returns_resolved_token() {
-        let token = optional_hf_token(async { Ok(Some("token".to_string())) }).await;
+        let token = optional_hf_token(async { Ok(Some("token".to_string())) })
+            .await
+            .unwrap();
 
         assert_eq!(token.as_deref(), Some("token"));
     }
 
     #[tokio::test]
-    async fn optional_hf_token_ignores_resolution_errors() {
-        let token =
+    async fn optional_hf_token_propagates_resolution_errors() {
+        let result =
             optional_hf_token(async { Err(anyhow::anyhow!("refresh token revoked")) }).await;
 
-        assert_eq!(token, None);
+        assert!(result.is_err());
     }
 
     #[test]
@@ -1887,7 +1889,7 @@ mod tests {
 
 async fn hf_client() -> Result<HFClient> {
     let mut builder = HFClient::builder().user_agent("goose-ai-agent");
-    if let Some(token) = optional_hf_token(huggingface_auth::resolve_token_async()).await {
+    if let Some(token) = optional_hf_token(huggingface_auth::resolve_token_async()).await? {
         builder = builder.token(token);
     }
     builder.build().map_err(Into::into)

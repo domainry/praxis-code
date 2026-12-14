@@ -16,15 +16,12 @@ impl Paths {
                 DirType::AgentsHome => base.join(".agents"),
             }
         } else {
-            // NOTE: "Block" is kept here for backwards compatibility with existing
-            // user config/data directories (e.g. ~/Library/Application Support/Block/goose/).
-            // Changing this would orphan existing installations.
             let strategy = choose_app_strategy(AppStrategyArgs {
-                top_level_domain: "Block".to_string(),
-                author: "Block".to_string(),
-                app_name: "goose".to_string(),
+                top_level_domain: "com".to_string(),
+                author: "Domainry".to_string(),
+                app_name: "Praxis Code".to_string(),
             })
-            .expect("goose requires a home dir");
+            .expect("Praxis Code requires a home directory");
 
             match dir_type {
                 DirType::Config => strategy.config_dir(),

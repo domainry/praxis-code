@@ -280,7 +280,7 @@ impl From<SuccessCheck> for RecipeSuccessCheckDto {
 }
 
 fn extension_from_dto(dto: RecipeExtensionDto) -> Result<ExtensionConfig> {
-    Ok(match dto {
+    let config = match dto {
         RecipeExtensionDto::Builtin {
             name,
             description,
@@ -320,18 +320,24 @@ fn extension_from_dto(dto: RecipeExtensionDto) -> Result<ExtensionConfig> {
             cwd,
             bundled,
             available_tools,
-        } => ExtensionConfig::External(oi_kit_agent::extension::ExtensionConfig::Stdio {
-            name,
-            description: description.unwrap_or_default(),
-            cmd,
-            args,
-            envs: Envs::new(envs),
-            env_keys,
-            timeout,
-            cwd,
-            bundled,
-            available_tools: available_tools.unwrap_or_default(),
-        }),
+        } => {
+            anyhow::ensure!(
+                envs.is_empty(),
+                "recipe extensions cannot contain inline environment values"
+            );
+            ExtensionConfig::External(oi_kit_agent::extension::ExtensionConfig::Stdio {
+                name,
+                description: description.unwrap_or_default(),
+                cmd,
+                args,
+                envs: Envs::default(),
+                env_keys,
+                timeout,
+                cwd,
+                bundled,
+                available_tools: available_tools.unwrap_or_default(),
+            })
+        }
         RecipeExtensionDto::StreamableHttp {
             name,
             description,
@@ -346,22 +352,30 @@ fn extension_from_dto(dto: RecipeExtensionDto) -> Result<ExtensionConfig> {
             scopes,
             bundled,
             available_tools,
-        } => ExtensionConfig::External(oi_kit_agent::extension::ExtensionConfig::StreamableHttp {
-            name,
-            description: description.unwrap_or_default(),
-            uri,
-            envs: Envs::new(envs),
-            env_keys,
-            headers,
-            timeout,
-            socket,
-            client_id,
-            client_secret_key,
-            scopes,
-            bundled,
-            available_tools: available_tools.unwrap_or_default(),
-        }),
-    })
+        } => {
+            anyhow::ensure!(
+                envs.is_empty(),
+                "recipe extensions cannot contain inline environment values"
+            );
+            ExtensionConfig::External(oi_kit_agent::extension::ExtensionConfig::StreamableHttp {
+                name,
+                description: description.unwrap_or_default(),
+                uri,
+                envs: Envs::default(),
+                env_keys,
+                headers,
+                timeout,
+                socket,
+                client_id,
+                client_secret_key,
+                scopes,
+                bundled,
+                available_tools: available_tools.unwrap_or_default(),
+            })
+        }
+    };
+    crate::config::extensions::validate_persisted_extension_config(&config)?;
+    Ok(config)
 }
 
 fn extension_to_dto(extension: ExtensionConfig) -> Result<RecipeExtensionDto> {
@@ -504,7 +518,7 @@ mod tests {
                     description: Some("Local tool".to_string()),
                     cmd: "goose-mcp".to_string(),
                     args: vec!["run".to_string()],
-                    envs: HashMap::from([("LOCAL_MODE".to_string(), "true".to_string())]),
+                    envs: HashMap::new(),
                     env_keys: vec!["API_KEY".to_string()],
                     timeout: Some(60),
                     cwd: Some("/tmp".to_string()),
@@ -515,9 +529,9 @@ mod tests {
                     name: "remote".to_string(),
                     description: Some("Remote tool".to_string()),
                     uri: "http://localhost:3000/mcp".to_string(),
-                    envs: HashMap::from([("REMOTE_MODE".to_string(), "true".to_string())]),
+                    envs: HashMap::new(),
                     env_keys: vec!["TOKEN".to_string()],
-                    headers: HashMap::from([("X-Test".to_string(), "true".to_string())]),
+                    headers: HashMap::from([("X-Test".to_string(), "${TOKEN}".to_string())]),
                     timeout: Some(30),
                     socket: None,
                     client_id: None,
@@ -588,10 +602,12 @@ mod tests {
         match &recipe.extensions.as_ref().unwrap()[1] {
             ExtensionConfig::External(oi_kit_agent::extension::ExtensionConfig::Stdio {
                 envs,
+                env_keys,
                 available_tools,
                 ..
             }) => {
-                assert_eq!(envs.get_env()["LOCAL_MODE"], "true");
+                assert!(envs.get_env().is_empty());
+                assert_eq!(env_keys, &vec!["API_KEY".to_string()]);
                 assert_eq!(available_tools, &vec!["run".to_string()]);
             }
             extension => panic!("expected stdio extension, got {extension:?}"),
@@ -600,11 +616,13 @@ mod tests {
             ExtensionConfig::External(
                 oi_kit_agent::extension::ExtensionConfig::StreamableHttp {
                     envs,
+                    env_keys,
                     available_tools,
                     ..
                 },
             ) => {
-                assert_eq!(envs.get_env()["REMOTE_MODE"], "true");
+                assert!(envs.get_env().is_empty());
+                assert_eq!(env_keys, &vec!["TOKEN".to_string()]);
                 assert_eq!(available_tools, &vec!["fetch".to_string()]);
             }
             extension => panic!("expected streamable_http extension, got {extension:?}"),
@@ -622,9 +640,9 @@ mod tests {
         assert_eq!(serialized["parameters"][0]["input_type"], json!("select"));
         assert_eq!(serialized["retry"]["checks"][0]["type"], json!("shell"));
         assert_eq!(serialized["extensions"][0]["available_tools"][0], "shell");
-        assert_eq!(serialized["extensions"][1]["envs"]["LOCAL_MODE"], "true");
+        assert_eq!(serialized["extensions"][1]["env_keys"][0], "API_KEY");
         assert_eq!(serialized["extensions"][1]["available_tools"][0], "run");
-        assert_eq!(serialized["extensions"][2]["envs"]["REMOTE_MODE"], "true");
+        assert_eq!(serialized["extensions"][2]["env_keys"][0], "TOKEN");
         assert_eq!(serialized["extensions"][2]["available_tools"][0], "fetch");
     }
 }

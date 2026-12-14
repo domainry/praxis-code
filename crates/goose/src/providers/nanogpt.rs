@@ -45,21 +45,15 @@ impl NanoGptProvider {
     async fn check_subscription(
         api_key: &str,
         tls_config: Option<crate::providers::api_client::TlsConfig>,
-    ) -> bool {
-        let client = match Self::build_client(NANOGPT_SUBSCRIPTION_HOST, api_key, tls_config) {
-            Ok(c) => c,
-            Err(_) => return false,
-        };
-
-        match client.response_get("usage").await {
-            Ok(resp) => resp
-                .json::<serde_json::Value>()
-                .await
-                .ok()
-                .and_then(|json| json.get("active")?.as_bool())
-                .unwrap_or(false),
-            Err(_) => false,
-        }
+    ) -> Result<bool> {
+        let client = Self::build_client(NANOGPT_SUBSCRIPTION_HOST, api_key, tls_config)?;
+        let response = handle_status(client.response_get("usage").await?).await?;
+        let payload: serde_json::Value =
+            oi_kit_providers::http_status::read_json_response(response).await?;
+        payload
+            .get("active")
+            .and_then(serde_json::Value::as_bool)
+            .ok_or_else(|| anyhow::anyhow!("NanoGPT subscription response is invalid"))
     }
 
     pub async fn from_env(
@@ -68,7 +62,7 @@ impl NanoGptProvider {
         let config = crate::config::Config::global();
         let api_key: String = config.get_secret(NANOGPT_API_KEY)?;
 
-        let is_subscription = Self::check_subscription(&api_key, tls_config.clone()).await;
+        let is_subscription = Self::check_subscription(&api_key, tls_config.clone()).await?;
         let host = if is_subscription {
             tracing::debug!("NanoGPT subscription active, using subscription endpoint");
             NANOGPT_SUBSCRIPTION_HOST.to_string()
@@ -123,30 +117,16 @@ impl Provider for NanoGptProvider {
             .api_client
             .request("models?detailed=true")
             .response_get()
-            .await
-            .map_err(|e| {
-                ProviderError::RequestFailed(format!(
-                    "Failed to fetch models from NanoGPT API: {}",
-                    e
-                ))
-            })?;
+            .await?;
+        let response = handle_status(response).await?;
 
-        let json: serde_json::Value = response.json().await.map_err(|e| {
-            ProviderError::RequestFailed(format!(
-                "Failed to parse NanoGPT models API response as JSON: {}",
-                e
-            ))
-        })?;
+        let json: serde_json::Value =
+            oi_kit_providers::http_status::read_json_response(response).await?;
 
-        if let Some(err_obj) = json.get("error") {
-            let msg = err_obj
-                .get("message")
-                .and_then(|v| v.as_str())
-                .unwrap_or("unknown error");
-            return Err(ProviderError::RequestFailed(format!(
-                "NanoGPT API returned an error: {}",
-                msg
-            )));
+        if json.get("error").is_some() {
+            return Err(ProviderError::RequestFailed(
+                "NanoGPT models API returned an error".to_string(),
+            ));
         }
 
         let data = json.get("data").and_then(|v| v.as_array()).ok_or_else(|| {
@@ -204,8 +184,8 @@ impl Provider for NanoGptProvider {
                 handle_status(resp).await
             })
             .await
-            .inspect_err(|e| {
-                let _ = log.error(e);
+            .inspect_err(|_| {
+                let _ = log.request_failed();
             })?;
 
         stream_openai_compat(response, log)

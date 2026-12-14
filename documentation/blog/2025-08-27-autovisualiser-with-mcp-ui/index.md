@@ -14,7 +14,7 @@ Data visualization just got a major upgrade in Goose. With the new MCP-UI auto v
 
 ## What is Auto Visualiser?
 
-[Auto Visualiser](/docs/mcp/autovisualiser-mcp) is a built-in extension that integrates with [Goose's MCP-UI system](/docs/guides/interactive-chat/) to automatically generate visual representations of data as you work. 
+Auto Visualiser was a built-in extension that integrated with [Goose's MCP-UI system](/docs/guides/interactive-chat/) to automatically generate visual representations of data as you work.
 
 ![switch](switch.png)
 
@@ -50,7 +50,7 @@ There are currently several families of things it can show:
 
 ---
 
-*Ready to see your data? [Enable the Auto Visualiser extension](/docs/mcp/autovisualiser-mcp#configuration) in Goose.*
+> This post documents a historical upstream Goose feature that is not shipped by Praxis Code.
 
 <head>
   <meta property="og:title" content="Auto Visualiser with MCP-UI" />

@@ -17,6 +17,8 @@ const MANIFESTS: [&str; 3] = [
     "plugin.json",
 ];
 const FORMAT: &str = "open-plugins";
+const MAX_PLUGIN_JSON_BYTES: usize = 1024 * 1024;
+const MAX_PLUGIN_SKILL_BYTES: usize = 128 * 1024;
 
 const COMPONENT_MARKERS: &[&str] = &["hooks/hooks.json", "commands", "agents", ".mcp.json"];
 
@@ -158,7 +160,13 @@ pub(in crate::plugins) fn read_manifest(
 ) -> Result<OpenPluginsManifest> {
     let mut manifest = match manifest_path(plugin_dir) {
         Some(manifest_path) => {
-            serde_json::from_str::<OpenPluginsManifest>(&fs::read_to_string(&manifest_path)?)
+            let content = read_plugin_file(plugin_dir, &manifest_path, MAX_PLUGIN_JSON_BYTES)?;
+            crate::security::prompt_source::PromptSourcePolicy::inspect(
+                manifest_path.strip_prefix(plugin_dir).ok(),
+                &content,
+            )
+            .map_err(|_| anyhow::anyhow!("Plugin manifest contains unsafe credential material"))?;
+            serde_json::from_str::<OpenPluginsManifest>(&content)
                 .with_context(|| format!("Failed to parse {}", manifest_path.display()))?
         }
         None => OpenPluginsManifest {
@@ -262,7 +270,13 @@ fn validate_mcp_servers(
         if !path.is_file() {
             continue;
         }
-        let value = serde_json::from_str::<serde_json::Value>(&fs::read_to_string(&path)?)
+        let content = read_plugin_file(plugin_dir, &path, MAX_PLUGIN_JSON_BYTES)?;
+        crate::security::prompt_source::PromptSourcePolicy::inspect(
+            path.strip_prefix(plugin_dir).ok(),
+            &content,
+        )
+        .map_err(|_| anyhow::anyhow!("Plugin MCP config contains unsafe credential material"))?;
+        let value = serde_json::from_str::<serde_json::Value>(&content)
             .with_context(|| format!("Failed to parse {}", path.display()))?;
         crate::plugins::mcp_servers::validate_mcp_server_document(&value)?;
     }
@@ -443,7 +457,9 @@ fn collect_skill_candidate(
         return Ok(());
     }
 
-    let raw = fs::read_to_string(&skill_file)?;
+    let raw = read_plugin_file(plugin_dir, &skill_file, MAX_PLUGIN_SKILL_BYTES)?;
+    crate::security::prompt_source::PromptSourcePolicy::inspect(Some(&skill_file), &raw)
+        .map_err(|_| anyhow::anyhow!("Plugin Skill is not safe for model context"))?;
     let name = extract_skill_name(&raw).unwrap_or_else(|| {
         skill_dir
             .file_name()
@@ -468,10 +484,26 @@ fn extract_skill_name(raw: &str) -> Option<String> {
 }
 
 fn rewrite_skill_name(skill_file: &Path, name: &str) -> Result<()> {
-    let raw = fs::read_to_string(skill_file)?;
+    let skill_dir = skill_file
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("Plugin Skill has no parent directory"))?;
+    let raw = crate::skills::read_source_file_with_limit(
+        skill_dir,
+        Path::new("SKILL.md"),
+        MAX_PLUGIN_SKILL_BYTES,
+    )?;
+    crate::security::prompt_source::PromptSourcePolicy::inspect(Some(skill_file), &raw)
+        .map_err(|_| anyhow::anyhow!("Plugin Skill is not safe for model context"))?;
     let rewritten = rewrite_skill_content_name(&raw, name)?;
-    fs::write(skill_file, rewritten)?;
+    crate::skills::write_source_file(skill_dir, Path::new("SKILL.md"), rewritten.as_bytes())?;
     Ok(())
+}
+
+fn read_plugin_file(plugin_dir: &Path, path: &Path, max_bytes: usize) -> Result<String> {
+    let relative = path
+        .strip_prefix(plugin_dir)
+        .map_err(|_| anyhow::anyhow!("Plugin source path escapes its root"))?;
+    crate::skills::read_source_file_with_limit(plugin_dir, relative, max_bytes).map_err(Into::into)
 }
 
 fn rewrite_skill_content_name(raw: &str, name: &str) -> Result<String> {

@@ -21,7 +21,7 @@ use crate::formats::openai_responses::{
 use crate::http_status::{extract_request_id, read_json_response};
 use crate::images::ImageFormat;
 use crate::openai_compatible::{
-    annotate_request_id, handle_response_openai_compat, handle_status, stream_openai_compat,
+    annotate_request_id, handle_response, handle_status, stream_openai_compat,
     stream_responses_compat,
 };
 use crate::request_log::{start_log, LoggerHandleExt};
@@ -100,9 +100,36 @@ pub fn ensure_url_scheme(raw_url: &str) -> String {
 
 pub fn parse_openai_base_url(raw_url: &str) -> Result<OpenAiBaseUrlParts> {
     let raw_url = ensure_url_scheme(raw_url);
-    let raw_url = raw_url.as_str();
-    let parsed = url::Url::parse(raw_url)
-        .map_err(|e| anyhow::anyhow!("Invalid OPENAI_BASE_URL '{}': {}", raw_url, e))?;
+    let parsed = url::Url::parse(&raw_url)
+        .map_err(|_| anyhow::anyhow!("OPENAI_BASE_URL is not a valid URL"))?;
+    anyhow::ensure!(
+        matches!(parsed.scheme(), "http" | "https"),
+        "OPENAI_BASE_URL must use HTTP or HTTPS"
+    );
+    anyhow::ensure!(
+        parsed.host().is_some(),
+        "OPENAI_BASE_URL must include a host"
+    );
+    anyhow::ensure!(
+        parsed.username().is_empty() && parsed.password().is_none(),
+        "OPENAI_BASE_URL must not contain credentials"
+    );
+    anyhow::ensure!(
+        parsed.fragment().is_none(),
+        "OPENAI_BASE_URL must not contain a fragment"
+    );
+    if parsed.scheme() == "http" {
+        let loopback = match parsed.host() {
+            Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+            Some(url::Host::Ipv4(address)) => address.is_loopback(),
+            Some(url::Host::Ipv6(address)) => address.is_loopback(),
+            None => false,
+        };
+        anyhow::ensure!(
+            loopback,
+            "OPENAI_BASE_URL must use HTTPS unless the host is loopback"
+        );
+    }
 
     let authority = parsed[..url::Position::BeforePath].to_string();
     let query_params: Vec<(String, String)> = parsed
@@ -401,19 +428,16 @@ impl OpenAiProvider {
             Err(ProviderError::RequestFailed(message))
                 if is_encrypted_reasoning_error(&message) =>
             {
-                tracing::warn!(
-                    error = %message,
-                    "API rejected replayed reasoning; retrying once without it"
-                );
-                let _ = log.error(&message);
+                tracing::warn!("API rejected replayed reasoning; retrying once without it");
+                let _ = log.request_failed();
                 strip_reasoning_items(&mut payload);
                 log = start_log(model_config, &payload)?;
                 self.post_responses(model_config, &payload).await
             }
             other => other,
         }
-        .inspect_err(|e| {
-            let _ = log.error(e);
+        .inspect_err(|_| {
+            let _ = log.request_failed();
         })?;
         if self.supports_streaming {
             stream_responses_compat(response, log)
@@ -683,25 +707,22 @@ impl OpenAiProvider {
         let response = self.api_client.request(&models_path).response_get().await?;
 
         if response.status() == StatusCode::NOT_FOUND {
-            let body = response.text().await.unwrap_or_default();
-            return Err(ProviderError::EndpointNotFound(body));
+            return Err(ProviderError::EndpointNotFound(
+                "models endpoint not found".to_string(),
+            ));
         }
 
         let response = handle_status(response).await?;
-
-        let body = response.bytes().await.map_err(|e| {
-            ProviderError::NetworkError(format!("Failed to read response body: {}", e))
-        })?;
-        let json: serde_json::Value = serde_json::from_slice(&body).map_err(|e| {
-            ProviderError::EndpointNotFound(format!("Response body is not valid JSON: {}", e))
+        let json: serde_json::Value = read_json_response(response).await.map_err(|_| {
+            ProviderError::EndpointNotFound(
+                "models endpoint returned an invalid response".to_string(),
+            )
         })?;
 
-        if let Some(err_obj) = json.get("error").filter(|error| !error.is_null()) {
-            let msg = err_obj
-                .get("message")
-                .and_then(|v| v.as_str())
-                .unwrap_or("unknown error");
-            return Err(ProviderError::Authentication(msg.to_string()));
+        if json.get("error").is_some_and(|error| !error.is_null()) {
+            return Err(ProviderError::Authentication(
+                "models endpoint rejected the request".to_string(),
+            ));
         }
 
         parse_model_ids(&json)
@@ -717,7 +738,7 @@ impl OpenAiProvider {
         if response.status() == StatusCode::NOT_FOUND {
             return Ok(None);
         }
-        let json = handle_response_openai_compat(response).await.map_err(|error| {
+        let json = handle_response(response).await.map_err(|error| {
             if matches!(&error, ProviderError::RequestFailed(message) if message.contains("not valid JSON")) {
                 ProviderError::EndpointNotFound(error.to_string())
             } else {
@@ -783,15 +804,13 @@ impl ProviderDescriptor for OpenAiProvider {
             OPEN_AI_DOC_URL,
             vec![
                 ConfigKey::new("OPENAI_API_KEY", false, true, None, true),
-                ConfigKey::new("OPENAI_BASE_URL", false, false, None, false),
                 ConfigKey::new(
-                    "OPENAI_HOST",
-                    true,
+                    "OPENAI_BASE_URL",
                     false,
-                    Some("https://api.openai.com"),
+                    false,
+                    Some("https://api.openai.com/v1"),
                     false,
                 ),
-                ConfigKey::new("OPENAI_BASE_PATH", false, false, None, false),
                 ConfigKey::new("OPENAI_ORGANIZATION", false, false, None, false),
                 ConfigKey::new("OPENAI_PROJECT", false, false, None, false),
                 ConfigKey::new("OPENAI_CUSTOM_HEADERS", false, true, None, false),
@@ -962,8 +981,8 @@ impl Provider for OpenAiProvider {
                     handle_status(resp).await
                 })
                 .await
-                .inspect_err(|e| {
-                    let _ = log.error(e);
+                .inspect_err(|_| {
+                    let _ = log.request_failed();
                 })?;
 
             if self.supports_streaming {
@@ -1044,7 +1063,11 @@ pub fn from_declarative_config(
         None
     } else {
         match key_resolver.resolve_key(config.api_key_env.as_str()) {
-            Ok(key) => Some(key),
+            Ok(key) if !key.trim().is_empty() => Some(key),
+            Ok(_) if config.requires_auth => {
+                anyhow::bail!("required key {} was empty", config.api_key_env);
+            }
+            Ok(_) => None,
             Err(err) => {
                 if config.requires_auth {
                     anyhow::bail!("missing required key {}: {}", config.api_key_env, err);
@@ -1562,6 +1585,24 @@ mod tests {
         );
     }
 
+    #[test]
+    fn parse_openai_base_url_rejects_credential_bearing_urls() {
+        let error =
+            parse_openai_base_url("https://runtime:secret@gateway.example.com/v1").unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "OPENAI_BASE_URL must not contain credentials"
+        );
+        assert!(!error.to_string().contains("secret"));
+    }
+
+    #[test]
+    fn parse_openai_base_url_rejects_remote_plaintext_transport() {
+        assert!(parse_openai_base_url("http://gateway.example.com/v1").is_err());
+        assert!(parse_openai_base_url("http://127.0.0.1:8080/v1").is_ok());
+    }
+
     fn custom_config(base_url: &str) -> DeclarativeProviderConfig {
         DeclarativeProviderConfig {
             name: "test-openai".to_string(),
@@ -1599,9 +1640,10 @@ mod tests {
             ..crate::base::ModelInfo::new("unrecognized-static-model").with_context_limit(4096)
         }];
 
-        let provider = from_declarative_config(config, None, crate::declarative::EnvKeyResolver {})
-            .unwrap()
-            .build();
+        let provider =
+            from_declarative_config(config, None, crate::declarative::MapKeyResolver::default())
+                .unwrap()
+                .build();
 
         let models = provider.fetch_supported_model_info().await.unwrap();
 
@@ -1616,7 +1658,7 @@ mod tests {
         let provider = from_declarative_config(
             custom_config("http://[::1]:1234/v1"),
             None,
-            crate::declarative::EnvKeyResolver,
+            crate::declarative::MapKeyResolver::default(),
         )
         .unwrap()
         .build();
@@ -1629,7 +1671,7 @@ mod tests {
         let provider = from_declarative_config(
             custom_config("https://user:pass@gateway.example/v1"),
             None,
-            crate::declarative::EnvKeyResolver,
+            crate::declarative::MapKeyResolver::default(),
         )
         .unwrap()
         .build();

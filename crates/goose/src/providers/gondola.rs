@@ -57,9 +57,7 @@ impl ProviderDef for GondolaProvider {
         Box::pin(async move {
             let config = crate::config::Config::global();
             let api_key: String = config.get_secret("GONDOLA_API_KEY")?;
-            let host: String = config
-                .get_param("GONDOLA_HOST")
-                .unwrap_or_else(|_| GONDOLA_API_HOST.to_string());
+            let host: String = config.get_param_or("GONDOLA_HOST", GONDOLA_API_HOST.to_string())?;
 
             let api_client =
                 ApiClient::new_with_tls(host, AuthMethod::BearerToken(api_key), tls_config)?

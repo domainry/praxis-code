@@ -58,7 +58,7 @@ fn write_config(config_dir: &std::path::Path) {
     std::fs::create_dir_all(config_dir).unwrap();
     std::fs::write(
         config_dir.join(goose::config::base::CONFIG_YAML_NAME),
-        "GOOSE_MODEL: gpt-4o\nGOOSE_PROVIDER: openai\nGOOSE_DISABLE_KEYRING: true\n",
+        "active_provider: openai\nproviders:\n  openai:\n    enabled: true\n    model: gpt-4o\n    configured: true\nGOOSE_DISABLE_KEYRING: true\n",
     )
     .unwrap();
 }

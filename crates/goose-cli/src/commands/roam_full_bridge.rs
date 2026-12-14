@@ -58,7 +58,8 @@ impl AcpStreamServer for FullAcpBridge {
         let server = self.server.clone();
         let session_cwd = self.session_cwd.clone();
         Box::pin(async move {
-            tracing::info!(%client, "roaming: serving full ACP surface");
+            let _ = client;
+            tracing::info!("roaming: serving full ACP surface");
             let connection = server
                 .create_connection_with_session_cwd(Some(session_cwd))
                 .await?;

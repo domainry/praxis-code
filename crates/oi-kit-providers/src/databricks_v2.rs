@@ -3,7 +3,7 @@ use crate::formats::anthropic::{
     block_binding_behavior, AnthropicFormatOptions, PrefixMismatchBehavior, ANTHROPIC_PROVIDER_NAME,
 };
 use crate::formats::openai::{self, extract_reasoning_effort, is_openai_responses_model};
-use crate::http_status::{read_error_body, read_json_response};
+use crate::http_status::read_json_response;
 use crate::images::ImageFormat;
 use anyhow::{anyhow, Result};
 use async_stream::try_stream;
@@ -201,29 +201,39 @@ impl DatabricksV2Provider {
         format!("{}/{suffix}", self.gateway_path)
     }
 
-    pub fn load_retry_config(get_param: impl Fn(&str) -> Option<String>) -> RetryConfig {
-        let max_retries = get_param("DATABRICKS_MAX_RETRIES")
-            .and_then(|v| v.parse::<usize>().ok())
+    pub fn load_retry_config(
+        get_param: impl Fn(&str) -> Result<Option<String>>,
+    ) -> Result<RetryConfig> {
+        let max_retries = get_param("DATABRICKS_MAX_RETRIES")?
+            .map(|value| value.parse::<usize>())
+            .transpose()?
             .unwrap_or(DEFAULT_MAX_RETRIES);
 
-        let initial_interval_ms = get_param("DATABRICKS_INITIAL_RETRY_INTERVAL_MS")
-            .and_then(|v| v.parse::<u64>().ok())
+        let initial_interval_ms = get_param("DATABRICKS_INITIAL_RETRY_INTERVAL_MS")?
+            .map(|value| value.parse::<u64>())
+            .transpose()?
             .unwrap_or(DEFAULT_INITIAL_RETRY_INTERVAL_MS);
 
-        let backoff_multiplier = get_param("DATABRICKS_BACKOFF_MULTIPLIER")
-            .and_then(|v| v.parse::<f64>().ok())
+        let backoff_multiplier = get_param("DATABRICKS_BACKOFF_MULTIPLIER")?
+            .map(|value| value.parse::<f64>())
+            .transpose()?
             .unwrap_or(DEFAULT_BACKOFF_MULTIPLIER);
+        anyhow::ensure!(
+            backoff_multiplier.is_finite() && backoff_multiplier > 0.0,
+            "DATABRICKS_BACKOFF_MULTIPLIER must be a positive finite number"
+        );
 
-        let max_interval_ms = get_param("DATABRICKS_MAX_RETRY_INTERVAL_MS")
-            .and_then(|v| v.parse::<u64>().ok())
+        let max_interval_ms = get_param("DATABRICKS_MAX_RETRY_INTERVAL_MS")?
+            .map(|value| value.parse::<u64>())
+            .transpose()?
             .unwrap_or(DEFAULT_MAX_RETRY_INTERVAL_MS);
 
-        RetryConfig::new(
+        Ok(RetryConfig::new(
             max_retries,
             initial_interval_ms,
             backoff_multiplier,
             max_interval_ms,
-        )
+        ))
     }
 
     fn route_for_model(model_name: &str) -> DatabricksV2Route {
@@ -383,8 +393,8 @@ impl DatabricksV2Provider {
                 handle_status(resp).await
             })
             .await
-            .inspect_err(|e| {
-                let _ = log.error(e);
+            .inspect_err(|_| {
+                let _ = log.request_failed();
             })?;
 
         stream_responses_compat(response, log)
@@ -469,8 +479,8 @@ impl DatabricksV2Provider {
                 handle_status(resp).await
             })
             .await
-            .inspect_err(|e| {
-                let _ = log.error(e);
+            .inspect_err(|_| {
+                let _ = log.request_failed();
             })?;
 
         let stream = stream_openai_compat(response, log)?;
@@ -562,7 +572,7 @@ impl DatabricksV2Provider {
                 if block_binding_behavior(&retry) != Some(PrefixMismatchBehavior::DropBlock) {
                     Err(ProviderError::RequestFailed(message))
                 } else {
-                    let _ = log.error(&message);
+                    let _ = log.request_failed();
                     log = start_log(model_config, &retry)?;
                     self.post_anthropic_messages(model_config, &retry)
                         .await
@@ -573,8 +583,8 @@ impl DatabricksV2Provider {
             }
             other => other,
         }
-        .inspect_err(|e| {
-            let _ = log.error(e);
+        .inspect_err(|_| {
+            let _ = log.request_failed();
         })?;
 
         let stream = response.bytes_stream().map_err(io::Error::other);
@@ -724,9 +734,8 @@ impl DatabricksV2Provider {
                     || async {
                         let response = self.api_client.response_get(&path_with_query).await?;
                         if response.status().as_u16() == DATABRICKS_V2_TRANSIENT_GATEWAY_STATUS {
-                            let detail = read_error_body(response).await.unwrap_or_default();
                             return Err(ProviderError::ServerError(format!(
-                                "Databricks {label} returned {DATABRICKS_V2_TRANSIENT_GATEWAY_STATUS}: {detail}"
+                                "Databricks {label} returned {DATABRICKS_V2_TRANSIENT_GATEWAY_STATUS}"
                             )));
                         }
                         read_json_response(handle_status(response).await?).await
@@ -763,6 +772,20 @@ impl DatabricksV2Provider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_config_does_not_hide_invalid_values() {
+        assert!(DatabricksV2Provider::load_retry_config(|key| {
+            Ok((key == "DATABRICKS_INITIAL_RETRY_INTERVAL_MS")
+                .then(|| "not-a-duration".to_string()))
+        })
+        .is_err());
+
+        assert!(DatabricksV2Provider::load_retry_config(|key| {
+            Ok((key == "DATABRICKS_BACKOFF_MULTIPLIER").then(|| "NaN".to_string()))
+        })
+        .is_err());
+    }
 
     #[test]
     fn always_on_effort_mapping_preserves_supported_values() {

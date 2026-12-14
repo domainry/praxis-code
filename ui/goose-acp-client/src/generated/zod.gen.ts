@@ -1172,55 +1172,6 @@ export const zDefaultsSaveRequest_unstable = z.object({
  */
 export const zDefaultsClearRequest_unstable = z.record(z.string(), z.unknown());
 
-/**
- * Sources that onboarding knows how to discover and import.
- */
-export const zOnboardingImportSourceKind = z.enum(['goose_config', 'claude_desktop']);
-
-/**
- * Scan for existing goose and compatible app data that onboarding can import.
- */
-export const zOnboardingImportScanRequest_unstable = z.object({
-    sources: z.array(zOnboardingImportSourceKind).optional().default([])
-});
-
-export const zOnboardingImportCounts = z.object({
-    providers: z.int().gte(0),
-    extensions: z.int().gte(0),
-    sessions: z.int().gte(0),
-    skills: z.int().gte(0),
-    projects: z.int().gte(0),
-    preferences: z.int().gte(0)
-});
-
-export const zOnboardingImportCandidate = z.object({
-    id: z.string(),
-    sourceKind: zOnboardingImportSourceKind,
-    displayName: z.string(),
-    path: z.string(),
-    counts: zOnboardingImportCounts,
-    warnings: z.array(z.string()).optional().default([])
-});
-
-export const zOnboardingImportScanResponse_unstable = z.object({
-    candidates: z.array(zOnboardingImportCandidate)
-});
-
-/**
- * Import selected onboarding candidates.
- */
-export const zOnboardingImportApplyRequest_unstable = z.object({
-    candidateIds: z.array(z.string()).optional().default([]),
-    enableImportedExtensions: z.boolean().optional().default(false)
-});
-
-export const zOnboardingImportApplyResponse_unstable = z.object({
-    imported: zOnboardingImportCounts,
-    skipped: zOnboardingImportCounts,
-    warnings: z.array(z.string()).optional().default([]),
-    providerDefaults: zDefaultsReadResponse_unstable.nullish()
-});
-
 export const zSessionExportFormat = z.enum(['json', 'markdown']);
 
 /**
@@ -1239,11 +1190,21 @@ export const zExportSessionResponse_unstable = z.object({
     data: z.string()
 });
 
+export const zSessionImportFormat = z.enum([
+    'native',
+    'claude_code',
+    'codex',
+    'pi'
+]);
+
 /**
- * Import a session from a serialized session JSON string.
+ * Import a transcript into a new session using an explicit source format and
+ * caller-selected working directory.
  */
 export const zImportSessionRequest_unstable = z.object({
-    input: z.string()
+    input: z.string(),
+    format: zSessionImportFormat,
+    workingDir: z.string()
 });
 
 /**
@@ -2461,8 +2422,6 @@ export const zExtRequest = z.object({
             zDefaultsReadRequest_unstable,
             zDefaultsSaveRequest_unstable,
             zDefaultsClearRequest_unstable,
-            zOnboardingImportScanRequest_unstable,
-            zOnboardingImportApplyRequest_unstable,
             zExportSessionRequest_unstable,
             zImportSessionRequest_unstable,
             zEncodeRecipeRequest_unstable,
@@ -2567,8 +2526,6 @@ export const zExtResponse = z.union([
                 zConfigReadResponse_unstable,
                 zConfigReadAllResponse_unstable,
                 zDefaultsReadResponse_unstable,
-                zOnboardingImportScanResponse_unstable,
-                zOnboardingImportApplyResponse_unstable,
                 zExportSessionResponse_unstable,
                 zImportSessionResponse_unstable,
                 zEncodeRecipeResponse_unstable,

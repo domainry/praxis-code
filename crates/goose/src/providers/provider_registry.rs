@@ -1,7 +1,7 @@
 use super::api_client::TlsConfig;
 use super::base::{
-    ConfigKey, ManagedRuntimeProvider, ModelInfo, Provider, ProviderDef, ProviderExecutionRoute,
-    ProviderMetadata, ProviderType,
+    ConfigKey, ManagedRuntimeProvider, ModelInfo, Provider, ProviderCreationContext, ProviderDef,
+    ProviderExecutionRoute, ProviderMetadata, ProviderType,
 };
 use super::inventory::{InventoryIdentityInput, InventoryRegistration, InventoryResolvers};
 use crate::config::{DeclarativeProviderConfig, ExtensionConfig};
@@ -18,6 +18,7 @@ pub type ProviderConstructor = Arc<
             Option<PathBuf>,
             Option<TlsConfig>,
             bool,
+            ProviderCreationContext,
         ) -> BoxFuture<'static, Result<Arc<dyn Provider>>>
         + Send
         + Sync,
@@ -99,11 +100,25 @@ impl ProviderEntry {
         &self,
         extensions: Vec<ExtensionConfig>,
     ) -> Result<Arc<dyn Provider>> {
-        (self.constructor)(extensions, None, self.tls_config.clone(), true).await
+        (self.constructor)(
+            extensions,
+            None,
+            self.tls_config.clone(),
+            true,
+            ProviderCreationContext::default(),
+        )
+        .await
     }
 
     pub async fn create(&self, extensions: Vec<ExtensionConfig>) -> Result<Arc<dyn Provider>> {
-        (self.constructor)(extensions, None, self.tls_config.clone(), false).await
+        (self.constructor)(
+            extensions,
+            None,
+            self.tls_config.clone(),
+            false,
+            ProviderCreationContext::default(),
+        )
+        .await
     }
 
     pub async fn create_with_working_dir(
@@ -111,11 +126,26 @@ impl ProviderEntry {
         extensions: Vec<ExtensionConfig>,
         working_dir: PathBuf,
     ) -> Result<Arc<dyn Provider>> {
+        self.create_with_working_dir_and_context(
+            extensions,
+            working_dir,
+            ProviderCreationContext::default(),
+        )
+        .await
+    }
+
+    pub async fn create_with_working_dir_and_context(
+        &self,
+        extensions: Vec<ExtensionConfig>,
+        working_dir: PathBuf,
+        context: ProviderCreationContext,
+    ) -> Result<Arc<dyn Provider>> {
         (self.constructor)(
             extensions,
             Some(working_dir),
             self.tls_config.clone(),
             false,
+            context,
         )
         .await
     }
@@ -158,19 +188,26 @@ impl ProviderRegistry {
             name,
             ProviderEntry {
                 metadata,
-                constructor: Arc::new(|extensions, working_dir, tls_config, use_default_model| {
-                    Box::pin(async move {
-                        let provider = if use_default_model {
-                            F::from_env_with_default_model(extensions, tls_config).await?
-                        } else if let Some(working_dir) = working_dir {
-                            F::from_env_with_working_dir(extensions, working_dir, tls_config)
+                constructor: Arc::new(
+                    |extensions, working_dir, tls_config, use_default_model, context| {
+                        Box::pin(async move {
+                            let provider = if use_default_model {
+                                F::from_env_with_default_model(extensions, tls_config).await?
+                            } else if let Some(working_dir) = working_dir {
+                                F::from_env_with_working_dir_and_context(
+                                    extensions,
+                                    working_dir,
+                                    tls_config,
+                                    context,
+                                )
                                 .await?
-                        } else {
-                            F::from_env(extensions, tls_config).await?
-                        };
-                        Ok(Arc::new(provider) as Arc<dyn Provider>)
-                    })
-                }),
+                            } else {
+                                F::from_env(extensions, tls_config).await?
+                            };
+                            Ok(Arc::new(provider) as Arc<dyn Provider>)
+                        })
+                    },
+                ),
                 inventory_identity: inventory.identity,
                 inventory_configured: inventory.configured,
                 cleanup: None,
@@ -337,7 +374,7 @@ impl ProviderRegistry {
             config.name.clone(),
             ProviderEntry {
                 metadata: custom_metadata,
-                constructor: Arc::new(move |_extensions, _working_dir, tls_config, _| {
+                constructor: Arc::new(move |_extensions, _working_dir, tls_config, _, _context| {
                     let result = constructor(tls_config);
                     Box::pin(async move {
                         let provider = result?;

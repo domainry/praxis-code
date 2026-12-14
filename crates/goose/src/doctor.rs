@@ -7,10 +7,7 @@ use crate::conversation::message::Message;
 use crate::providers;
 use crate::providers::base::Provider;
 use crate::session::extension_data::EnabledExtensionsState;
-use crate::session::{
-    config_path, latest_llm_log_path, read_capped, read_tail, recent_cli_log_paths, Session,
-    SessionManager, SystemInfo,
-};
+use crate::session::{Session, SessionManager, SystemInfo};
 use oi_kit_providers::errors::ProviderError;
 
 pub(crate) const DEVELOPER_EXTENSION_REQUIRED_MESSAGE: &str = "**Goose Doctor**\n\n\
@@ -20,7 +17,7 @@ Enable it for this session and run `/doctor` again:\n\
 - Desktop: select **Developer** in the session extension selector.";
 
 pub async fn run(session_manager: &SessionManager, session: &Session) -> anyhow::Result<Message> {
-    if let Some(message) = require_developer_extension(session) {
+    if let Some(message) = require_developer_extension(session)? {
         return Ok(message);
     }
 
@@ -28,8 +25,8 @@ pub async fn run(session_manager: &SessionManager, session: &Session) -> anyhow:
         return Ok(msg);
     }
 
-    let info = SystemInfo::collect();
-    let extensions: Vec<String> = session_extensions(session)
+    let info = SystemInfo::collect()?;
+    let extensions: Vec<String> = session_extensions(session)?
         .iter()
         .map(ExtensionConfig::name)
         .collect();
@@ -37,28 +34,14 @@ pub async fn run(session_manager: &SessionManager, session: &Session) -> anyhow:
     let mut prompt = format!(
         "I ran /doctor because something seems off. Here's my system info:\n\n\
          {}\n\
-         Loaded extensions: {}\n\
-         Config file: {}\n",
+         Loaded extensions: {}\n",
         info.to_text(),
         if extensions.is_empty() {
             "none".to_string()
         } else {
             extensions.join(", ")
         },
-        config_path().display(),
     );
-
-    if let Some(path) = recent_cli_log_paths().into_iter().next() {
-        if let Some(tail) = read_tail(&path, 50) {
-            prompt.push_str(&format!("\nRecent CLI log:\n```\n{}\n```\n", tail));
-        }
-    }
-
-    if let Some(path) = latest_llm_log_path() {
-        if let Some(content) = read_capped(&path, 10_000) {
-            prompt.push_str(&format!("\nLast LLM request log:\n```\n{}\n```\n", content));
-        }
-    }
 
     prompt.push_str(
         "\nUse your tools to investigate what might be wrong. \
@@ -69,16 +52,17 @@ pub async fn run(session_manager: &SessionManager, session: &Session) -> anyhow:
     Ok(Message::user().with_text(prompt))
 }
 
-fn session_extensions(session: &Session) -> Vec<ExtensionConfig> {
+fn session_extensions(session: &Session) -> anyhow::Result<Vec<ExtensionConfig>> {
     EnabledExtensionsState::extensions_or_default(Some(&session.extension_data), Config::global())
 }
 
-fn require_developer_extension(session: &Session) -> Option<Message> {
-    let has_developer = session_extensions(session)
+fn require_developer_extension(session: &Session) -> anyhow::Result<Option<Message>> {
+    let has_developer = session_extensions(session)?
         .iter()
         .any(is_developer_platform_config);
 
-    (!has_developer).then(|| Message::assistant().with_text(DEVELOPER_EXTENSION_REQUIRED_MESSAGE))
+    Ok((!has_developer)
+        .then(|| Message::assistant().with_text(DEVELOPER_EXTENSION_REQUIRED_MESSAGE)))
 }
 
 fn is_developer_platform_config(config: &ExtensionConfig) -> bool {
@@ -265,12 +249,8 @@ fn describe_error(e: &ProviderError) -> String {
             "Authentication failed — check your API key. Run `goose configure` to update it."
                 .to_string()
         }
-        ProviderError::CreditsExhausted { top_up_url, .. } => {
-            let mut msg = "Credits exhausted.".to_string();
-            if let Some(url) = top_up_url {
-                msg.push_str(&format!(" Top up at: {}", url));
-            }
-            msg
+        ProviderError::CreditsExhausted { .. } => {
+            "Credits exhausted. Check your provider account.".to_string()
         }
         ProviderError::RateLimitExceeded { .. } => {
             "Rate limited — wait a moment and try again.".to_string()
@@ -299,7 +279,7 @@ mod tests {
         EnabledExtensionsState::new(Vec::new())
             .to_extension_data(&mut session.extension_data)
             .unwrap();
-        assert!(require_developer_extension(&session).is_some());
+        assert!(require_developer_extension(&session).unwrap().is_some());
 
         EnabledExtensionsState::new(vec![ExtensionConfig::Platform {
             name: developer::EXTENSION_NAME.to_string(),
@@ -310,7 +290,7 @@ mod tests {
         }])
         .to_extension_data(&mut session.extension_data)
         .unwrap();
-        assert!(require_developer_extension(&session).is_none());
+        assert!(require_developer_extension(&session).unwrap().is_none());
     }
 
     #[test]

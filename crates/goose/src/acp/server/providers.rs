@@ -3,6 +3,7 @@ use crate::config::declarative_providers;
 use crate::providers::inventory::{ensure_refresh_identity_current, InventoryIdentity};
 use crate::providers::provider_secrets;
 use futures::future::join_all;
+use futures::TryStreamExt;
 use oi_kit_providers::base::ModelInfo;
 use std::str::FromStr;
 use tokio::task::JoinHandle;
@@ -93,16 +94,10 @@ fn provider_config_key_to_dto(key: crate::providers::base::ConfigKey) -> Provide
     }
 }
 
-const SECRET_MASK_PREFIX_LEN: usize = 4;
-const SECRET_MASK_FALLBACK: &str = "***";
+const SECRET_MASK: &str = "********";
 
-fn mask_secret_value(value: &str) -> String {
-    if value.chars().count() < SECRET_MASK_PREFIX_LEN * 2 {
-        return SECRET_MASK_FALLBACK.to_string();
-    }
-
-    let prefix: String = value.chars().take(SECRET_MASK_PREFIX_LEN).collect();
-    format!("{prefix}...")
+fn mask_secret_value(_value: &str) -> String {
+    SECRET_MASK.to_string()
 }
 
 fn config_value_to_string(value: &serde_json::Value) -> Option<String> {
@@ -117,22 +112,18 @@ fn config_value_to_string(value: &serde_json::Value) -> Option<String> {
 fn provider_config_field_value(
     config: &Config,
     key: &crate::providers::base::ConfigKey,
-    secrets: Option<&HashMap<String, serde_json::Value>>,
-) -> ProviderConfigFieldValueDto {
+) -> Result<ProviderConfigFieldValueDto, crate::config::ConfigError> {
     let value = if key.secret {
-        std::env::var(key.name.to_uppercase()).ok().or_else(|| {
-            secrets
-                .and_then(|values| values.get(&key.name))
-                .and_then(config_value_to_string)
-        })
+        config
+            .get_optional_secret::<serde_json::Value>(&key.name)?
+            .and_then(|value| config_value_to_string(&value))
     } else {
         config
-            .get_param::<serde_json::Value>(&key.name)
-            .ok()
+            .get_optional_param::<serde_json::Value>(&key.name)?
             .and_then(|value| config_value_to_string(&value))
     };
 
-    ProviderConfigFieldValueDto {
+    Ok(ProviderConfigFieldValueDto {
         key: key.name.clone(),
         value: value.as_deref().map(|value| {
             if key.secret {
@@ -144,7 +135,7 @@ fn provider_config_field_value(
         is_set: value.is_some(),
         is_secret: key.secret,
         required: key.required,
-    }
+    })
 }
 
 fn provider_catalog_entry_to_dto(
@@ -285,7 +276,7 @@ fn normalize_custom_provider_engine(engine: &str) -> Result<String, agent_client
     let engine = engine.trim().to_lowercase();
     if declarative_providers::ProviderEngine::from_str(&engine).is_err() {
         return Err(agent_client_protocol::Error::invalid_params()
-            .data(format!("Unsupported custom provider engine: {engine}")));
+            .data("Custom provider engine is not supported"));
     }
 
     match engine.as_str() {
@@ -296,12 +287,11 @@ fn normalize_custom_provider_engine(engine: &str) -> Result<String, agent_client
     }
 }
 
-fn non_empty_trimmed(value: String, field: &str) -> Result<String, agent_client_protocol::Error> {
+fn non_empty_trimmed(value: String, _field: &str) -> Result<String, agent_client_protocol::Error> {
     let value = value.trim().to_string();
     if value.is_empty() {
-        return Err(
-            agent_client_protocol::Error::invalid_params().data(format!("{field} cannot be empty"))
-        );
+        return Err(agent_client_protocol::Error::invalid_params()
+            .data("Required provider value cannot be empty"));
     }
     Ok(value)
 }
@@ -328,6 +318,14 @@ fn normalize_custom_provider_upsert(
             agent_client_protocol::Error::invalid_params().data("apiUrl must use HTTP or HTTPS")
         );
     }
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(agent_client_protocol::Error::invalid_params()
+            .data("apiUrl must not contain credentials, query parameters, or fragments"));
+    }
 
     provider.api_key = provider.api_key.and_then(|api_key| {
         let api_key = api_key.trim().to_string();
@@ -348,29 +346,10 @@ fn normalize_custom_provider_upsert(
         return Err(agent_client_protocol::Error::invalid_params().data("models cannot be empty"));
     }
 
-    provider.headers = provider
-        .headers
-        .into_iter()
-        .map(|(key, value)| {
-            let key = key.trim().to_string();
-            let value = value.trim().to_string();
-            if key.is_empty() {
-                return Ok(None);
-            }
-            reqwest::header::HeaderName::from_bytes(key.as_bytes()).map_err(|_| {
-                agent_client_protocol::Error::invalid_params()
-                    .data(format!("Invalid header name: {key}"))
-            })?;
-            reqwest::header::HeaderValue::from_str(&value).map_err(|_| {
-                agent_client_protocol::Error::invalid_params()
-                    .data(format!("Invalid header value for: {key}"))
-            })?;
-            Ok(Some((key, value)))
-        })
-        .collect::<Result<Vec<_>, agent_client_protocol::Error>>()?
-        .into_iter()
-        .flatten()
-        .collect();
+    if !provider.headers.is_empty() {
+        return Err(agent_client_protocol::Error::invalid_params()
+            .data("Custom provider headers require secret-backed configuration"));
+    }
     provider.catalog_provider_id = normalize_optional_string(provider.catalog_provider_id);
     provider.base_path = normalize_optional_string(provider.base_path);
     Ok(provider)
@@ -411,14 +390,17 @@ fn custom_provider_models(
 fn load_declarative_provider_for_client(
     provider_id: &str,
 ) -> Result<declarative_providers::LoadedProvider, agent_client_protocol::Error> {
+    declarative_providers::validate_provider_id(provider_id).map_err(|_| {
+        agent_client_protocol::Error::invalid_params().data("Provider id is invalid")
+    })?;
     declarative_providers::load_provider(provider_id).map_err(|error| {
-        if error.to_string().contains("Provider not found") {
-            agent_client_protocol::Error::invalid_params()
-                .data(format!("Unknown provider: {provider_id}"))
-        } else if error.to_string().contains("Invalid provider id") {
-            agent_client_protocol::Error::invalid_params().data(error.to_string())
+        if error
+            .downcast_ref::<declarative_providers::ProviderNotFound>()
+            .is_some()
+        {
+            agent_client_protocol::Error::invalid_params().data("Provider was not found")
         } else {
-            agent_client_protocol::Error::internal_error().data(error.to_string())
+            agent_client_protocol::Error::internal_error().data("Provider could not be loaded")
         }
     })
 }
@@ -447,7 +429,7 @@ fn custom_provider_config_to_dto(
             .map(|model| model.name.clone())
             .collect(),
         supports_streaming: config.supports_streaming,
-        headers: config.headers.clone().unwrap_or_default(),
+        headers: HashMap::new(),
         requires_auth: config.requires_auth,
         catalog_provider_id: config.catalog_provider_id.clone(),
         base_path: config.base_path.clone(),
@@ -476,7 +458,7 @@ async fn fetch_refreshed_models(
         .catch_unwind()
         .await
     {
-        Ok(result) => result.map_err(|error| anyhow::anyhow!(error.to_string())),
+        Ok(result) => result.map_err(|_| anyhow::anyhow!("Provider inventory fetch failed")),
         Err(_) => Err(anyhow::anyhow!("provider inventory refresh task panicked")),
     }
 }
@@ -535,17 +517,17 @@ impl AcpConnection {
             .internal_err_ctx("Failed to initialize provider")?;
         let models = match provider.fetch_supported_models().await {
             Ok(models) => models,
-            Err(oi_kit_providers::errors::ProviderError::Authentication(error)) => {
-                return Err(agent_client_protocol::Error::auth_required().data(error));
+            Err(oi_kit_providers::errors::ProviderError::Authentication(_)) => {
+                return Err(agent_client_protocol::Error::auth_required()
+                    .data("Provider authentication is required"));
             }
             Err(oi_kit_providers::errors::ProviderError::NotConfigured) => {
                 return Err(agent_client_protocol::Error::invalid_params()
-                    .data(format!("Provider is not configured: {}", req.provider_id)));
+                    .data("Provider is not configured"));
             }
-            Err(error) => {
-                return Err(agent_client_protocol::Error::internal_error().data(format!(
-                    "Failed to fetch provider supported models: {error}"
-                )));
+            Err(_) => {
+                return Err(agent_client_protocol::Error::internal_error()
+                    .data("Provider models could not be fetched"));
             }
         };
 
@@ -564,10 +546,8 @@ impl AcpConnection {
             .find_entry_for_provider(&req.provider_id)
             .await;
         if !provider.is_some_and(|entry| entry.acp) {
-            return Err(agent_client_protocol::Error::invalid_params().data(format!(
-                "Provider is not an ACP provider: {}",
-                req.provider_id
-            )));
+            return Err(agent_client_protocol::Error::invalid_params()
+                .data("Provider does not support readiness checks"));
         }
 
         let result = tokio::time::timeout(
@@ -582,10 +562,10 @@ impl AcpConnection {
                     .internal_err_ctx("Failed to stop provider readiness check")?;
                 (true, None)
             }
-            Ok(Err(error)) => (false, Some(error.to_string())),
+            Ok(Err(_)) => (false, Some("Provider failed to initialize".to_string())),
             Err(_) => (
                 false,
-                Some(format!("Timed out while checking {}", req.provider_id)),
+                Some("Provider readiness check timed out".to_string()),
             ),
         };
         Ok(ProviderReadinessCheckResponse {
@@ -602,7 +582,10 @@ impl AcpConnection {
         let formats = match req.format {
             Some(format) => vec![format
                 .parse::<crate::providers::catalog::ProviderFormat>()
-                .map_err(|error| agent_client_protocol::Error::invalid_params().data(error))?],
+                .map_err(|_| {
+                    agent_client_protocol::Error::invalid_params()
+                        .data("Provider catalog format is invalid")
+                })?],
             None => vec![
                 crate::providers::catalog::ProviderFormat::OpenAI,
                 crate::providers::catalog::ProviderFormat::Anthropic,
@@ -647,7 +630,7 @@ impl AcpConnection {
         let template = crate::providers::catalog::get_provider_template(&req.provider_id)
             .ok_or_else(|| {
                 agent_client_protocol::Error::invalid_params()
-                    .data(format!("Unknown catalog provider: {}", req.provider_id))
+                    .data("Catalog provider was not found")
             })?;
         Ok(ProviderCatalogTemplateResponse {
             template: provider_template_to_dto(template),
@@ -690,7 +673,7 @@ impl AcpConnection {
 
         let provider_id = config.name;
         let provider_ids = [provider_id.clone()];
-        let status = Self::provider_config_status(provider_id.clone()).await;
+        let status = Self::provider_config_status(provider_id.clone()).await?;
         self.start_provider_inventory_refresh(&provider_ids).await?;
         Ok(CustomProviderCreateResponse {
             provider_id,
@@ -703,7 +686,7 @@ impl AcpConnection {
         req: CustomProviderReadRequest,
     ) -> Result<CustomProviderReadResponse, agent_client_protocol::Error> {
         let loaded = load_declarative_provider_for_client(&req.provider_id)?;
-        let status = Self::provider_config_status(req.provider_id).await;
+        let status = Self::provider_config_status(req.provider_id).await?;
         Ok(CustomProviderReadResponse {
             provider: custom_provider_config_to_dto(&loaded.config),
             editable: loaded.is_editable,
@@ -717,8 +700,9 @@ impl AcpConnection {
     ) -> Result<CustomProviderUpdateResponse, agent_client_protocol::Error> {
         let loaded = load_declarative_provider_for_client(&req.provider_id)?;
         if !loaded.is_editable {
-            return Err(agent_client_protocol::Error::invalid_params()
-                .data(format!("Provider is not editable: {}", req.provider_id)));
+            return Err(
+                agent_client_protocol::Error::invalid_params().data("Provider is not editable")
+            );
         }
 
         let provider = normalize_custom_provider_upsert(req.provider, false)?;
@@ -775,7 +759,7 @@ impl AcpConnection {
             .internal_err_ctx("Failed to refresh custom providers")?;
 
         let provider_ids = [req.provider_id.clone()];
-        let status = Self::provider_config_status(req.provider_id.clone()).await;
+        let status = Self::provider_config_status(req.provider_id.clone()).await?;
         self.start_provider_inventory_refresh(&provider_ids).await?;
         Ok(CustomProviderUpdateResponse {
             provider_id: req.provider_id,
@@ -789,15 +773,18 @@ impl AcpConnection {
     ) -> Result<CustomProviderDeleteResponse, agent_client_protocol::Error> {
         let loaded = load_declarative_provider_for_client(&req.provider_id)?;
         if !loaded.is_editable {
-            return Err(agent_client_protocol::Error::invalid_params()
-                .data(format!("Provider is not editable: {}", req.provider_id)));
+            return Err(
+                agent_client_protocol::Error::invalid_params().data("Provider is not editable")
+            );
         }
 
-        if Config::global().get_goose_provider().ok().as_deref() == Some(req.provider_id.as_str()) {
-            return Err(agent_client_protocol::Error::invalid_params().data(format!(
-                "Cannot delete active provider: {}",
-                req.provider_id
-            )));
+        if crate::config::providers::get_active_provider(Config::global())
+            .internal_err_ctx("Failed to read active provider")?
+            .as_deref()
+            == Some(req.provider_id.as_str())
+        {
+            return Err(agent_client_protocol::Error::invalid_params()
+                .data("The active provider cannot be deleted"));
         }
 
         declarative_providers::remove_custom_provider(&req.provider_id)
@@ -813,7 +800,9 @@ impl AcpConnection {
         })
     }
 
-    pub(super) async fn provider_config_status(provider_id: String) -> ProviderConfigStatusDto {
+    pub(super) async fn provider_config_status(
+        provider_id: String,
+    ) -> Result<ProviderConfigStatusDto, agent_client_protocol::Error> {
         let is_configured = match crate::providers::get_from_registry(&provider_id).await {
             Ok(entry) => {
                 if entry
@@ -822,23 +811,20 @@ impl AcpConnection {
                     .as_ref()
                     .is_some_and(|setup| setup.acp)
                 {
-                    return ProviderConfigStatusDto {
+                    return Ok(ProviderConfigStatusDto {
                         provider_id: provider_id.clone(),
                         is_configured: crate::config::get_provider_entry(
                             Config::global(),
                             &provider_id,
                         )
+                        .internal_err_ctx("Failed to read provider configuration")?
                         .is_some_and(|entry| entry.enabled && entry.configured),
-                    };
+                    });
                 }
                 match tokio::task::spawn_blocking(move || entry.inventory_configured()).await {
                     Ok(is_configured) => is_configured,
-                    Err(error) => {
-                        warn!(
-                            provider = %provider_id,
-                            error = %error,
-                            "provider config status check failed"
-                        );
+                    Err(_) => {
+                        warn!("provider config status check failed");
                         false
                     }
                 }
@@ -846,15 +832,15 @@ impl AcpConnection {
             Err(_) => false,
         };
 
-        ProviderConfigStatusDto {
+        Ok(ProviderConfigStatusDto {
             provider_id,
             is_configured,
-        }
+        })
     }
 
     pub(super) async fn provider_config_statuses(
         provider_ids: &[String],
-    ) -> Vec<ProviderConfigStatusDto> {
+    ) -> Result<Vec<ProviderConfigStatusDto>, agent_client_protocol::Error> {
         let mut ids = if provider_ids.is_empty() {
             crate::providers::providers()
                 .await
@@ -870,10 +856,10 @@ impl AcpConnection {
         let mut statuses = stream::iter(ids)
             .map(Self::provider_config_status)
             .buffer_unordered(PROVIDER_CONFIG_STATUS_CHECK_CONCURRENCY)
-            .collect::<Vec<_>>()
-            .await;
+            .try_collect::<Vec<_>>()
+            .await?;
         statuses.sort_by(|a, b| a.provider_id.cmp(&b.provider_id));
-        statuses
+        Ok(statuses)
     }
 
     pub(super) fn spawn_provider_inventory_refresh_jobs(
@@ -889,18 +875,17 @@ impl AcpConnection {
             let toolshim = refresh_job.toolshim;
             refresh_tasks.push(tokio::spawn(async move {
                 let mut refresh_guard = provider_inventory.refresh_guard(&identity);
-                let fetch_result: Result<Vec<String>> =
-                    match tokio::time::timeout(
-                        PROVIDER_REFRESH_TIMEOUT,
-                        fetch_refreshed_models(&provider_factory, &provider_id, &identity, toolshim),
-                    )
-                    .await
-                    {
-                        Ok(result) => result,
-                        Err(_) => Err(anyhow::anyhow!(
-                            "provider did not list its models within {PROVIDER_REFRESH_TIMEOUT:?}"
-                        )),
-                    };
+                let fetch_result: Result<Vec<String>> = match tokio::time::timeout(
+                    PROVIDER_REFRESH_TIMEOUT,
+                    fetch_refreshed_models(&provider_factory, &provider_id, &identity, toolshim),
+                )
+                .await
+                {
+                    Ok(result) => result,
+                    Err(_) => Err(anyhow::anyhow!(
+                        "provider did not list its models within {PROVIDER_REFRESH_TIMEOUT:?}"
+                    )),
+                };
 
                 match fetch_result {
                     Ok(models) => match provider_inventory
@@ -908,27 +893,22 @@ impl AcpConnection {
                         .await
                     {
                         Ok(()) => refresh_guard.complete(),
-                        Err(error) => warn!(
-                            provider = %provider_id,
-                            error = %error,
-                            "failed to store refreshed provider inventory"
-                        ),
+                        Err(_) => warn!("failed to store refreshed provider inventory"),
                     },
-                    Err(error) => {
-                        let error_message = error.to_string();
+                    Err(_) => {
                         match provider_inventory
-                            .store_refresh_error_for_identity(&identity, error_message.clone())
+                            .store_refresh_error_for_identity(
+                                &identity,
+                                "provider inventory refresh failed",
+                            )
                             .await
                         {
                             Ok(()) => refresh_guard.complete(),
-                            Err(store_error) => warn!(
-                                provider = %provider_id,
-                                error = %store_error,
-                                refresh_error = %error_message,
-                                "failed to store provider inventory refresh error"
-                            ),
+                            Err(_) => {
+                                warn!("failed to store provider inventory refresh error")
+                            }
                         }
-                        warn!(provider = %provider_id, error = %error_message, "provider inventory refresh failed");
+                        warn!("provider inventory refresh failed");
                     }
                 }
             }));
@@ -976,17 +956,13 @@ impl AcpConnection {
             .invalid_params_err_ctx("Unknown provider")?;
         let config = Config::global();
         let config_keys = &entry.metadata().config_keys;
-        let secrets = if config_keys.iter().any(|key| key.secret) {
-            Some(config.all_secrets().internal_err()?)
-        } else {
-            None
-        };
 
         Ok(ProviderConfigReadResponse {
             fields: config_keys
                 .iter()
-                .map(|key| provider_config_field_value(config, key, secrets.as_ref()))
-                .collect(),
+                .map(|key| provider_config_field_value(config, key))
+                .collect::<Result<Vec<_>, _>>()
+                .internal_err()?,
         })
     }
 
@@ -995,7 +971,7 @@ impl AcpConnection {
         req: ProviderConfigStatusRequest,
     ) -> Result<ProviderConfigStatusResponse, agent_client_protocol::Error> {
         Ok(ProviderConfigStatusResponse {
-            statuses: Self::provider_config_statuses(&req.provider_ids).await,
+            statuses: Self::provider_config_statuses(&req.provider_ids).await?,
         })
     }
 
@@ -1018,15 +994,13 @@ impl AcpConnection {
                 .find(|config_key| config_key.name == field.key)
             else {
                 return Err(agent_client_protocol::Error::invalid_params()
-                    .data(format!("Unsupported provider config field: {}", field.key)));
+                    .data("Provider configuration contains an unsupported field"));
             };
 
             let value = field.value.trim();
             if value.is_empty() {
-                return Err(agent_client_protocol::Error::invalid_params().data(format!(
-                    "Provider config field cannot be empty: {}",
-                    field.key
-                )));
+                return Err(agent_client_protocol::Error::invalid_params()
+                    .data("Provider configuration fields cannot be empty"));
             }
 
             if config_key.secret {
@@ -1050,6 +1024,7 @@ impl AcpConnection {
 
         if metadata.setup.as_ref().is_some_and(|setup| setup.acp) {
             let model = crate::config::get_provider_entry(config, &req.provider_id)
+                .internal_err_ctx("Failed to read provider configuration")?
                 .map(|entry| entry.model)
                 .unwrap_or_else(|| metadata.default_model.clone());
             crate::config::set_provider_entry(
@@ -1065,7 +1040,7 @@ impl AcpConnection {
         }
 
         let provider_ids = [req.provider_id.clone()];
-        let status = Self::provider_config_status(req.provider_id.clone()).await;
+        let status = Self::provider_config_status(req.provider_id.clone()).await?;
         self.start_provider_inventory_refresh(&provider_ids).await?;
         Ok(ProviderConfigChangeResponse { status })
     }
@@ -1096,6 +1071,7 @@ impl AcpConnection {
             .internal_err_ctx("Failed to delete provider secret fields")?;
         if metadata.setup.as_ref().is_some_and(|setup| setup.acp) {
             if let Some(mut provider) = crate::config::get_provider_entry(config, &req.provider_id)
+                .internal_err_ctx("Failed to read provider configuration")?
             {
                 provider.enabled = false;
                 provider.configured = false;
@@ -1108,7 +1084,7 @@ impl AcpConnection {
             .internal_err_ctx("Failed to clean up provider state")?;
 
         let provider_ids = [req.provider_id.clone()];
-        let status = Self::provider_config_status(req.provider_id.clone()).await;
+        let status = Self::provider_config_status(req.provider_id.clone()).await?;
         self.start_provider_inventory_refresh(&provider_ids).await?;
         Ok(ProviderConfigChangeResponse { status })
     }
@@ -1128,10 +1104,8 @@ impl AcpConnection {
         } else {
             let metadata = entry.metadata().clone();
             if !metadata.config_keys.iter().any(|key| key.oauth_flow) {
-                return Err(agent_client_protocol::Error::invalid_params().data(format!(
-                    "Provider does not support native authentication: {}",
-                    req.provider_id
-                )));
+                return Err(agent_client_protocol::Error::invalid_params()
+                    .data("Provider does not support native authentication"));
             }
 
             let provider = entry
@@ -1147,8 +1121,8 @@ impl AcpConnection {
                         let _ = arboard::Clipboard::new()
                             .ok()
                             .and_then(|mut cb| cb.set_text(&user_code).ok());
-                        if let Err(e) = webbrowser::open(&verification_uri) {
-                            tracing::warn!("Failed to open browser: {}", e);
+                        if webbrowser::open(&verification_uri).is_err() {
+                            tracing::warn!("Failed to open provider authentication page");
                         }
                         if let Some(ref cx) = client_cx {
                             let notification = ProviderDeviceCodeNotification {
@@ -1157,8 +1131,10 @@ impl AcpConnection {
                                 verification_uri,
                                 expires_in,
                             };
-                            if let Err(e) = cx.send_notification(notification) {
-                                tracing::warn!("Failed to send device code notification: {}", e);
+                            if cx.send_notification(notification).is_err() {
+                                tracing::warn!(
+                                    "Failed to send provider authentication notification"
+                                );
                             }
                         }
                     });
@@ -1178,7 +1154,7 @@ impl AcpConnection {
         Config::global().invalidate_secrets_cache();
 
         let provider_ids = [req.provider_id.clone()];
-        let status = Self::provider_config_status(req.provider_id.clone()).await;
+        let status = Self::provider_config_status(req.provider_id.clone()).await?;
         self.start_provider_inventory_refresh(&provider_ids).await?;
         Ok(ProviderConfigChangeResponse { status })
     }
@@ -1202,11 +1178,12 @@ impl AcpConnection {
     ) -> Result<EmptyResponse, agent_client_protocol::Error> {
         match provider_secrets::delete_provider_secret(&req.id).await {
             Ok(()) => Ok(EmptyResponse {}),
-            Err(provider_secrets::DeleteProviderSecretError::InvalidId(id)) => {
+            Err(provider_secrets::DeleteProviderSecretError::InvalidId(_)) => {
                 Err(agent_client_protocol::Error::invalid_params()
-                    .data(format!("Invalid provider secret id: '{}'", id)))
+                    .data("Provider secret id is invalid"))
             }
-            Err(e) => Err(agent_client_protocol::Error::internal_error().data(e.to_string())),
+            Err(_) => Err(agent_client_protocol::Error::internal_error()
+                .data("Provider secret could not be deleted")),
         }
     }
 
@@ -1275,19 +1252,15 @@ mod tests {
     use super::mask_secret_value;
 
     #[test]
-    fn mask_secret_value_hides_suffix_and_never_reveals_majority() {
-        for (secret, expected) in [
-            ("", "***"),
-            ("abcdefg", "***"),
-            ("abcdefgh", "abcd..."),
-            ("abcdefghijkl", "abcd..."),
+    fn mask_secret_value_never_reveals_secret_characters() {
+        for secret in [
+            "",
+            "abcdefg",
+            "abcdefgh",
+            "abcdefghijkl",
+            "密碼安全令牌甲乙",
         ] {
-            assert_eq!(mask_secret_value(secret), expected);
+            assert_eq!(mask_secret_value(secret), "********");
         }
-    }
-
-    #[test]
-    fn mask_secret_value_counts_unicode_characters() {
-        assert_eq!(mask_secret_value("密碼安全令牌甲乙"), "密碼安全...");
     }
 }

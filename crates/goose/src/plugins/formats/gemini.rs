@@ -9,6 +9,8 @@ use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
 pub(in crate::plugins) const MANIFEST: &str = "gemini-extension.json";
+const MAX_EXTENSION_MANIFEST_BYTES: usize = 1024 * 1024;
+const MAX_EXTENSION_SKILL_BYTES: usize = 128 * 1024;
 
 #[derive(Debug, Deserialize)]
 struct GeminiManifest {
@@ -33,7 +35,12 @@ pub(in crate::plugins) fn try_install_from_manifest_at_root(
         return Err(FormatNotSupported.into());
     }
 
-    let manifest: GeminiManifest = serde_json::from_str(&fs::read_to_string(&manifest_path)?)
+    let manifest_content = crate::skills::read_source_file_with_limit(
+        checkout_dir,
+        Path::new(MANIFEST),
+        MAX_EXTENSION_MANIFEST_BYTES,
+    )?;
+    let manifest: GeminiManifest = serde_json::from_str(&manifest_content)
         .with_context(|| format!("Failed to parse {}", manifest_path.display()))?;
 
     validate_extension_name(&manifest.name)?;
@@ -133,7 +140,16 @@ fn collect_skill_candidate(
         return Ok(());
     }
 
-    let raw = fs::read_to_string(&skill_file)?;
+    let relative_skill_file = skill_file
+        .strip_prefix(extension_dir)
+        .map_err(|_| anyhow::anyhow!("Gemini Skill path escapes its extension root"))?;
+    let raw = crate::skills::read_source_file_with_limit(
+        extension_dir,
+        relative_skill_file,
+        MAX_EXTENSION_SKILL_BYTES,
+    )?;
+    crate::security::prompt_source::PromptSourcePolicy::inspect(Some(&skill_file), &raw)
+        .map_err(|_| anyhow::anyhow!("Gemini Skill is not safe for model context"))?;
     let name = extract_skill_name(&raw).unwrap_or_else(|| {
         skill_dir
             .file_name()

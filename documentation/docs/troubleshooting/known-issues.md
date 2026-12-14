@@ -174,7 +174,7 @@ rm -rf ~/Library/Application\ Support/goose
 #### Linux
 **Data Locations**
 
-- **Data/Sessions**: `~/.local/share/goose/`
+- **Data/Sessions**: `~/.local/share/praxis-code/`
 - **Logs**: `~/.local/state/goose/`
 - **Config**: `~/.config/goose/`
 - **Secrets**: System keyring (if available)
@@ -186,7 +186,7 @@ rm -rf ~/Library/Application\ Support/goose
 - Remove data directories:
 
 ```
-rm -rf ~/.local/share/goose/
+rm -rf ~/.local/share/praxis-code/
 rm -rf ~/.local/state/goose/
 rm -rf ~/.config/goose/
 ```

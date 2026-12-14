@@ -16,11 +16,8 @@ use goose::config::paths::Paths;
 use goose::config::permission::PermissionLevel;
 use goose::config::signup_tetrate::TetrateAuth;
 use goose::config::{
-    configure_tetrate, Config, ConfigError, ExperimentManager, ExtensionEntry, GooseMode,
-    PermissionManager,
+    configure_tetrate, Config, ConfigError, ExtensionEntry, GooseMode, PermissionManager,
 };
-#[cfg(feature = "telemetry")]
-use goose::posthog::{get_telemetry_choice, TELEMETRY_ENABLED_KEY};
 use goose::providers::base::ConfigKey;
 use goose::providers::provider_test::test_provider_configuration;
 use goose::providers::{create, providers, retry_operation, RetryConfig};
@@ -160,68 +157,6 @@ pub async fn handle_configure() -> anyhow::Result<()> {
     }
 }
 
-#[cfg(feature = "telemetry")]
-pub fn configure_telemetry_consent_dialog() -> anyhow::Result<bool> {
-    let config = Config::global();
-
-    println!();
-    println!("{}", style("Help improve goose").bold());
-    println!();
-    println!(
-        "{}",
-        style("Would you like to help improve goose by sharing anonymous usage data?").dim()
-    );
-    println!(
-        "{}",
-        style("This helps us understand how goose is used and identify areas for improvement.")
-            .dim()
-    );
-    println!();
-    println!("{}", style("What we collect:").dim());
-    println!(
-        "{}",
-        style("  • Operating system, version, and architecture").dim()
-    );
-    println!("{}", style("  • goose version and install method").dim());
-    println!("{}", style("  • Provider and model used").dim());
-    println!(
-        "{}",
-        style("  • Extensions and tool usage counts (names only)").dim()
-    );
-    println!(
-        "{}",
-        style("  • Session metrics (duration, interaction count, token usage)").dim()
-    );
-    println!(
-        "{}",
-        style("  • Error types (e.g., \"rate_limit\", \"auth\" - no details)").dim()
-    );
-    println!();
-    println!(
-        "{}",
-        style("We never collect your conversations, code, tool arguments, error messages,").dim()
-    );
-    println!(
-        "{}",
-        style("or any personal data. You can change this anytime with 'goose configure'.").dim()
-    );
-    println!();
-
-    let enabled = cliclack::confirm("Share anonymous usage data to help improve goose?")
-        .initial_value(true)
-        .interact()?;
-
-    config.set_param(TELEMETRY_ENABLED_KEY, enabled)?;
-
-    if enabled {
-        let _ = cliclack::log::success("Thank you for helping improve goose!");
-    } else {
-        let _ = cliclack::log::info("Telemetry disabled. You can enable it anytime in settings.");
-    }
-
-    Ok(enabled)
-}
-
 async fn handle_first_time_setup(config: &Config) -> anyhow::Result<()> {
     println!();
     println!("{}", style("Welcome to goose! Let's get you set up.").dim());
@@ -230,9 +165,6 @@ async fn handle_first_time_setup(config: &Config) -> anyhow::Result<()> {
         style("  you can rerun this command later to update your configuration").dim()
     );
     println!();
-
-    #[cfg(feature = "telemetry")]
-    configure_telemetry_consent_dialog()?;
 
     println!();
     cliclack::intro(style(" goose-configure ").on_cyan().black())?;
@@ -276,7 +208,7 @@ async fn handle_first_time_setup(config: &Config) -> anyhow::Result<()> {
                 );
             }
         }
-        "manual" => handle_manual_provider_setup(config).await,
+        "manual" => handle_manual_provider_setup(config).await?,
         _ => unreachable!(),
     }
 
@@ -290,8 +222,10 @@ fn configure_first_time_goose_mode(
     config: &Config,
     select: impl FnOnce() -> anyhow::Result<GooseMode>,
 ) -> anyhow::Result<()> {
-    if !matches!(config.get_goose_mode(), Err(ConfigError::NotFound(_))) {
-        return Ok(());
+    match config.get_goose_mode() {
+        Ok(_) => return Ok(()),
+        Err(ConfigError::NotFound(_)) => {}
+        Err(_) => return Err(anyhow::anyhow!("Goose mode configuration is invalid")),
     }
 
     println!();
@@ -306,7 +240,7 @@ fn configure_first_time_goose_mode(
     Ok(())
 }
 
-async fn handle_manual_provider_setup(config: &Config) {
+async fn handle_manual_provider_setup(config: &Config) -> anyhow::Result<()> {
     match configure_provider_dialog().await {
         Ok(true) => {
             println!(
@@ -317,7 +251,7 @@ async fn handle_manual_provider_setup(config: &Config) {
             set_extension(ExtensionEntry {
                 enabled: true,
                 config: ExtensionConfig::default(),
-            });
+            })?;
         }
         Ok(false) => {
             let _ = config.clear();
@@ -332,6 +266,7 @@ async fn handle_manual_provider_setup(config: &Config) {
             print_manual_config_error(&e);
         }
     }
+    Ok(())
 }
 
 fn print_manual_config_error(e: &anyhow::Error) {
@@ -695,10 +630,9 @@ fn prompt_unlisted_model(
 fn try_store_secret(config: &Config, key_name: &str, value: String) -> anyhow::Result<bool> {
     match config.set_secret(key_name, &value) {
         Ok(_) => Ok(true),
-        Err(ConfigError::FallbackToFileStorage) => Ok(true),
         Err(e) => {
             cliclack::outro(style(format!(
-                "Failed to store {} securely: {}. Please ensure your system's secure storage is accessible. Alternatively you can run with GOOSE_DISABLE_KEYRING=true or set the key in your environment variables",
+                "Failed to store {} securely: {}. Restore access to the system keyring or provide the key through the local process environment; the CLI will not downgrade a keyring failure to file storage",
                 key_name, e
             )).on_red().white())?;
             Ok(false)
@@ -958,7 +892,7 @@ pub async fn configure_provider_dialog() -> anyhow::Result<bool> {
     let temp_provider = create(&provider_name, Vec::new()).await?;
     let models_res = retry_operation(&RetryConfig::default(), || async {
         temp_provider
-            .fetch_recommended_models(goose::model_config::global_toolshim())
+            .fetch_recommended_models(goose::model_config::global_toolshim()?)
             .await
     })
     .await;
@@ -973,8 +907,9 @@ pub async fn configure_provider_dialog() -> anyhow::Result<bool> {
         }
         Ok(models) if !models.is_empty() => select_model_from_list(&models, provider_meta)?,
         Ok(_) => {
-            let default_model =
-                std::env::var("GOOSE_MODEL").unwrap_or(provider_meta.default_model.clone());
+            let default_model = config
+                .get_runtime_or_env_param("GOOSE_MODEL")
+                .unwrap_or(provider_meta.default_model.clone());
             cliclack::input("Enter a model from that provider:")
                 .default_input(&default_model)
                 .interact()?
@@ -1034,11 +969,7 @@ pub async fn configure_provider_dialog() -> anyhow::Result<bool> {
 /// Configure extensions that can be used with goose
 /// Dialog for toggling which extensions are enabled/disabled
 pub fn toggle_extensions_dialog() -> anyhow::Result<()> {
-    for warning in goose::config::get_warnings() {
-        eprintln!("{}", style(format!("Warning: {}", warning)).yellow());
-    }
-
-    let extensions = get_all_extensions();
+    let extensions = get_all_extensions()?;
 
     if extensions.is_empty() {
         cliclack::outro(
@@ -1083,7 +1014,7 @@ pub fn toggle_extensions_dialog() -> anyhow::Result<()> {
         set_extension_enabled(
             &name_to_key(name),
             selected.iter().any(|s| s.as_str() == name),
-        );
+        )?;
     }
 
     let config = Config::global();
@@ -1120,7 +1051,7 @@ fn prompt_extension_description() -> anyhow::Result<String> {
 }
 
 fn prompt_extension_name(placeholder: &str) -> anyhow::Result<String> {
-    let extensions = get_all_extension_names();
+    let extensions = get_all_extension_names()?;
     Ok(
         cliclack::input("What would you like to call this extension?")
             .placeholder(placeholder)
@@ -1137,13 +1068,12 @@ fn prompt_extension_name(placeholder: &str) -> anyhow::Result<String> {
     )
 }
 
-fn collect_env_vars() -> anyhow::Result<(HashMap<String, String>, Vec<String>)> {
-    let envs = HashMap::new();
-    let mut env_keys = Vec::new();
-    let config = Config::global();
+fn collect_env_vars() -> anyhow::Result<HashMap<String, String>> {
+    let mut envs = HashMap::new();
+    let mut normalized_names = std::collections::HashSet::new();
 
     if !cliclack::confirm("Would you like to add environment variables?").interact()? {
-        return Ok((envs, env_keys));
+        return Ok(envs);
     }
 
     loop {
@@ -1155,21 +1085,22 @@ fn collect_env_vars() -> anyhow::Result<(HashMap<String, String>, Vec<String>)> 
             .mask('▪')
             .interact()?;
 
-        if !try_store_secret(config, &key, value)? {
-            return Err(anyhow::anyhow!("Failed to store secret"));
+        if !normalized_names.insert(key.to_ascii_uppercase()) || envs.contains_key(&key) {
+            anyhow::bail!("Environment variable names must be unique");
         }
-        env_keys.push(key);
+        envs.insert(key, value);
 
         if !cliclack::confirm("Add another environment variable?").interact()? {
             break;
         }
     }
 
-    Ok((envs, env_keys))
+    Ok(envs)
 }
 
 fn collect_headers() -> anyhow::Result<HashMap<String, String>> {
     let mut headers = HashMap::new();
+    let mut normalized_names = std::collections::HashSet::new();
 
     if !cliclack::confirm("Would you like to add custom headers?").interact()? {
         return Ok(headers);
@@ -1180,10 +1111,11 @@ fn collect_headers() -> anyhow::Result<HashMap<String, String>> {
             .placeholder("Authorization")
             .interact()?;
 
-        let value: String = cliclack::input("Header value:")
-            .placeholder("Bearer token123")
-            .interact()?;
+        let value: String = cliclack::password("Header value:").mask('▪').interact()?;
 
+        if !normalized_names.insert(key.to_ascii_lowercase()) || headers.contains_key(&key) {
+            anyhow::bail!("HTTP header names must be unique");
+        }
         headers.insert(key, value);
 
         if !cliclack::confirm("Add another header?").interact()? {
@@ -1194,18 +1126,13 @@ fn collect_headers() -> anyhow::Result<HashMap<String, String>> {
     Ok(headers)
 }
 
+fn save_extension(entry: ExtensionEntry) -> anyhow::Result<()> {
+    set_extension(entry)?;
+    Ok(())
+}
+
 fn configure_builtin_extension() -> anyhow::Result<()> {
     let extensions = vec![
-        (
-            "autovisualiser",
-            "Auto Visualiser",
-            "Data visualisation and UI generation tools",
-        ),
-        (
-            "computercontroller",
-            "Computer Controller",
-            "controls for webscraping, file caching, and automations",
-        ),
         (
             "developer",
             "Developer Tools",
@@ -1257,7 +1184,7 @@ fn configure_builtin_extension() -> anyhow::Result<()> {
     set_extension(ExtensionEntry {
         enabled: true,
         config,
-    });
+    })?;
 
     cliclack::outro(format!("Enabled {} extension", style(extension).green()))?;
     Ok(())
@@ -1288,23 +1215,23 @@ fn configure_stdio_extension() -> anyhow::Result<()> {
     let args = parts;
 
     let description = prompt_extension_description()?;
-    let (envs, env_keys) = collect_env_vars()?;
+    let envs = collect_env_vars()?;
 
-    set_extension(ExtensionEntry {
+    save_extension(ExtensionEntry {
         enabled: true,
         config: ExtensionConfig::External(oi_kit_agent::extension::ExtensionConfig::Stdio {
             name: name.clone(),
             cmd,
             args,
-            envs: Envs::new(envs),
-            env_keys,
+            envs: Envs::try_new(envs)?,
+            env_keys: Vec::new(),
             description,
             timeout: Some(timeout),
             cwd: None,
             bundled: None,
             available_tools: Vec::new(),
         }),
-    });
+    })?;
 
     cliclack::outro(format!("Added {} extension", style(name).green()))?;
     Ok(())
@@ -1334,13 +1261,13 @@ fn configure_streamable_http_extension() -> anyhow::Result<()> {
     let envs = HashMap::new();
     let env_keys = Vec::new();
 
-    set_extension(ExtensionEntry {
+    save_extension(ExtensionEntry {
         enabled: true,
         config: ExtensionConfig::External(
             oi_kit_agent::extension::ExtensionConfig::StreamableHttp {
                 name: name.clone(),
                 uri,
-                envs: Envs::new(envs),
+                envs: Envs::try_new(envs)?,
                 env_keys,
                 headers,
                 description,
@@ -1353,7 +1280,7 @@ fn configure_streamable_http_extension() -> anyhow::Result<()> {
                 available_tools: Vec::new(),
             },
         ),
-    });
+    })?;
 
     cliclack::outro(format!("Added {} extension", style(name).green()))?;
     Ok(())
@@ -1390,11 +1317,7 @@ pub fn configure_extensions_dialog() -> anyhow::Result<()> {
 }
 
 pub fn remove_extension_dialog() -> anyhow::Result<()> {
-    for warning in goose::config::get_warnings() {
-        eprintln!("{}", style(format!("Warning: {}", warning)).yellow());
-    }
-
-    let extensions = get_all_extensions();
+    let extensions = get_all_extensions()?;
 
     // Create a list of extension names and their enabled status
     let mut extension_status: Vec<(String, bool)> = extensions
@@ -1440,7 +1363,7 @@ pub fn remove_extension_dialog() -> anyhow::Result<()> {
         .interact()?;
 
     for name in selected {
-        remove_extension(&name_to_key(name));
+        remove_extension(&name_to_key(name))?;
         PermissionManager::instance().remove_extension(&name_to_key(name));
         cliclack::outro(format!("Removed {} extension", style(name).green()))?;
     }
@@ -1451,20 +1374,11 @@ pub fn remove_extension_dialog() -> anyhow::Result<()> {
 }
 
 pub async fn configure_settings_dialog() -> anyhow::Result<()> {
-    #[allow(unused_mut)]
-    let mut setting_select = cliclack::select("What setting would you like to configure?").item(
+    let setting_select = cliclack::select("What setting would you like to configure?").item(
         "goose_mode",
         "goose mode",
         "Configure goose mode",
     );
-    #[cfg(feature = "telemetry")]
-    {
-        setting_select = setting_select.item(
-            "telemetry",
-            "Telemetry",
-            "Enable or disable anonymous usage data collection",
-        );
-    }
     let setting_type = setting_select
         .item(
             "tool_permission",
@@ -1487,11 +1401,6 @@ pub async fn configure_settings_dialog() -> anyhow::Result<()> {
             "Configure how secrets are stored (keyring vs file)",
         )
         .item(
-            "experiment",
-            "Toggle Experiment",
-            "Enable or disable an experiment feature",
-        )
-        .item(
             "recipe",
             "goose recipe github repo",
             "goose will pull recipes from this repo if not found locally.",
@@ -1503,10 +1412,6 @@ pub async fn configure_settings_dialog() -> anyhow::Result<()> {
     match setting_type {
         "goose_mode" => {
             configure_goose_mode_dialog()?;
-        }
-        #[cfg(feature = "telemetry")]
-        "telemetry" => {
-            configure_telemetry_dialog()?;
         }
         "tool_permission" => {
             configure_tool_permissions_dialog().await.and(Ok(()))?;
@@ -1521,9 +1426,6 @@ pub async fn configure_settings_dialog() -> anyhow::Result<()> {
         }
         "keyring" => {
             configure_keyring_dialog()?;
-        }
-        "experiment" => {
-            toggle_experiments_dialog()?;
         }
         "recipe" => {
             configure_recipe_dialog()?;
@@ -1581,40 +1483,6 @@ fn goose_mode_saved_message(mode: GooseMode) -> &'static str {
         GooseMode::Approve => "Set to Approve Mode - all tools and modifications require approval",
         GooseMode::SmartApprove => "Set to Smart Approve Mode - modifications require approval",
     }
-}
-
-#[cfg(feature = "telemetry")]
-pub fn configure_telemetry_dialog() -> anyhow::Result<()> {
-    let config = Config::global();
-
-    if std::env::var("GOOSE_TELEMETRY_OFF").is_ok() {
-        let _ = cliclack::log::info(
-            "Notice: GOOSE_TELEMETRY_OFF environment variable is set and will override the configuration here.",
-        );
-    }
-
-    let current_choice = get_telemetry_choice();
-    let current_status = match current_choice {
-        Some(true) => "Enabled",
-        Some(false) => "Disabled",
-        None => "Not set",
-    };
-
-    let _ = cliclack::log::info(format!("Current telemetry status: {}", current_status));
-
-    let enabled = cliclack::confirm("Share anonymous usage data to help improve goose?")
-        .initial_value(current_choice.unwrap_or(true))
-        .interact()?;
-
-    config.set_param(TELEMETRY_ENABLED_KEY, enabled)?;
-
-    if enabled {
-        cliclack::outro("Telemetry enabled - thank you for helping improve goose!")?;
-    } else {
-        cliclack::outro("Telemetry disabled")?;
-    }
-
-    Ok(())
 }
 
 pub fn configure_tool_output_dialog() -> anyhow::Result<()> {
@@ -1711,48 +1579,8 @@ pub fn configure_keyring_dialog() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Configure experiment features that can be used with goose
-/// Dialog for toggling which experiments are enabled/disabled
-pub fn toggle_experiments_dialog() -> anyhow::Result<()> {
-    let experiments = ExperimentManager::get_all()?;
-
-    if experiments.is_empty() {
-        cliclack::outro("No experiments supported yet.")?;
-        return Ok(());
-    }
-
-    // Get currently enabled experiments for the selection
-    let enabled_experiments: Vec<&String> = experiments
-        .iter()
-        .filter(|(_, enabled)| *enabled)
-        .map(|(name, _)| name)
-        .collect();
-
-    // Let user toggle experiments
-    let selected = cliclack::multiselect(
-        "enable experiments: (use \"space\" to toggle and \"enter\" to submit)",
-    )
-    .required(false)
-    .items(
-        &experiments
-            .iter()
-            .map(|(name, _)| (name, name.as_str(), MULTISELECT_VISIBILITY_HINT))
-            .collect::<Vec<_>>(),
-    )
-    .initial_values(enabled_experiments)
-    .interact()?;
-
-    // Update enabled status for each experiments
-    for name in experiments.iter().map(|(name, _)| name) {
-        ExperimentManager::set_enabled(name, selected.iter().any(|&s| s.as_str() == name))?;
-    }
-
-    cliclack::outro("Experiments settings updated successfully")?;
-    Ok(())
-}
-
 pub async fn configure_tool_permissions_dialog() -> anyhow::Result<()> {
-    let mut extensions: Vec<String> = get_enabled_extensions()
+    let mut extensions: Vec<String> = get_enabled_extensions()?
         .into_iter()
         .map(|ext| ext.name().clone())
         .collect();
@@ -1781,7 +1609,7 @@ pub async fn configure_tool_permissions_dialog() -> anyhow::Result<()> {
         .expect("No model configured. Please set model first");
     let model_config = goose::model_config::model_config_from_user_config(&provider_name, &model)?;
 
-    let services = StateMachineServices::with_config(StateMachineServicesConfig::cli());
+    let services = StateMachineServices::with_config(StateMachineServicesConfig::cli()?);
 
     let session = services
         .session_manager
@@ -1789,11 +1617,13 @@ pub async fn configure_tool_permissions_dialog() -> anyhow::Result<()> {
             std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
             "Tool Permission Configuration".to_string(),
             SessionType::Hidden,
-            config.get_goose_mode().unwrap_or_default(),
+            config
+                .resolve_goose_mode()
+                .map_err(|_| anyhow::anyhow!("Goose mode configuration is invalid"))?,
         )
         .await?;
 
-    let extension_config = get_extension_by_name(&selected_extension_name);
+    let extension_config = get_extension_by_name(&selected_extension_name)?;
     if let Some(config) = extension_config.as_ref() {
         services
             .enable_extension(&session.id, config.clone())
@@ -2024,7 +1854,7 @@ pub async fn handle_openrouter_auth() -> anyhow::Result<()> {
                     println!("✓ Configuration test passed!");
 
                     // Enable the developer extension by default if not already enabled
-                    let entries = get_all_extensions();
+                    let entries = get_all_extensions()?;
                     let has_developer = entries
                         .iter()
                         .any(|e| e.config.name() == "developer" && e.enabled);
@@ -2039,7 +1869,7 @@ pub async fn handle_openrouter_auth() -> anyhow::Result<()> {
                                 bundled: Some(true),
                                 available_tools: Vec::new(),
                             },
-                        });
+                        })?;
                         println!("✓ Developer extension enabled");
                     }
 
@@ -2093,7 +1923,7 @@ pub async fn handle_tetrate_auth() -> anyhow::Result<()> {
                 Ok(_) => {
                     println!("✓ Configuration test passed!");
 
-                    let entries = get_all_extensions();
+                    let entries = get_all_extensions()?;
                     let has_developer = entries
                         .iter()
                         .any(|e| e.config.name() == "developer" && e.enabled);
@@ -2108,7 +1938,7 @@ pub async fn handle_tetrate_auth() -> anyhow::Result<()> {
                                 bundled: Some(true),
                                 available_tools: Vec::new(),
                             },
-                        });
+                        })?;
                         println!("✓ Developer extension enabled");
                     }
 
@@ -2131,50 +1961,6 @@ pub async fn handle_tetrate_auth() -> anyhow::Result<()> {
     }
 
     Ok(())
-}
-
-/// Prompts the user to collect custom HTTP headers for a provider.
-fn collect_custom_headers() -> anyhow::Result<Option<std::collections::HashMap<String, String>>> {
-    let use_custom_headers = cliclack::confirm("Does this provider require custom headers?")
-        .initial_value(false)
-        .interact()?;
-
-    if !use_custom_headers {
-        return Ok(None);
-    }
-
-    let mut custom_headers = std::collections::HashMap::new();
-
-    loop {
-        let header_name: String = cliclack::input("Header name:")
-            .placeholder("e.g., x-origin-client-id")
-            .required(false)
-            .interact()?;
-
-        if header_name.is_empty() {
-            break;
-        }
-
-        let header_value: String = cliclack::password(format!("Value for '{}':", header_name))
-            .mask('▪')
-            .interact()?;
-
-        custom_headers.insert(header_name, header_value);
-
-        let add_more = cliclack::confirm("Add another header?")
-            .initial_value(false)
-            .interact()?;
-
-        if !add_more {
-            break;
-        }
-    }
-
-    if custom_headers.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(custom_headers))
-    }
 }
 
 fn add_provider() -> anyhow::Result<()> {
@@ -2319,8 +2105,6 @@ fn add_provider() -> anyhow::Result<()> {
         Some(base_path_input)
     };
 
-    let headers = collect_custom_headers()?;
-
     let provider_config = create_custom_provider(CreateCustomProviderParams {
         engine: provider_type.to_string(),
         display_name: display_name.clone(),
@@ -2328,7 +2112,7 @@ fn add_provider() -> anyhow::Result<()> {
         api_key: requires_auth.then_some(api_key),
         models,
         supports_streaming: Some(supports_streaming),
-        headers,
+        headers: None,
         requires_auth,
         catalog_provider_id: None,
         base_path,
@@ -2380,8 +2164,11 @@ async fn remove_provider() -> anyhow::Result<()> {
         .interact()?;
 
     // Clean up provider-specific cache files (e.g., OAuth tokens) before removing config
-    if let Err(e) = goose::providers::cleanup_provider(selected_id).await {
-        tracing::warn!("Failed to clean up provider cache: {}", e);
+    if goose::providers::cleanup_provider(selected_id)
+        .await
+        .is_err()
+    {
+        tracing::warn!("Failed to clean up provider cache");
     }
 
     remove_custom_provider(selected_id)?;

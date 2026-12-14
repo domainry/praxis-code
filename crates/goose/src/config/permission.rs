@@ -224,16 +224,9 @@ impl PermissionManager {
     fn load_permission_map(config_path: &Path) -> HashMap<String, PermissionConfig> {
         let file_contents =
             fs::read_to_string(config_path).expect("Failed to read permission.yaml");
-        serde_yaml::from_str(&file_contents).unwrap_or_else(|error| {
-            tracing::error!(
-                "Failed to parse {}: {}. Refusing to start with corrupted permission config.",
-                config_path.display(),
-                error,
-            );
-            panic!(
-                "Corrupted permission config at {}. Fix or remove the file to continue.",
-                config_path.display(),
-            );
+        serde_yaml::from_str(&file_contents).unwrap_or_else(|_| {
+            tracing::error!("Permission configuration is corrupted; refusing to start");
+            panic!("Permission configuration is corrupted. Fix or remove it to continue.");
         })
     }
 
@@ -485,7 +478,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "Corrupted permission config")]
+    #[should_panic(expected = "Permission configuration is corrupted")]
     fn test_corrupted_permission_file_panics() {
         let temp_dir = TempDir::new().unwrap();
         let permission_path = temp_dir.path().join(PERMISSION_FILE);

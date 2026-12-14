@@ -23,12 +23,7 @@ pub enum GooseMode {
     #[default]
     #[strum(message = "Automatically approve tool calls")]
     Auto,
-    #[serde(alias = "chat")]
-    #[strum(
-        to_string = "approve",
-        serialize = "chat",
-        message = "Ask before every tool call"
-    )]
+    #[strum(message = "Ask before every tool call")]
     Approve,
     #[strum(message = "Ask only for sensitive tool calls")]
     SmartApprove,
@@ -39,12 +34,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn retired_chat_mode_loads_as_approve() {
-        assert_eq!("chat".parse::<GooseMode>().unwrap(), GooseMode::Approve);
-        assert_eq!(
-            serde_json::from_str::<GooseMode>("\"chat\"").unwrap(),
-            GooseMode::Approve
-        );
+    fn current_modes_have_one_string_representation() {
+        assert!("chat".parse::<GooseMode>().is_err());
+        assert!(serde_json::from_str::<GooseMode>("\"chat\"").is_err());
         assert_eq!(GooseMode::Approve.to_string(), "approve");
         assert_eq!(GooseMode::VARIANTS, ["auto", "approve", "smart_approve"]);
     }

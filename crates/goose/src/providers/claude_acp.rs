@@ -9,8 +9,7 @@ use crate::acp::{
 };
 use crate::config::{Config, GooseMode};
 use crate::providers::base::{
-    current_working_dir, ExternalAgentAuthentication, ManagedRuntimeProvider, ProviderDef,
-    ProviderDescriptor, ProviderExecutionRoute, ProviderMetadata,
+    current_working_dir, ProviderDef, ProviderDescriptor, ProviderExecutionRoute, ProviderMetadata,
 };
 use crate::providers::catalog::ProviderSetupMetadata;
 
@@ -51,10 +50,6 @@ impl ProviderDef for ClaudeAcpProvider {
     type Provider = AcpProvider;
     const SESSION_BOUND: bool = true;
     const EXECUTION_ROUTE: ProviderExecutionRoute = ProviderExecutionRoute::ExternalAgent;
-    const MANAGED_RUNTIME: Option<ManagedRuntimeProvider> = Some(ManagedRuntimeProvider::new(
-        CLAUDE_ACP_BINARY,
-        ExternalAgentAuthentication::AgentManaged,
-    ));
 
     fn from_env(
         extensions: Vec<crate::config::ExtensionConfig>,
@@ -70,13 +65,21 @@ impl ProviderDef for ClaudeAcpProvider {
     ) -> BoxFuture<'static, Result<AcpProvider>> {
         Box::pin(async move {
             let config = Config::global();
+            let managed_runtime = config.has_runtime_overrides();
             // with_npm() includes npm global bin dir (desktop app PATH may not)
             let resolved_command = resolve_acp_command(CLAUDE_ACP_BINARY)?;
             let goose_mode = config.resolve_goose_mode()?;
 
             let mode_mapping = HashMap::from([
                 // Closest to "autonomous": bypassPermissions skips confirmations.
-                (GooseMode::Auto, vec!["bypassPermissions".to_string()]),
+                (
+                    GooseMode::Auto,
+                    vec![if managed_runtime {
+                        "default".to_string()
+                    } else {
+                        "bypassPermissions".to_string()
+                    }],
+                ),
                 // Claude Code's default matches "ask before risky actions".
                 (GooseMode::Approve, vec!["default".to_string()]),
                 // acceptEdits auto-accepts file edits but still prompts for risky ops.
@@ -89,8 +92,9 @@ impl ProviderDef for ClaudeAcpProvider {
                 env: vec![],
                 // Prevent nested-session detection in claude-agent-acp (wraps Claude Code)
                 env_remove: vec!["CLAUDECODE".to_string()],
-                clear_env: config.has_runtime_overrides(),
-                suppress_diagnostic_content: config.has_runtime_overrides(),
+                clear_env: managed_runtime,
+                suppress_diagnostic_content: managed_runtime,
+                require_permission_confirmation: managed_runtime,
                 authentication: None,
                 authentication_manager: None,
                 work_dir: working_dir,

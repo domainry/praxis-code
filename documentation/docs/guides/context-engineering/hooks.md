@@ -35,7 +35,7 @@ my-plugin/
     └── notify.sh
 ```
 
-Project plugins are loaded when goose is started from that project. User plugins are available across projects.
+Only explicitly enabled plugin paths are loaded. `goose plugin install` enables its installed user plugin; a reviewed project or manually copied plugin must be enabled with `goose plugin enable <exact-plugin-directory>`. Repository files cannot enable their own hooks.
 
 ## Create a Hook
 
@@ -92,7 +92,7 @@ date_str="$(date '+%Y-%m-%d %H:%M')"
 echo "- $date_str — session $session_id ended" >> ~/goose-session-log.md
 ```
 
-Place the plugin under a discovered plugin location, such as `~/.agents/plugins/session-logger/`, and make command scripts executable when your operating system requires it.
+Place the plugin under a plugin location, such as `~/.agents/plugins/session-logger/`, make command scripts executable when your operating system requires it, review the plugin, then run `goose plugin enable ~/.agents/plugins/session-logger`.
 
 ## Hook Configuration
 
@@ -468,6 +468,7 @@ goose includes an example plugin at `examples/plugins/hello-hooks`.
 mkdir -p ~/.agents/plugins
 cp -R examples/plugins/hello-hooks ~/.agents/plugins/hello-hooks
 chmod +x ~/.agents/plugins/hello-hooks/scripts/announce.sh
+goose plugin enable ~/.agents/plugins/hello-hooks
 
 goose session
 ```
@@ -480,21 +481,13 @@ The example prints hook events to stderr and appends full payloads to:
 
 ## Disable a Hook Plugin
 
-To disable a plugin, add its name to `disabledPlugins` in your goose settings file:
+Revoke the exact plugin path:
 
-```json title="~/.config/goose/settings.json"
-{
-  "disabledPlugins": ["session-logger"]
-}
+```bash
+goose plugin disable ~/.agents/plugins/session-logger
 ```
 
-For project-specific settings, use:
-
-```text
-<project>/.config/goose/settings.json
-```
-
-A plugin listed in `disabledPlugins` is skipped during plugin discovery, so its hooks will not run.
+The authorization is stored outside the repository and bound to the normalized absolute directory. Same-name plugins and repository settings do not inherit it.
 
 ## Troubleshooting
 
@@ -508,7 +501,7 @@ Check the following:
 - The `matcher` regular expression matches the event's matcher target.
 - The command path is correct. Use `${PLUGIN_ROOT}` for scripts inside the plugin.
 - The script is executable if you call it directly.
-- The plugin is not listed in `disabledPlugins`.
+- The exact plugin directory was explicitly enabled.
 - The event is not a subagent lifecycle event. `SubagentStart` and `SubagentStop` are not currently emitted by goose, so hooks registered for them will never run.
 
 ### My Hook Timed Out or Failed

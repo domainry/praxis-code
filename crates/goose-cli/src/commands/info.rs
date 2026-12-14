@@ -3,7 +3,6 @@ use console::style;
 use goose::config::paths::Paths;
 use goose::config::Config;
 use goose::conversation::message::Message;
-use goose::session::session_manager::{DB_NAME, SESSIONS_FOLDER};
 use oi_kit_providers::errors::ProviderError;
 use serde_yaml;
 use std::time::Duration;
@@ -104,8 +103,6 @@ async fn check_provider(
 
 pub async fn handle_info(verbose: bool, check: bool) -> Result<()> {
     let logs_dir = Paths::in_state_dir("logs");
-    let sessions_dir = Paths::in_data_dir(SESSIONS_FOLDER);
-    let sessions_db = sessions_dir.join(DB_NAME);
     let config = Config::global();
     let config_dir = Paths::config_dir();
     let config_yaml_file = config_dir.join(CONFIG_YAML_NAME);
@@ -113,7 +110,6 @@ pub async fn handle_info(verbose: bool, check: bool) -> Result<()> {
     let paths = [
         ("Config dir:", &config_dir),
         ("Config yaml:", &config_yaml_file),
-        ("Sessions DB (sqlite):", &sessions_db),
         ("Logs dir:", &logs_dir),
     ];
 

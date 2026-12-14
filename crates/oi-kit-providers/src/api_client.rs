@@ -36,11 +36,10 @@ pub struct ApiClient {
 
 #[derive(Clone)]
 enum TransportPolicy {
-    Default,
-    HttpsOnly,
+    HttpsSameOrigin(url::Origin),
     HttpsNoRedirects,
     HttpDevelopmentHostNoRedirects,
-    LoopbackHttp,
+    LoopbackHttp(url::Origin),
     SameOrigin(url::Origin),
 }
 
@@ -246,7 +245,7 @@ impl fmt::Debug for AuthMethod {
 impl ApiResponse {
     pub async fn from_response(response: Response) -> Result<Self> {
         let status = response.status();
-        let payload = response.json().await.ok();
+        let payload = crate::http_status::read_optional_json_response(response).await?;
         Ok(Self { status, payload })
     }
 }
@@ -279,6 +278,12 @@ impl ApiClient {
         tls_config: Option<TlsConfig>,
     ) -> Result<Self> {
         let mut client_builder = Self::client_builder(timeout);
+        let transport_policy = TransportPolicy::SameOrigin(
+            url::Url::parse(&host)
+                .map_err(|_| anyhow::anyhow!("Provider base URL is invalid"))?
+                .origin(),
+        );
+        client_builder = Self::configure_transport(client_builder, &transport_policy);
 
         if let Some(ref config) = tls_config {
             client_builder = Self::configure_tls(client_builder, config)?;
@@ -295,7 +300,7 @@ impl ApiClient {
             timeout,
             tls_config,
             request_builder: None,
-            transport_policy: TransportPolicy::Default,
+            transport_policy,
         })
     }
 
@@ -320,16 +325,58 @@ impl ApiClient {
     }
 
     /// Build a reqwest client that honors the same custom CA and client
-    /// certificate settings as provider API clients.
+    /// certificate settings as provider API clients. Redirects are disabled so
+    /// callers that add credentials cannot send them to a second authority.
     pub fn http_client(tls_config: Option<&TlsConfig>) -> Result<Client> {
         Ok(Self::http_client_builder(tls_config)?.build()?)
+    }
+
+    pub fn https_only_http_client(
+        tls_config: Option<&TlsConfig>,
+        connect_timeout: Duration,
+        request_timeout: Duration,
+    ) -> Result<Client> {
+        let mut builder = Client::builder()
+            .connect_timeout(connect_timeout)
+            .timeout(request_timeout)
+            .redirect(Policy::none())
+            .no_gzip()
+            .no_brotli()
+            .no_deflate()
+            .no_zstd()
+            .https_only(true);
+        if let Some(tls_config) = tls_config {
+            builder = Self::configure_tls(builder, tls_config)?;
+        }
+        Ok(builder.build()?)
+    }
+
+    pub fn loopback_http_client(
+        tls_config: Option<&TlsConfig>,
+        connect_timeout: Duration,
+        request_timeout: Duration,
+    ) -> Result<Client> {
+        let mut builder = Client::builder()
+            .connect_timeout(connect_timeout)
+            .timeout(request_timeout)
+            .redirect(Policy::none())
+            .no_gzip()
+            .no_brotli()
+            .no_deflate()
+            .no_zstd()
+            .no_proxy();
+        if let Some(tls_config) = tls_config {
+            builder = Self::configure_tls(builder, tls_config)?;
+        }
+        Ok(builder.build()?)
     }
 
     pub(crate) fn http_client_builder(
         tls_config: Option<&TlsConfig>,
     ) -> Result<reqwest::ClientBuilder> {
         let mut client_builder =
-            Self::client_builder(Duration::from_secs(DEFAULT_PROVIDER_TIMEOUT_SECS));
+            Self::client_builder(Duration::from_secs(DEFAULT_PROVIDER_TIMEOUT_SECS))
+                .redirect(Policy::none());
         if let Some(tls_config) = tls_config {
             client_builder = Self::configure_tls(client_builder, tls_config)?;
         }
@@ -355,33 +402,39 @@ impl ApiClient {
         transport_policy: &TransportPolicy,
     ) -> reqwest::ClientBuilder {
         match transport_policy {
-            TransportPolicy::Default => client_builder,
-            TransportPolicy::HttpsOnly => client_builder.https_only(true),
+            TransportPolicy::HttpsSameOrigin(origin) => {
+                let origin = origin.clone();
+                client_builder
+                    .https_only(true)
+                    .redirect(Policy::custom(move |attempt| {
+                        if attempt.previous().len() >= 10 {
+                            return attempt.error("too many redirects");
+                        }
+                        if attempt.url().origin() == origin {
+                            attempt.follow()
+                        } else {
+                            attempt.error("redirect crosses the authenticated HTTPS origin")
+                        }
+                    }))
+            }
             TransportPolicy::HttpsNoRedirects => {
                 client_builder.https_only(true).redirect(Policy::none())
             }
             TransportPolicy::HttpDevelopmentHostNoRedirects => {
                 client_builder.no_proxy().redirect(Policy::none())
             }
-            TransportPolicy::LoopbackHttp => {
+            TransportPolicy::LoopbackHttp(origin) => {
+                let origin = origin.clone();
                 client_builder
                     .no_proxy()
-                    .redirect(Policy::custom(|attempt| {
-                        if attempt.previous().len() > 10 {
+                    .redirect(Policy::custom(move |attempt| {
+                        if attempt.previous().len() >= 10 {
                             return attempt.error("too many redirects");
                         }
-                        let url = attempt.url();
-                        let is_loopback_http = url.scheme() == "http"
-                            && match url.host() {
-                                Some(Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
-                                Some(Host::Ipv4(address)) => address.is_loopback(),
-                                Some(Host::Ipv6(address)) => address.is_loopback(),
-                                None => false,
-                            };
-                        if url.scheme() == "https" || is_loopback_http {
+                        if attempt.url().origin() == origin {
                             attempt.follow()
                         } else {
-                            attempt.error("redirect violates the loopback transport policy")
+                            attempt.error("redirect crosses the authenticated loopback origin")
                         }
                     }))
             }
@@ -468,7 +521,13 @@ impl ApiClient {
     }
 
     pub fn with_https_only(mut self) -> Result<Self> {
-        self.transport_policy = TransportPolicy::HttpsOnly;
+        let url = url::Url::parse(&self.host)
+            .map_err(|error| anyhow::anyhow!("Invalid HTTPS base URL: {}", error))?;
+        anyhow::ensure!(
+            url.scheme() == "https",
+            "HTTPS transport requires an HTTPS base URL"
+        );
+        self.transport_policy = TransportPolicy::HttpsSameOrigin(url.origin());
         self.rebuild_client()?;
         Ok(self)
     }
@@ -499,7 +558,24 @@ impl ApiClient {
     }
 
     pub fn with_loopback_http_only(mut self) -> Result<Self> {
-        self.transport_policy = TransportPolicy::LoopbackHttp;
+        let url = url::Url::parse(&self.host)
+            .map_err(|error| anyhow::anyhow!("Invalid loopback base URL: {}", error))?;
+        let is_loopback = match url.host() {
+            Some(Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+            Some(Host::Ipv4(address)) => address.is_loopback(),
+            Some(Host::Ipv6(address)) => address.is_loopback(),
+            None => false,
+        };
+        anyhow::ensure!(
+            url.scheme() == "http"
+                && is_loopback
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none(),
+            "Loopback HTTP transport requires a credential-free HTTP loopback base URL"
+        );
+        self.transport_policy = TransportPolicy::LoopbackHttp(url.origin());
         self.rebuild_client()?;
         Ok(self)
     }
@@ -606,7 +682,7 @@ impl<'a> ApiRequestBuilder<'a> {
         if self.streaming {
             Ok(crate::http_status::send_bounded(request, self.client.timeout).await?)
         } else {
-            Ok(request.send().await?)
+            Ok(request.send().await.map_err(reqwest::Error::without_url)?)
         }
     }
 
@@ -617,7 +693,11 @@ impl<'a> ApiRequestBuilder<'a> {
 
     pub async fn multipart_post(self, form: reqwest::multipart::Form) -> Result<Response> {
         let request = self.send_request(|url, client| client.post(url)).await?;
-        Ok(request.multipart(form).send().await?)
+        Ok(request
+            .multipart(form)
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)?)
     }
 
     pub async fn api_get(self) -> Result<ApiResponse> {
@@ -868,21 +948,42 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn https_only_rejects_http_after_client_rebuild() {
+    async fn transport_errors_do_not_expose_url_query_values() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let client = ApiClient::new_with_tls(
+        drop(listener);
+        let query_secret = "query-secret-must-not-leak";
+        let client = ApiClient::with_timeout_and_tls(
+            format!("http://{addr}"),
+            AuthMethod::NoAuth,
+            Duration::from_millis(100),
+            None,
+        )
+        .unwrap()
+        .with_query(vec![("api-key".to_string(), query_secret.to_string())]);
+
+        let error = client.response_get("models").await.unwrap_err();
+
+        assert!(!format!("{error:#}").contains(query_secret));
+    }
+
+    #[tokio::test]
+    async fn https_only_rejects_http_when_the_policy_is_selected() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let error = ApiClient::new_with_tls(
             format!("http://{addr}"),
             AuthMethod::BearerToken("secret".to_string()),
             None,
         )
         .unwrap()
         .with_https_only()
-        .unwrap()
-        .with_header("x-test", "value")
-        .unwrap();
+        .unwrap_err();
 
-        assert!(client.response_get("models").await.is_err());
+        assert_eq!(
+            error.to_string(),
+            "HTTPS transport requires an HTTPS base URL"
+        );
         assert!(
             tokio::time::timeout(Duration::from_millis(100), listener.accept())
                 .await
@@ -890,9 +991,67 @@ mod tests {
         );
     }
 
+    #[test]
+    fn https_only_preserves_the_authenticated_origin() {
+        let client = ApiClient::new_with_tls(
+            "https://api.example.test/v1".to_string(),
+            AuthMethod::ApiKey {
+                header_name: "x-api-key".to_string(),
+                key: "secret".to_string(),
+            },
+            None,
+        )
+        .unwrap()
+        .with_https_only()
+        .unwrap();
+
+        let TransportPolicy::HttpsSameOrigin(origin) = &client.transport_policy else {
+            panic!("HTTPS transport did not retain its authenticated origin");
+        };
+        assert_eq!(*origin, url::Url::parse(client.host()).unwrap().origin());
+    }
+
     #[tokio::test]
-    async fn loopback_transport_rejects_remote_http_redirect() {
-        for status in ["307 Temporary Redirect", "308 Permanent Redirect"] {
+    async fn default_transport_rejects_cross_origin_redirects() {
+        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target.local_addr().unwrap();
+        let source = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let source_addr = source.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = source.accept().await.unwrap();
+            let mut request = [0u8; 4096];
+            let _ = socket.read(&mut request).await;
+            let response = format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{target_addr}/capture\r\nContent-Length: 0\r\n\r\n"
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+        let client = ApiClient::new_with_tls(
+            format!("http://{source_addr}"),
+            AuthMethod::BearerToken("secret".to_string()),
+            None,
+        )
+        .unwrap();
+
+        let error = client
+            .response_post("chat", &serde_json::json!({ "secret": "prompt" }))
+            .await
+            .unwrap_err();
+
+        assert!(format!("{error:#}").contains("redirect crosses the authenticated request origin"));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), target.accept())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn loopback_transport_rejects_every_cross_origin_redirect() {
+        for (status, location) in [
+            ("307 Temporary Redirect", "http://192.0.2.1/capture"),
+            ("308 Permanent Redirect", "https://example.invalid/capture"),
+        ] {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             tokio::spawn(async move {
@@ -900,7 +1059,7 @@ mod tests {
                 let mut request = [0u8; 4096];
                 let _ = socket.read(&mut request).await;
                 let response = format!(
-                    "HTTP/1.1 {status}\r\nLocation: http://192.0.2.1/capture\r\nContent-Length: 0\r\n\r\n"
+                    "HTTP/1.1 {status}\r\nLocation: {location}\r\nContent-Length: 0\r\n\r\n"
                 );
                 socket.write_all(response.as_bytes()).await.unwrap();
             });
@@ -921,10 +1080,66 @@ mod tests {
                 .unwrap_err();
 
             assert!(
-                format!("{error:#}").contains("redirect violates the loopback transport policy"),
+                format!("{error:#}").contains("redirect crosses the authenticated loopback origin"),
                 "unexpected redirect error: {error:#}"
             );
         }
+    }
+
+    #[test]
+    fn loopback_transport_rejects_non_loopback_or_credentialed_base_urls() {
+        for endpoint in [
+            "http://192.0.2.1:8080",
+            "https://127.0.0.1:8443",
+            "http://user@127.0.0.1:8080",
+            "http://127.0.0.1:8080?token=secret",
+            "http://127.0.0.1:8080#fragment",
+        ] {
+            let error = ApiClient::new_with_tls(
+                endpoint.to_string(),
+                AuthMethod::BearerToken("secret".to_string()),
+                None,
+            )
+            .unwrap()
+            .with_loopback_http_only()
+            .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "Loopback HTTP transport requires a credential-free HTTP loopback base URL"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn helper_http_client_does_not_follow_redirects_with_caller_headers() {
+        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target.local_addr().unwrap();
+        let source = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let source_addr = source.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = source.accept().await.unwrap();
+            let mut request = [0u8; 4096];
+            let _ = socket.read(&mut request).await;
+            let response = format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{target_addr}/capture\r\nContent-Length: 0\r\n\r\n"
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+
+        let response = ApiClient::http_client(None)
+            .unwrap()
+            .get(format!("http://{source_addr}/token"))
+            .header("x-api-key", "secret")
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), target.accept())
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

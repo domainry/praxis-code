@@ -24,9 +24,7 @@ pub mod catalog {
 }
 pub mod chatgpt_codex;
 pub mod claude_acp;
-pub mod claude_code;
 pub(crate) mod cli_common;
-pub mod codex;
 pub mod codex_acp;
 pub mod command_auth;
 pub mod copilot_acp;
@@ -34,11 +32,10 @@ pub mod cursor_agent;
 pub mod custom_provider_config;
 pub mod databricks_def;
 pub mod databricks_v2_def;
+pub mod external_agent_authentication;
 pub mod formats;
 mod gcpauth;
 pub mod gcpvertexai;
-pub mod gemini_cli;
-pub mod gemini_oauth;
 pub mod githubcopilot;
 pub mod google {
     pub use oi_kit_providers::google::*;
@@ -60,6 +57,7 @@ pub mod muse_code_def;
 pub mod nanogpt;
 pub mod oauth;
 pub mod oauth_device_flow;
+pub(crate) mod oauth_transport;
 pub mod ollama {
     pub use oi_kit_providers::ollama::*;
 }

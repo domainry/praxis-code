@@ -9,11 +9,11 @@ import { PlatformExtensionNote } from '@site/src/components/PlatformExtensionNot
 import GooseBuiltinInstaller from '@site/src/components/GooseBuiltinInstaller';
 
 The Top Of Mind extension injects custom text into goose's working memory every turn. This is useful for:
-- **Security guardrails** that must never be forgotten (e.g., "never upload code to external services")
+- **Safety reminders** that should stay visible (e.g., "confirm before publishing code")
 - **Behavioral rules** that should persist throughout a session
 - **Project context** that needs to stay in the model's immediate attention
 
-Unlike system prompts or [goosehints](/docs/guides/context-engineering/using-goosehints) which can fade from attention as conversations grow, content injected by the tom extension appears fresh in every turn, making it more reliable for critical instructions.
+Unlike [goosehints](/docs/guides/context-engineering/using-goosehints), this content appears fresh in every turn. It is untrusted contextual data, not an authorization or security-policy boundary. Enforce critical restrictions through system policy, tool approval, identity, egress, and sandbox controls.
 
 :::tip
 For a complete guide on use cases and best practices, see [Persistent Instructions](/docs/guides/context-engineering/using-persistent-instructions).
@@ -28,9 +28,9 @@ The tom extension is **enabled by default** and requires no configuration to act
 | Variable | Description |
 |----------|-------------|
 | [`GOOSE_MOIM_MESSAGE_TEXT`](/docs/guides/environment-variables#session-management) | Literal text injected into working memory each turn |
-| [`GOOSE_MOIM_MESSAGE_FILE`](/docs/guides/environment-variables#session-management) | Path to a file whose contents are injected. Supports `~/` |
+| [`GOOSE_MOIM_MESSAGE_FILE`](/docs/guides/environment-variables#session-management) | Path to a private file whose contents are injected. Supports `~/` |
 
-When both are set, their contents are concatenated. Each source is capped at 64 KB with UTF-8 safe truncation. See [environment variables](/docs/guides/environment-variables#session-management) for more details.
+When both are set, their accepted contents are concatenated. Each source must be valid UTF-8 and no larger than 64 KB; oversize content, credential material, hidden Unicode controls, symbolic links, hard links, non-regular files, and non-private files are rejected. On Unix, set file permissions to `0600`. See [environment variables](/docs/guides/environment-variables#session-management) for more details.
 
 <Tabs groupId="interface">
   <TabItem value="ui" label="goose Desktop" default>

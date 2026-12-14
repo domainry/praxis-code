@@ -704,6 +704,7 @@ async fn handle_share(
         session_cwd: Some(session_cwd.clone()),
         enable_scheduler: false,
         message_admission: None,
+        provider_creation_context: Default::default(),
     }));
     let agent_id = node.endpoint_id().to_string();
     let bridge = Arc::new(FullAcpBridge::new(

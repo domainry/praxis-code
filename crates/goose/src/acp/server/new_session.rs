@@ -58,7 +58,10 @@ impl AcpConnection {
         validate_absolute_cwd(&args.cwd)?;
         let config = Config::global();
         let session_type = session_type_from_meta(args.meta.as_ref())?;
-        let current_mode: GooseMode = config.get_goose_mode().unwrap_or_default();
+        let current_mode: GooseMode = config.resolve_goose_mode().map_err(|_| {
+            agent_client_protocol::Error::internal_error()
+                .data("Goose mode configuration is invalid")
+        })?;
         let recipe = self.resolve_recipe_from_meta(args.meta.as_ref()).await?;
         let meta = new_session_meta_fields(args.meta.as_ref(), recipe.as_ref())?;
         let session_name = recipe_title(recipe.as_ref())
@@ -111,17 +114,14 @@ impl AcpConnection {
     }
 
     async fn cleanup_failed_new_session(&self, session_id: &str) {
-        if let Err(error) = self
+        if self
             .services
             .session_manager
             .delete_session(session_id)
             .await
+            .is_err()
         {
-            warn!(
-                session_id,
-                %error,
-                "Failed to delete session during new-session cleanup"
-            );
+            warn!("Failed to delete session during new-session cleanup");
         }
         self.services.release_session(session_id).await;
     }
@@ -163,7 +163,7 @@ impl AcpConnection {
         let extension_data = if self.is_managed_runtime() {
             enabled_extensions_data(
                 session,
-                selected_builtin_extensions(config, &self.builtin_selection),
+                selected_builtin_extensions(config, &self.builtin_selection)?,
             )?
         } else {
             self.build_enabled_extensions_data(
@@ -273,13 +273,13 @@ fn validate_managed_runtime_session_request(
             .data("Praxis Runtime MCP servers are fixed by the Workspace policy"));
     }
     if let Some(meta) = args.meta.as_ref() {
-        if let Some(key) = meta
+        if meta
             .keys()
             .find(|key| !matches!(key.as_str(), "client" | "sessionTitle" | "tags"))
+            .is_some()
         {
-            return Err(agent_client_protocol::Error::invalid_params().data(format!(
-                "Praxis Runtime does not accept client-owned session metadata: {key}"
-            )));
+            return Err(agent_client_protocol::Error::invalid_params()
+                .data("Praxis Runtime session metadata is invalid"));
         }
     }
     Ok(())
@@ -305,7 +305,7 @@ fn meta_bool(meta: Option<&Meta>, key: &str) -> Result<bool, agent_client_protoc
         return Ok(false);
     }
     value.as_bool().ok_or_else(|| {
-        agent_client_protocol::Error::invalid_params().data(format!("{key} must be a boolean"))
+        agent_client_protocol::Error::invalid_params().data("Metadata value must be a boolean")
     })
 }
 
@@ -344,8 +344,8 @@ fn meta_goose_extensions(
     }
     serde_json::from_value(value.clone())
         .map(Some)
-        .map_err(|e| {
-            agent_client_protocol::Error::invalid_params().data(format!("enabledExtensions: {e}"))
+        .map_err(|_| {
+            agent_client_protocol::Error::invalid_params().data("Enabled extensions are invalid")
         })
 }
 

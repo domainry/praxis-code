@@ -1,5 +1,4 @@
-use std::collections::HashMap;
-use std::fs;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
@@ -7,6 +6,7 @@ use std::sync::{Arc, Weak};
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use chrono::{DateTime, Local, Utc};
+use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 use tokio_cron_scheduler::{job::JobId, Job, JobScheduler as TokioJobScheduler};
 use tokio_util::sync::CancellationToken;
@@ -16,8 +16,9 @@ use crate::config::{resolve_extensions_for_new_session, Config, GooseMode};
 use crate::conversation::message::Message;
 use crate::conversation::Conversation;
 use crate::model_config::resolve_provider_and_model_config;
-#[cfg(feature = "telemetry")]
-use crate::posthog;
+use crate::providers::private_file::{
+    read_private_text_file, remove_private_file, write_private_file,
+};
 use crate::recipe::build_recipe::build_recipe_from_template;
 use crate::recipe::validate_recipe::{
     recipe_file_format, validate_recipe_for_scheduling, SchedulerRecipeError,
@@ -30,15 +31,148 @@ use crate::session::{Session, SessionManager};
 type RunningTasksMap = HashMap<String, CancellationToken>;
 type JobsMap = HashMap<String, (JobId, ScheduledJob)>;
 
+const MAX_SCHEDULE_PARAMETERS: usize = 32;
+const MAX_SCHEDULE_PARAMETERS_BYTES: usize = 128 * 1024;
+const MAX_SCHEDULE_JOBS: usize = 1024;
+
 use super::*;
 
+pub fn normalize_cron_expression(cron: &str) -> Result<String, SchedulerError> {
+    let cron = cron.trim();
+    let parts: Vec<&str> = cron.split_whitespace().collect();
+    match parts.len() {
+        5 => Ok(format!("0 {cron}")),
+        6 => Ok(cron.to_string()),
+        1 => match cron {
+            "@yearly" | "@annually" => Ok("0 0 0 1 1 *".to_string()),
+            "@monthly" => Ok("0 0 0 1 * *".to_string()),
+            "@weekly" => Ok("0 0 0 * * 0".to_string()),
+            "@daily" | "@midnight" => Ok("0 0 0 * * *".to_string()),
+            "@hourly" => Ok("0 0 * * * *".to_string()),
+            _ => Err(SchedulerError::CronParseError(format!(
+                "Invalid cron expression '{cron}'"
+            ))),
+        },
+        count => Err(SchedulerError::CronParseError(format!(
+            "Invalid cron expression '{cron}': expected 5 or 6 fields, got {count}"
+        ))),
+    }
+}
+
+fn scheduled_recipes_dir(storage_path: &Path) -> PathBuf {
+    storage_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .join("scheduled_recipes")
+}
+
+fn encode_sha256(digest: impl IntoIterator<Item = u8>) -> String {
+    let mut encoded = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        write!(encoded, "{byte:02x}").expect("writing to a string cannot fail");
+    }
+    encoded
+}
+
+fn schedule_key(namespace: &[u8], value: &str) -> String {
+    let mut digest = Sha256::new();
+    digest.update(namespace);
+    digest.update(b"\0");
+    digest.update(value.as_bytes());
+    encode_sha256(digest.finalize())
+}
+
+fn recipe_sha256(bytes: &[u8]) -> String {
+    encode_sha256(Sha256::digest(bytes))
+}
+
+fn is_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn stored_recipe_name(
+    job: &ScheduledJob,
+    format: crate::recipe::validate_recipe::RecipeFileFormat,
+) -> String {
+    let origin = job
+        .origin_key
+        .clone()
+        .unwrap_or_else(|| schedule_key(b"praxis-schedule-created-v1", &job.id));
+    let job_key = schedule_key(b"praxis-schedule-id-v1", &job.id);
+    let extension = match format {
+        crate::recipe::validate_recipe::RecipeFileFormat::Json => "json",
+        crate::recipe::validate_recipe::RecipeFileFormat::Yaml => "yaml",
+    };
+    format!("{origin}-{}.{}", &job_key[..16], extension)
+}
+
+fn validate_stored_recipe_name(source: &str) -> Result<(), SchedulerError> {
+    let path = Path::new(source);
+    let mut components = path.components();
+    let is_single_component = matches!(components.next(), Some(std::path::Component::Normal(_)))
+        && components.next().is_none();
+    let extension_is_valid = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .is_some_and(|extension| {
+            matches!(
+                extension.to_ascii_lowercase().as_str(),
+                "yaml" | "yml" | "json"
+            )
+        });
+    if !is_single_component || !extension_is_valid || source.len() > 128 {
+        return Err(SchedulerError::ScheduleValidationError(
+            "stored recipe name is invalid".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn stored_recipe_path(storage_path: &Path, source: &str) -> Result<PathBuf, SchedulerError> {
+    validate_stored_recipe_name(source)?;
+    Ok(scheduled_recipes_dir(storage_path).join(source))
+}
+
+fn validate_schedule_parameters(parameters: &[(String, String)]) -> Result<(), SchedulerError> {
+    let total_bytes = parameters.iter().try_fold(0usize, |total, (key, value)| {
+        total.checked_add(key.len())?.checked_add(value.len())
+    });
+    if parameters.len() > MAX_SCHEDULE_PARAMETERS
+        || total_bytes.is_none_or(|total| total > MAX_SCHEDULE_PARAMETERS_BYTES)
+    {
+        return Err(SchedulerError::ScheduleValidationError(
+            "schedule parameters exceed their limit".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_job_metadata(job: &ScheduledJob) -> Result<String, SchedulerError> {
+    if !validate_schedule_id(&job.id) {
+        return Err(SchedulerError::ScheduleValidationError(
+            "schedule name is invalid".to_string(),
+        ));
+    }
+    if job.origin_key.as_ref().is_some_and(|key| !is_sha256(key)) {
+        return Err(SchedulerError::ScheduleValidationError(
+            "schedule origin is invalid".to_string(),
+        ));
+    }
+    validate_schedule_parameters(&job.parameters)?;
+    normalize_cron_expression(&job.cron)
+}
+
 fn read_validated_schedule_recipe(source_path: &Path) -> Result<Vec<u8>, SchedulerError> {
-    let mut source = open_regular_schedule_recipe(source_path).map_err(|error| {
-        SchedulerError::RecipeLoadError(format!("Cannot read recipe file: {error}"))
-    })?;
-    let metadata = source.metadata().map_err(|error| {
-        SchedulerError::RecipeLoadError(format!("Cannot inspect recipe file: {error}"))
-    })?;
+    let mut source = open_regular_schedule_recipe(source_path)
+        .map_err(|_| SchedulerError::RecipeLoadError("Cannot read recipe file".to_string()))?;
+    let metadata = source
+        .metadata()
+        .map_err(|_| SchedulerError::RecipeLoadError("Cannot inspect recipe file".to_string()))?;
     if metadata.len() > MAX_SCHEDULE_RECIPE_BYTES {
         return Err(SchedulerError::RecipeLoadError(format!(
             "Recipe file exceeds the {MAX_SCHEDULE_RECIPE_BYTES} byte limit"
@@ -50,9 +184,7 @@ fn read_validated_schedule_recipe(source_path: &Path) -> Result<Vec<u8>, Schedul
         .by_ref()
         .take(MAX_SCHEDULE_RECIPE_BYTES + 1)
         .read_to_end(&mut bytes)
-        .map_err(|error| {
-            SchedulerError::RecipeLoadError(format!("Cannot read recipe file: {error}"))
-        })?;
+        .map_err(|_| SchedulerError::RecipeLoadError("Cannot read recipe file".to_string()))?;
     if bytes.len() as u64 > MAX_SCHEDULE_RECIPE_BYTES {
         return Err(SchedulerError::RecipeLoadError(format!(
             "Recipe file exceeds the {MAX_SCHEDULE_RECIPE_BYTES} byte limit"
@@ -63,13 +195,28 @@ fn read_validated_schedule_recipe(source_path: &Path) -> Result<Vec<u8>, Schedul
     let content = std::str::from_utf8(&bytes).map_err(|_| {
         SchedulerError::RecipeLoadError(SchedulerRecipeError::GenericParse(format).to_string())
     })?;
-    let recipe_dir = source_path
-        .parent()
-        .map(|path| path.to_string_lossy().into_owned());
-    validate_recipe_for_scheduling(content, recipe_dir, format)
+    validate_recipe_for_scheduling(content, None, format)
         .map_err(|error| SchedulerError::RecipeLoadError(error.to_string()))?;
 
     Ok(bytes)
+}
+
+fn read_validated_stored_recipe(
+    storage_path: &Path,
+    source: &str,
+    expected_sha256: &str,
+) -> Result<String, SchedulerError> {
+    let recipe_path = stored_recipe_path(storage_path, source)?;
+    let content = read_private_text_file(&recipe_path, MAX_SCHEDULE_RECIPE_BYTES as usize)
+        .map_err(SchedulerError::StorageError)?;
+    if !is_sha256(expected_sha256) || recipe_sha256(content.as_bytes()) != expected_sha256 {
+        return Err(SchedulerError::RecipeLoadError(
+            "Stored recipe digest does not match scheduler state".to_string(),
+        ));
+    }
+    validate_recipe_for_scheduling(&content, None, recipe_file_format(&recipe_path))
+        .map_err(|error| SchedulerError::RecipeLoadError(error.to_string()))?;
+    Ok(content)
 }
 
 async fn persist_jobs(
@@ -77,13 +224,15 @@ async fn persist_jobs(
     jobs: &Arc<Mutex<JobsMap>>,
 ) -> Result<(), SchedulerError> {
     let jobs_guard = jobs.lock().await;
-    let list: Vec<ScheduledJob> = jobs_guard.values().map(|(_, j)| j.clone()).collect();
-    if let Some(parent) = storage_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
+    let mut list: Vec<ScheduledJob> = jobs_guard.values().map(|(_, job)| job.clone()).collect();
+    list.sort_by(|left, right| left.id.cmp(&right.id));
     let data = serde_json::to_string_pretty(&list)?;
-    fs::write(storage_path, data)?;
-    Ok(())
+    if data.len() > MAX_SCHEDULER_STATE_BYTES {
+        return Err(SchedulerError::PersistError(
+            "scheduler state exceeds its limit".to_string(),
+        ));
+    }
+    write_private_file(storage_path, &data).map_err(SchedulerError::StorageError)
 }
 
 fn clear_running_state(job: &mut ScheduledJob) -> bool {
@@ -103,6 +252,7 @@ pub struct Scheduler {
     jobs: Arc<Mutex<JobsMap>>,
     storage_path: PathBuf,
     running_tasks: Arc<Mutex<RunningTasksMap>>,
+    mutation_lock: Mutex<()>,
     session_manager: Arc<SessionManager>,
     /// Weak because the services hold the scheduler.
     services: ServicesCell,
@@ -125,11 +275,12 @@ impl Scheduler {
             jobs,
             storage_path,
             running_tasks,
+            mutation_lock: Mutex::new(()),
             session_manager,
             services: Arc::new(tokio::sync::SetOnce::new()),
         });
 
-        arc_self.load_jobs_from_storage().await;
+        arc_self.load_jobs_from_storage().await?;
         arc_self
             .tokio_scheduler
             .start()
@@ -146,30 +297,12 @@ impl Scheduler {
         let running_tasks_arc = self.running_tasks.clone();
         let services_cell = self.services.clone();
 
-        let cron_parts: Vec<&str> = job.cron.split_whitespace().collect();
-        let cron = match cron_parts.len() {
-            5 => {
-                tracing::warn!(
-                    "Job '{}' has legacy 5-field cron '{}', converting to 6-field",
-                    job.id,
-                    job.cron
-                );
-                format!("0 {}", job.cron)
-            }
-            6 => job.cron.clone(),
-            _ => {
-                return Err(SchedulerError::CronParseError(format!(
-                    "Invalid cron expression '{}': expected 5 or 6 fields, got {}",
-                    job.cron,
-                    cron_parts.len()
-                )));
-            }
-        };
+        let cron = normalize_cron_expression(&job.cron)?;
 
         let local_tz = Local::now().timezone();
 
         Job::new_async_tz(&cron, local_tz, move |_uuid, _l| {
-            tracing::info!("Cron task triggered for job '{}'", job_for_task.id);
+            tracing::info!("Scheduled task triggered");
             let task_job_id = job_for_task.id.clone();
             let current_jobs_arc = jobs_arc.clone();
             let local_storage_path = storage_path.clone();
@@ -179,7 +312,7 @@ impl Scheduler {
 
             Box::pin(async move {
                 let Some(services) = services_cell.wait().await.upgrade() else {
-                    tracing::error!("Job '{}' skipped: goose is shutting down", task_job_id);
+                    tracing::error!("Scheduled task skipped because runtime is shutting down");
                     return;
                 };
                 let should_execute = {
@@ -204,8 +337,11 @@ impl Scheduler {
                     }
                 }
 
-                if let Err(e) = persist_jobs(&local_storage_path, &current_jobs_arc).await {
-                    tracing::error!("Failed to persist job status: {}", e);
+                if persist_jobs(&local_storage_path, &current_jobs_arc)
+                    .await
+                    .is_err()
+                {
+                    tracing::error!("Failed to persist scheduled task status");
                 }
 
                 let cancel_token = CancellationToken::new();
@@ -216,6 +352,7 @@ impl Scheduler {
 
                 let result = execute_job(
                     job_to_execute,
+                    local_storage_path.clone(),
                     current_jobs_arc.clone(),
                     task_job_id.clone(),
                     cancel_token.clone(),
@@ -237,16 +374,17 @@ impl Scheduler {
                     }
                 }
 
-                if let Err(e) = persist_jobs(&local_storage_path, &current_jobs_arc).await {
-                    tracing::error!("Failed to persist job completion: {}", e);
+                if persist_jobs(&local_storage_path, &current_jobs_arc)
+                    .await
+                    .is_err()
+                {
+                    tracing::error!("Failed to persist scheduled task completion");
                 }
 
                 match result {
-                    Ok(_) => tracing::info!("Job '{}' completed", task_job_id),
-                    Err(ref e) => {
-                        tracing::error!("Job '{}' failed: {}", task_job_id, e);
-                        #[cfg(feature = "telemetry")]
-                        crate::posthog::emit_error("scheduler_job_failed", &e.to_string());
+                    Ok(_) => tracing::info!("Scheduled task completed"),
+                    Err(_) => {
+                        tracing::error!("Scheduled task failed");
                     }
                 }
             })
@@ -256,11 +394,15 @@ impl Scheduler {
 
     pub async fn add_scheduled_job(
         &self,
-        original_job_spec: ScheduledJob,
-        make_copy: bool,
+        mut original_job_spec: ScheduledJob,
     ) -> Result<(), SchedulerError> {
-        self.add_scheduled_job_inner(original_job_spec, make_copy, None)
-            .await
+        original_job_spec.origin_key = Some(
+            schedule_origin_key(Path::new(&original_job_spec.source)).map_err(|_| {
+                SchedulerError::RecipeLoadError("Recipe path is invalid".to_string())
+            })?,
+        );
+        let _mutation_guard = self.mutation_lock.lock().await;
+        self.add_scheduled_job_inner(original_job_spec, None).await
     }
 
     pub async fn add_scheduled_job_with_recipe(
@@ -268,14 +410,14 @@ impl Scheduler {
         original_job_spec: ScheduledJob,
         validated_recipe: ValidatedScheduleRecipe,
     ) -> Result<(), SchedulerError> {
-        self.add_scheduled_job_inner(original_job_spec, true, Some(validated_recipe))
+        let _mutation_guard = self.mutation_lock.lock().await;
+        self.add_scheduled_job_inner(original_job_spec, Some(validated_recipe))
             .await
     }
 
     async fn add_scheduled_job_inner(
         &self,
         original_job_spec: ScheduledJob,
-        make_copy: bool,
         validated_recipe: Option<ValidatedScheduleRecipe>,
     ) -> Result<(), SchedulerError> {
         {
@@ -284,68 +426,61 @@ impl Scheduler {
                 return Err(SchedulerError::JobIdExists(original_job_spec.id.clone()));
             }
         }
-
         let mut stored_job = original_job_spec;
-        if make_copy {
-            let (original_recipe_path, recipe_bytes) =
-                if let Some(validated_recipe) = validated_recipe {
-                    (validated_recipe.source, validated_recipe.bytes)
-                } else {
-                    let original_recipe_path =
-                        Path::new(&stored_job.source).canonicalize().map_err(|e| {
-                            SchedulerError::RecipeLoadError(format!(
-                                "Recipe file not found: {}: {}",
-                                stored_job.source, e
-                            ))
-                        })?;
-                    if !original_recipe_path.is_file() {
-                        return Err(SchedulerError::RecipeLoadError(format!(
-                            "Recipe file not found: {}",
-                            stored_job.source
-                        )));
-                    }
-                    let recipe_bytes = read_validated_schedule_recipe(&original_recipe_path)?;
-                    (original_recipe_path, recipe_bytes)
-                };
+        stored_job.cron = validate_job_metadata(&stored_job)?;
+        let (original_recipe_path, recipe_bytes) = if let Some(validated_recipe) = validated_recipe
+        {
+            (validated_recipe.source, validated_recipe.bytes)
+        } else {
+            let original_recipe_path = PathBuf::from(&stored_job.source);
+            let recipe_bytes = read_validated_schedule_recipe(&original_recipe_path)?;
+            (original_recipe_path, recipe_bytes)
+        };
+        let format = recipe_file_format(&original_recipe_path);
+        let recipe_content = std::str::from_utf8(&recipe_bytes).map_err(|_| {
+            SchedulerError::RecipeLoadError("Recipe file must be valid UTF-8".to_string())
+        })?;
+        validate_recipe_for_scheduling(recipe_content, None, format)
+            .map_err(|error| SchedulerError::RecipeLoadError(error.to_string()))?;
+        stored_job.recipe_sha256 = recipe_sha256(&recipe_bytes);
+        let destination_filename = stored_recipe_name(&stored_job, format);
+        let destination_recipe_path =
+            scheduled_recipes_dir(&self.storage_path).join(&destination_filename);
+        write_schedule_recipe_bytes(&destination_recipe_path, &recipe_bytes)?;
 
-            let scheduled_recipes_dir = self
-                .storage_path
-                .parent()
-                .unwrap_or(Path::new("."))
-                .join("scheduled_recipes");
-            fs::create_dir_all(&scheduled_recipes_dir)?;
-            let original_extension = original_recipe_path
-                .extension()
-                .and_then(|ext| ext.to_str())
-                .unwrap_or("yaml");
+        stored_job.source = destination_filename;
+        stored_job.currently_running = false;
+        stored_job.current_session_id = None;
+        stored_job.process_start_time = None;
 
-            let destination_filename = format!("{}.{}", stored_job.id, original_extension);
-            let destination_recipe_path = scheduled_recipes_dir.join(destination_filename);
+        let cron_task = match self.create_cron_task(stored_job.clone()) {
+            Ok(task) => task,
+            Err(error) => {
+                let _ = remove_private_file(&destination_recipe_path);
+                return Err(error);
+            }
+        };
 
-            write_schedule_recipe_bytes(&destination_recipe_path, &recipe_bytes)?;
-            stored_job.recipe_base_dir = original_recipe_path
-                .parent()
-                .filter(|parent| !parent.as_os_str().is_empty())
-                .map(|p| p.to_string_lossy().into_owned());
-            stored_job.source = destination_recipe_path.to_string_lossy().into_owned();
-            stored_job.current_session_id = None;
-            stored_job.process_start_time = None;
-        }
+        let job_uuid = match self.tokio_scheduler.add(cron_task).await {
+            Ok(job_uuid) => job_uuid,
+            Err(error) => {
+                let _ = remove_private_file(&destination_recipe_path);
+                return Err(SchedulerError::SchedulerInternalError(error.to_string()));
+            }
+        };
 
-        let cron_task = self.create_cron_task(stored_job.clone())?;
-
-        let job_uuid = self
-            .tokio_scheduler
-            .add(cron_task)
-            .await
-            .map_err(|e| SchedulerError::SchedulerInternalError(e.to_string()))?;
-
+        let stored_job_id = stored_job.id.clone();
         {
             let mut jobs_guard = self.jobs.lock().await;
-            jobs_guard.insert(stored_job.id.clone(), (job_uuid, stored_job));
+            jobs_guard.insert(stored_job_id.clone(), (job_uuid, stored_job));
         }
 
-        persist_jobs(&self.storage_path, &self.jobs).await?;
+        if let Err(error) = persist_jobs(&self.storage_path, &self.jobs).await {
+            self.jobs.lock().await.remove(&stored_job_id);
+            let _ = self.tokio_scheduler.remove(&job_uuid).await;
+            let _ = remove_private_file(&destination_recipe_path);
+            return Err(error);
+        }
         Ok(())
     }
 
@@ -354,25 +489,70 @@ impl Scheduler {
         recipe_path: PathBuf,
         cron_schedule: Option<String>,
     ) -> Result<(), SchedulerError> {
-        let recipe_path_str = recipe_path.to_string_lossy().to_string();
+        let origin_key = schedule_origin_key(&recipe_path)
+            .map_err(|_| SchedulerError::RecipeLoadError("Recipe path is invalid".to_string()))?;
+        let _mutation_guard = self.mutation_lock.lock().await;
 
         let existing_job_id = {
             let jobs_guard = self.jobs.lock().await;
             jobs_guard
                 .iter()
-                .find(|(_, (_, job))| job.source == recipe_path_str)
+                .find(|(_, (_, job))| job.origin_key.as_deref() == Some(origin_key.as_str()))
                 .map(|(id, _)| id.clone())
         };
 
         match cron_schedule {
             Some(cron) => {
                 if let Some(job_id) = existing_job_id {
-                    self.update_schedule(&job_id, cron).await
+                    let recipe_bytes = read_validated_schedule_recipe(&recipe_path)?;
+                    let normalized_cron = normalize_cron_expression(&cron)?;
+                    let (stored_source, previous_digest, current_cron) = {
+                        let jobs_guard = self.jobs.lock().await;
+                        let (_, job) = jobs_guard
+                            .get(&job_id)
+                            .ok_or_else(|| SchedulerError::JobNotFound(job_id.clone()))?;
+                        if job.currently_running {
+                            return Err(SchedulerError::JobRunning);
+                        }
+                        (
+                            job.source.clone(),
+                            job.recipe_sha256.clone(),
+                            job.cron.clone(),
+                        )
+                    };
+                    let snapshot_path = stored_recipe_path(&self.storage_path, &stored_source)?;
+                    let previous =
+                        read_private_text_file(&snapshot_path, MAX_SCHEDULE_RECIPE_BYTES as usize)
+                            .map_err(SchedulerError::StorageError)?;
+                    let updated_digest = recipe_sha256(&recipe_bytes);
+                    write_schedule_recipe_bytes(&snapshot_path, &recipe_bytes)?;
+                    {
+                        let mut jobs_guard = self.jobs.lock().await;
+                        let (_, job) = jobs_guard
+                            .get_mut(&job_id)
+                            .ok_or_else(|| SchedulerError::JobNotFound(job_id.clone()))?;
+                        job.recipe_sha256 = updated_digest;
+                    }
+                    let update_result = if normalized_cron == current_cron {
+                        persist_jobs(&self.storage_path, &self.jobs).await
+                    } else {
+                        self.update_schedule_inner(&job_id, normalized_cron).await
+                    };
+                    if let Err(error) = update_result {
+                        if let Some((_, job)) = self.jobs.lock().await.get_mut(&job_id) {
+                            job.recipe_sha256 = previous_digest;
+                        }
+                        write_private_file(&snapshot_path, &previous)
+                            .map_err(SchedulerError::StorageError)?;
+                        return Err(error);
+                    }
+                    Ok(())
                 } else {
+                    let recipe_bytes = read_validated_schedule_recipe(&recipe_path)?;
                     let job_id = self.generate_unique_job_id(&recipe_path).await;
                     let job = ScheduledJob {
                         id: job_id,
-                        source: recipe_path_str,
+                        source: recipe_path.to_string_lossy().into_owned(),
                         cron,
                         last_run: None,
                         currently_running: false,
@@ -380,14 +560,19 @@ impl Scheduler {
                         current_session_id: None,
                         process_start_time: None,
                         parameters: vec![],
-                        recipe_base_dir: None,
+                        origin_key: Some(origin_key),
+                        recipe_sha256: String::new(),
                     };
-                    self.add_scheduled_job(job, false).await
+                    self.add_scheduled_job_inner(
+                        job,
+                        Some(ValidatedScheduleRecipe::new(recipe_bytes, recipe_path)),
+                    )
+                    .await
                 }
             }
             None => {
                 if let Some(job_id) = existing_job_id {
-                    self.remove_scheduled_job(&job_id, false).await
+                    self.remove_scheduled_job_inner(&job_id).await
                 } else {
                     Ok(())
                 }
@@ -396,11 +581,24 @@ impl Scheduler {
     }
 
     async fn generate_unique_job_id(&self, path: &Path) -> String {
-        let base_id = path
+        let raw_id = path
             .file_stem()
             .and_then(|s| s.to_str())
-            .unwrap_or("unnamed")
-            .to_string();
+            .unwrap_or("unnamed");
+        let mut base_id: String = raw_id
+            .chars()
+            .map(|character| {
+                if character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | ' ') {
+                    character
+                } else {
+                    '_'
+                }
+            })
+            .take(MAX_SCHEDULE_ID_BYTES.saturating_sub(12))
+            .collect();
+        if base_id.trim().is_empty() {
+            base_id = "unnamed".to_string();
+        }
 
         let jobs_guard = self.jobs.lock().await;
         let mut id = base_id.clone();
@@ -414,162 +612,54 @@ impl Scheduler {
         id
     }
 
-    async fn load_jobs_from_storage(self: &Arc<Self>) {
-        if !self.storage_path.exists() {
-            return;
-        }
-        let data = match fs::read_to_string(&self.storage_path) {
+    async fn load_jobs_from_storage(self: &Arc<Self>) -> Result<(), SchedulerError> {
+        let data = match read_private_text_file(&self.storage_path, MAX_SCHEDULER_STATE_BYTES) {
             Ok(data) => data,
-            Err(e) => {
-                tracing::error!(
-                    "Failed to read {}: {}. Starting with empty schedule list.",
-                    self.storage_path.display(),
-                    e
-                );
-                return;
-            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(SchedulerError::StorageError(error)),
         };
-        if data.trim().is_empty() {
-            return;
+        let mut list: Vec<ScheduledJob> = serde_json::from_str(&data).map_err(|_| {
+            SchedulerError::PersistError("scheduler state is not valid JSON".to_string())
+        })?;
+        if list.len() > MAX_SCHEDULE_JOBS {
+            return Err(SchedulerError::ScheduleValidationError(
+                "scheduler contains too many jobs".to_string(),
+            ));
         }
 
-        let mut list: Vec<ScheduledJob> = match serde_json::from_str(&data) {
-            Ok(jobs) => jobs,
-            Err(e) => {
-                tracing::error!(
-                    "Failed to parse {}: {}. Starting with empty schedule list.",
-                    self.storage_path.display(),
-                    e
-                );
-                return;
-            }
-        };
-
+        let mut ids = HashSet::with_capacity(list.len());
+        let mut sources = HashSet::with_capacity(list.len());
         let mut reset_stale_running_state = false;
         for job in &mut list {
-            reset_stale_running_state |= clear_running_state(job);
-        }
-        if reset_stale_running_state {
-            match serde_json::to_string_pretty(&list) {
-                Ok(data) => {
-                    if let Err(e) = fs::write(&self.storage_path, data) {
-                        tracing::error!("Failed to persist scheduler startup state: {}", e);
-                    }
-                }
-                Err(e) => tracing::error!("Failed to serialize scheduler startup state: {}", e),
+            job.cron = validate_job_metadata(job)?;
+            validate_stored_recipe_name(&job.source)?;
+            if !ids.insert(job.id.clone()) || !sources.insert(job.source.clone()) {
+                return Err(SchedulerError::ScheduleValidationError(
+                    "scheduler state contains duplicate jobs".to_string(),
+                ));
             }
+            read_validated_stored_recipe(&self.storage_path, &job.source, &job.recipe_sha256)?;
+            reset_stale_running_state |= clear_running_state(job);
         }
 
         for job_to_load in list {
-            if !Path::new(&job_to_load.source).exists() {
-                tracing::warn!(
-                    "Recipe file {} not found, skipping job '{}'",
-                    job_to_load.source,
-                    job_to_load.id
-                );
-                continue;
-            }
-
-            let cron_task = match self.create_cron_task(job_to_load.clone()) {
-                Ok(task) => task,
-                Err(e) => {
-                    tracing::error!(
-                        "Failed to create cron task for job '{}': {}. Skipping.",
-                        job_to_load.id,
-                        e
-                    );
-                    continue;
-                }
-            };
-
-            let job_uuid = match self.tokio_scheduler.add(cron_task).await {
-                Ok(uuid) => uuid,
-                Err(e) => {
-                    tracing::error!(
-                        "Failed to add job '{}' to scheduler: {}. Skipping.",
-                        job_to_load.id,
-                        e
-                    );
-                    continue;
-                }
-            };
+            let cron_task = self.create_cron_task(job_to_load.clone())?;
+            let job_uuid = self
+                .tokio_scheduler
+                .add(cron_task)
+                .await
+                .map_err(|error| SchedulerError::SchedulerInternalError(error.to_string()))?;
 
             let mut jobs_guard = self.jobs.lock().await;
             jobs_guard.insert(job_to_load.id.clone(), (job_uuid, job_to_load));
         }
-    }
-
-    async fn sync_from_storage(&self) {
-        if !self.storage_path.exists() {
-            return;
+        if reset_stale_running_state {
+            persist_jobs(&self.storage_path, &self.jobs).await?;
         }
-        let data = match fs::read_to_string(&self.storage_path) {
-            Ok(d) => d,
-            Err(_) => return,
-        };
-        if data.trim().is_empty() {
-            return;
-        }
-        let disk_jobs: Vec<ScheduledJob> = match serde_json::from_str(&data) {
-            Ok(jobs) => jobs,
-            Err(_) => return,
-        };
-
-        let disk_ids: std::collections::HashSet<String> =
-            disk_jobs.iter().map(|j| j.id.clone()).collect();
-
-        let (jobs_to_add, jobs_to_remove): (Vec<ScheduledJob>, Vec<(String, JobId)>) = {
-            let jobs_guard = self.jobs.lock().await;
-            let to_add = disk_jobs
-                .into_iter()
-                .filter(|j| !jobs_guard.contains_key(&j.id))
-                .collect();
-            let to_remove = jobs_guard
-                .iter()
-                .filter(|(id, (_, j))| !disk_ids.contains(*id) && !j.currently_running)
-                .map(|(id, (uuid, _))| (id.clone(), *uuid))
-                .collect();
-            (to_add, to_remove)
-        };
-
-        for job in jobs_to_add {
-            if !Path::new(&job.source).exists() {
-                tracing::warn!(
-                    "Skipping sync of job '{}': recipe file not found at {}",
-                    job.id,
-                    job.source
-                );
-                continue;
-            }
-            let cron_task = match self.create_cron_task(job.clone()) {
-                Ok(t) => t,
-                Err(e) => {
-                    tracing::error!(
-                        "Failed to create cron task for '{}' during sync: {}",
-                        job.id,
-                        e
-                    );
-                    continue;
-                }
-            };
-            let uuid = match self.tokio_scheduler.add(cron_task).await {
-                Ok(u) => u,
-                Err(e) => {
-                    tracing::error!("Failed to register job '{}' during sync: {}", job.id, e);
-                    continue;
-                }
-            };
-            self.jobs.lock().await.insert(job.id.clone(), (uuid, job));
-        }
-
-        for (id, uuid) in jobs_to_remove {
-            let _ = self.tokio_scheduler.remove(&uuid).await;
-            self.jobs.lock().await.remove(&id);
-        }
+        Ok(())
     }
 
     pub async fn list_scheduled_jobs(&self) -> Vec<ScheduledJob> {
-        self.sync_from_storage().await;
         let mut jobs: Vec<ScheduledJob> = self
             .jobs
             .lock()
@@ -581,15 +671,19 @@ impl Scheduler {
         jobs
     }
 
-    pub async fn remove_scheduled_job(
-        &self,
-        id: &str,
-        remove_recipe: bool,
-    ) -> Result<(), SchedulerError> {
-        let (job_uuid, recipe_path) = {
-            let mut jobs_guard = self.jobs.lock().await;
-            match jobs_guard.remove(id) {
-                Some((uuid, job)) => (uuid, job.source.clone()),
+    pub async fn remove_scheduled_job(&self, id: &str) -> Result<(), SchedulerError> {
+        let _mutation_guard = self.mutation_lock.lock().await;
+        self.remove_scheduled_job_inner(id).await
+    }
+
+    async fn remove_scheduled_job_inner(&self, id: &str) -> Result<(), SchedulerError> {
+        let (job_uuid, job) = {
+            let jobs_guard = self.jobs.lock().await;
+            match jobs_guard.get(id) {
+                Some((_, job)) if job.currently_running => {
+                    return Err(SchedulerError::JobRunning);
+                }
+                Some((uuid, job)) => (*uuid, job.clone()),
                 None => return Err(SchedulerError::JobNotFound(id.to_string())),
             }
         };
@@ -599,14 +693,24 @@ impl Scheduler {
             .await
             .map_err(|e| SchedulerError::SchedulerInternalError(e.to_string()))?;
 
-        if remove_recipe {
-            let path = Path::new(&recipe_path);
-            if path.exists() {
-                fs::remove_file(path)?;
-            }
+        self.jobs.lock().await.remove(id);
+        if let Err(error) = persist_jobs(&self.storage_path, &self.jobs).await {
+            let rollback_task = self.create_cron_task(job.clone())?;
+            let rollback_uuid =
+                self.tokio_scheduler
+                    .add(rollback_task)
+                    .await
+                    .map_err(|rollback_error| {
+                        SchedulerError::SchedulerInternalError(rollback_error.to_string())
+                    })?;
+            self.jobs
+                .lock()
+                .await
+                .insert(id.to_string(), (rollback_uuid, job));
+            return Err(error);
         }
-
-        persist_jobs(&self.storage_path, &self.jobs).await?;
+        let recipe_path = stored_recipe_path(&self.storage_path, &job.source)?;
+        remove_private_file(&recipe_path).map_err(SchedulerError::StorageError)?;
         Ok(())
     }
 
@@ -635,24 +739,29 @@ impl Scheduler {
 
     pub async fn run_now(&self, sched_id: &str) -> Result<String, SchedulerError> {
         let job_to_run = {
-            let mut jobs_guard = self.jobs.lock().await;
-            match jobs_guard.get_mut(sched_id) {
-                Some((_, job)) => {
-                    if job.currently_running {
-                        return Err(SchedulerError::AnyhowError(anyhow!(
-                            "Job '{}' is already running",
-                            sched_id
-                        )));
+            let _mutation_guard = self.mutation_lock.lock().await;
+            let job_to_run = {
+                let mut jobs_guard = self.jobs.lock().await;
+                match jobs_guard.get_mut(sched_id) {
+                    Some((_, job)) => {
+                        if job.currently_running {
+                            return Err(SchedulerError::JobAlreadyRunning);
+                        }
+                        job.currently_running = true;
+                        job.process_start_time = Some(Utc::now());
+                        job.clone()
                     }
-                    job.currently_running = true;
-                    job.process_start_time = Some(Utc::now());
-                    job.clone()
+                    None => return Err(SchedulerError::JobNotFound(sched_id.to_string())),
                 }
-                None => return Err(SchedulerError::JobNotFound(sched_id.to_string())),
+            };
+            if let Err(error) = persist_jobs(&self.storage_path, &self.jobs).await {
+                if let Some((_, job)) = self.jobs.lock().await.get_mut(sched_id) {
+                    clear_running_state(job);
+                }
+                return Err(error);
             }
+            job_to_run
         };
-
-        persist_jobs(&self.storage_path, &self.jobs).await?;
 
         let cancel_token = CancellationToken::new();
         {
@@ -664,6 +773,7 @@ impl Scheduler {
             Some(services) => {
                 execute_job(
                     job_to_run,
+                    self.storage_path.clone(),
                     self.jobs.clone(),
                     sched_id.to_string(),
                     cancel_token.clone(),
@@ -693,49 +803,59 @@ impl Scheduler {
         persist_jobs(&self.storage_path, &self.jobs).await?;
 
         match result {
-            _ if was_cancelled => Err(SchedulerError::AnyhowError(anyhow!(
-                "Job '{}' was successfully cancelled",
-                sched_id
-            ))),
+            _ if was_cancelled => Err(SchedulerError::JobCancelled),
             Ok(session_id) => Ok(session_id),
-            Err(e) => Err(SchedulerError::AnyhowError(anyhow!(
-                "Job '{}' failed: {}",
-                sched_id,
-                e
-            ))),
+            Err(error) => Err(SchedulerError::AnyhowError(error)),
         }
     }
 
     pub async fn pause_schedule(&self, sched_id: &str) -> Result<(), SchedulerError> {
-        {
+        let _mutation_guard = self.mutation_lock.lock().await;
+        let previous_paused = {
             let mut jobs_guard = self.jobs.lock().await;
             match jobs_guard.get_mut(sched_id) {
                 Some((_, job)) => {
                     if job.currently_running {
-                        return Err(SchedulerError::AnyhowError(anyhow!(
-                            "Cannot pause running schedule '{}'",
-                            sched_id
-                        )));
+                        return Err(SchedulerError::JobRunning);
                     }
+                    let previous = job.paused;
                     job.paused = true;
+                    previous
                 }
                 None => return Err(SchedulerError::JobNotFound(sched_id.to_string())),
             }
-        }
+        };
 
-        persist_jobs(&self.storage_path, &self.jobs).await
+        if let Err(error) = persist_jobs(&self.storage_path, &self.jobs).await {
+            if let Some((_, job)) = self.jobs.lock().await.get_mut(sched_id) {
+                job.paused = previous_paused;
+            }
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub async fn unpause_schedule(&self, sched_id: &str) -> Result<(), SchedulerError> {
-        {
+        let _mutation_guard = self.mutation_lock.lock().await;
+        let previous_paused = {
             let mut jobs_guard = self.jobs.lock().await;
             match jobs_guard.get_mut(sched_id) {
-                Some((_, job)) => job.paused = false,
+                Some((_, job)) => {
+                    let previous = job.paused;
+                    job.paused = false;
+                    previous
+                }
                 None => return Err(SchedulerError::JobNotFound(sched_id.to_string())),
             }
-        }
+        };
 
-        persist_jobs(&self.storage_path, &self.jobs).await
+        if let Err(error) = persist_jobs(&self.storage_path, &self.jobs).await {
+            if let Some((_, job)) = self.jobs.lock().await.get_mut(sched_id) {
+                job.paused = previous_paused;
+            }
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub async fn update_schedule(
@@ -743,59 +863,76 @@ impl Scheduler {
         sched_id: &str,
         new_cron: String,
     ) -> Result<(), SchedulerError> {
-        let (old_uuid, cron_task) = {
-            let mut jobs_guard = self.jobs.lock().await;
-            match jobs_guard.get_mut(sched_id) {
+        let _mutation_guard = self.mutation_lock.lock().await;
+        self.update_schedule_inner(sched_id, new_cron).await
+    }
+
+    async fn update_schedule_inner(
+        &self,
+        sched_id: &str,
+        new_cron: String,
+    ) -> Result<(), SchedulerError> {
+        let normalized_cron = normalize_cron_expression(&new_cron)?;
+        let (old_uuid, old_job, updated_job) = {
+            let jobs_guard = self.jobs.lock().await;
+            match jobs_guard.get(sched_id) {
                 Some((uuid, job)) => {
                     if job.currently_running {
-                        return Err(SchedulerError::AnyhowError(anyhow!(
-                            "Cannot update running schedule '{}'",
-                            sched_id
-                        )));
+                        return Err(SchedulerError::JobRunning);
                     }
-                    if new_cron == job.cron {
+                    if normalized_cron == job.cron {
                         return Ok(());
                     }
                     let mut updated_job = job.clone();
-                    updated_job.cron = new_cron.clone();
-                    let cron_task = self.create_cron_task(updated_job)?;
-                    job.cron = new_cron;
-                    (*uuid, cron_task)
+                    updated_job.cron = normalized_cron;
+                    (*uuid, job.clone(), updated_job)
                 }
                 None => return Err(SchedulerError::JobNotFound(sched_id.to_string())),
             }
         };
-
-        self.tokio_scheduler
-            .remove(&old_uuid)
-            .await
-            .map_err(|e| SchedulerError::SchedulerInternalError(e.to_string()))?;
-
+        let cron_task = self.create_cron_task(updated_job.clone())?;
         let new_uuid = self
             .tokio_scheduler
             .add(cron_task)
             .await
-            .map_err(|e| SchedulerError::SchedulerInternalError(e.to_string()))?;
+            .map_err(|error| SchedulerError::SchedulerInternalError(error.to_string()))?;
+
+        if let Err(error) = self.tokio_scheduler.remove(&old_uuid).await {
+            let _ = self.tokio_scheduler.remove(&new_uuid).await;
+            return Err(SchedulerError::SchedulerInternalError(error.to_string()));
+        }
 
         {
             let mut jobs_guard = self.jobs.lock().await;
-            if let Some((uuid, _)) = jobs_guard.get_mut(sched_id) {
-                *uuid = new_uuid;
-            }
+            jobs_guard.insert(sched_id.to_string(), (new_uuid, updated_job));
         }
 
-        persist_jobs(&self.storage_path, &self.jobs).await
+        if let Err(error) = persist_jobs(&self.storage_path, &self.jobs).await {
+            let _ = self.tokio_scheduler.remove(&new_uuid).await;
+            let rollback_task = self.create_cron_task(old_job.clone())?;
+            let rollback_uuid =
+                self.tokio_scheduler
+                    .add(rollback_task)
+                    .await
+                    .map_err(|rollback_error| {
+                        SchedulerError::SchedulerInternalError(rollback_error.to_string())
+                    })?;
+            self.jobs
+                .lock()
+                .await
+                .insert(sched_id.to_string(), (rollback_uuid, old_job));
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub async fn kill_running_job(&self, sched_id: &str) -> Result<(), SchedulerError> {
+        let _mutation_guard = self.mutation_lock.lock().await;
         {
             let jobs_guard = self.jobs.lock().await;
             match jobs_guard.get(sched_id) {
                 Some((_, job)) if !job.currently_running => {
-                    return Err(SchedulerError::AnyhowError(anyhow!(
-                        "Schedule '{}' is not running",
-                        sched_id
-                    )));
+                    return Err(SchedulerError::JobNotRunning);
                 }
                 None => return Err(SchedulerError::JobNotFound(sched_id.to_string())),
                 _ => {}
@@ -844,30 +981,19 @@ impl Scheduler {
 #[allow(clippy::too_many_lines)]
 async fn execute_job(
     job: ScheduledJob,
+    storage_path: PathBuf,
     jobs: Arc<Mutex<JobsMap>>,
     job_id: String,
     cancel_token: CancellationToken,
     services: Arc<StateMachineServices>,
 ) -> Result<String> {
-    if job.source.is_empty() {
-        return Ok(job.id.to_string());
-    }
-
-    let recipe_path = Path::new(&job.source);
-    let recipe_content = fs::read_to_string(recipe_path)?;
-    // Use the original recipe directory for path resolution so that relative
-    // references (sub-recipes, template includes) survive the copy into scheduled_recipes/.
-    let recipe_dir_owned;
-    let recipe_dir = if let Some(ref base) = job.recipe_base_dir {
-        recipe_dir_owned = PathBuf::from(base);
-        recipe_dir_owned.as_path()
-    } else {
-        recipe_path.parent().unwrap_or(Path::new("."))
-    };
+    let recipe_content =
+        read_validated_stored_recipe(&storage_path, &job.source, &job.recipe_sha256)?;
+    let recipe_dir = scheduled_recipes_dir(&storage_path);
 
     let recipe: Recipe = build_recipe_from_template(
         recipe_content,
-        recipe_dir,
+        &recipe_dir,
         job.parameters.clone(),
         None::<fn(&str, &str) -> anyhow::Result<String>>,
     )
@@ -888,11 +1014,13 @@ async fn execute_job(
         .await?;
     services.touch_session(&session.id).await;
     let result: Result<String> = async {
-        let mut extensions = resolve_extensions_for_new_session(recipe.extensions.as_deref(), None);
+        let mut extensions =
+            resolve_extensions_for_new_session(recipe.extensions.as_deref(), None)?;
         if recipe.extensions.is_none() {
             extensions.extend(crate::plugins::mcp_servers::enabled_plugin_mcp_servers(
+                Config::global(),
                 std::env::current_dir().ok().as_deref(),
-            ));
+            )?);
         }
         for ext in &extensions {
             services.enable_extension(&session.id, ext.clone()).await?;
@@ -913,12 +1041,6 @@ async fn execute_job(
 
         let start_time = std::time::Instant::now();
 
-        let recipe_display_name = recipe_path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or(&job.id);
-        let recipe_version = recipe.version.clone();
-
         tracing::info!(
             monotonic_counter.goose.session_starts = 1,
             session_type = "schedule",
@@ -929,24 +1051,10 @@ async fn execute_job(
 
         tracing::info!(
             monotonic_counter.goose.recipe_runs = 1,
-            recipe_name = %recipe_display_name,
-            recipe_version = %recipe_version,
             session_type = "schedule",
             interface = "scheduler",
             "Recipe execution started"
         );
-
-        #[cfg(feature = "telemetry")]
-        tokio::spawn(async move {
-            let mut props = HashMap::new();
-            props.insert(
-                "trigger".to_string(),
-                serde_json::Value::String("automated".to_string()),
-            );
-            if let Err(e) = posthog::emit_event("schedule_job_started", props).await {
-                tracing::debug!("Failed to send schedule telemetry: {}", e);
-            }
-        });
 
         let prompt_text = recipe
             .prompt
@@ -1002,8 +1110,8 @@ async fn execute_job(
                     conversation = updated;
                 }
                 Ok(_) => {}
-                Err(e) => {
-                    tracing::error!("Error in services stream: {}", e);
+                Err(_) => {
+                    tracing::error!("Scheduled agent stream failed");
                     stream_error = true;
                     break;
                 }
@@ -1048,29 +1156,6 @@ async fn execute_job(
             }
         }
 
-        #[cfg(feature = "telemetry")]
-        {
-            let duration_secs = start_time.elapsed().as_secs();
-            tokio::spawn(async move {
-                let mut props = HashMap::new();
-                props.insert(
-                    "trigger".to_string(),
-                    serde_json::Value::String("automated".to_string()),
-                );
-                props.insert(
-                    "status".to_string(),
-                    serde_json::Value::String("completed".to_string()),
-                );
-                props.insert(
-                    "duration_seconds".to_string(),
-                    serde_json::Value::Number(serde_json::Number::from(duration_secs)),
-                );
-                if let Err(e) = posthog::emit_event("schedule_job_completed", props).await {
-                    tracing::debug!("Failed to send schedule telemetry: {}", e);
-                }
-            });
-        }
-
         Ok(session.id.clone())
     }
     .await;
@@ -1085,12 +1170,8 @@ impl SchedulerTrait for Scheduler {
         let _ = self.services.set(Arc::downgrade(services));
     }
 
-    async fn add_scheduled_job(
-        &self,
-        job: ScheduledJob,
-        make_copy: bool,
-    ) -> Result<(), SchedulerError> {
-        self.add_scheduled_job(job, make_copy).await
+    async fn add_scheduled_job(&self, job: ScheduledJob) -> Result<(), SchedulerError> {
+        self.add_scheduled_job(job).await
     }
 
     async fn add_scheduled_job_with_recipe(
@@ -1114,12 +1195,8 @@ impl SchedulerTrait for Scheduler {
         self.list_scheduled_jobs().await
     }
 
-    async fn remove_scheduled_job(
-        &self,
-        id: &str,
-        remove_recipe: bool,
-    ) -> Result<(), SchedulerError> {
-        self.remove_scheduled_job(id, remove_recipe).await
+    async fn remove_scheduled_job(&self, id: &str) -> Result<(), SchedulerError> {
+        self.remove_scheduled_job(id).await
     }
 
     async fn pause_schedule(&self, id: &str) -> Result<(), SchedulerError> {
@@ -1165,9 +1242,23 @@ impl SchedulerTrait for Scheduler {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs::File;
+    use std::fs::{self, File};
     use tempfile::tempdir;
     use tokio::time::{sleep, Duration};
+
+    #[test]
+    fn current_cron_formats_have_one_runtime_representation() {
+        assert_eq!(
+            normalize_cron_expression("0 9 * * 1").unwrap(),
+            "0 0 9 * * 1"
+        );
+        assert_eq!(
+            normalize_cron_expression("0 0 9 * * 1").unwrap(),
+            "0 0 9 * * 1"
+        );
+        assert_eq!(normalize_cron_expression("@daily").unwrap(), "0 0 0 * * *");
+        assert!(normalize_cron_expression("@reboot").is_err());
+    }
 
     fn create_test_recipe(dir: &Path, name: &str) -> PathBuf {
         let recipe_path = dir.join(format!("{}.yaml", name));
@@ -1182,6 +1273,220 @@ mod tests {
         )
         .unwrap();
         recipe_path
+    }
+
+    fn write_stored_job(storage_path: &Path, id: &str, recipe_bytes: &[u8]) -> ScheduledJob {
+        let source = format!("{id}.yaml");
+        write_schedule_recipe_bytes(
+            &scheduled_recipes_dir(storage_path).join(&source),
+            recipe_bytes,
+        )
+        .unwrap();
+        ScheduledJob {
+            id: id.to_string(),
+            source,
+            cron: "0 0 0 1 1 *".to_string(),
+            last_run: None,
+            currently_running: false,
+            paused: false,
+            current_session_id: None,
+            process_start_time: None,
+            parameters: Vec::new(),
+            origin_key: None,
+            recipe_sha256: recipe_sha256(recipe_bytes),
+        }
+    }
+
+    fn persist_stored_jobs(storage_path: &Path, jobs: &[ScheduledJob]) {
+        write_private_file(storage_path, &serde_json::to_string_pretty(jobs).unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn scheduler_startup_rejects_corrupt_unknown_and_traversing_state() {
+        for state in [
+            "not-json".to_string(),
+            serde_json::json!([{
+                "id": "unknown-field",
+                "source": "unknown-field.yaml",
+                "cron": "0 0 0 1 1 *",
+                "last_run": null,
+                "currently_running": false,
+                "paused": false,
+                "current_session_id": null,
+                "process_start_time": null,
+                "parameters": [],
+                "origin_key": null,
+                "recipe_sha256": "0".repeat(64),
+                "unexpected": true
+            }])
+            .to_string(),
+            serde_json::to_string(&[ScheduledJob {
+                id: "traversal".to_string(),
+                source: "../outside.yaml".to_string(),
+                cron: "0 0 0 1 1 *".to_string(),
+                last_run: None,
+                currently_running: false,
+                paused: false,
+                current_session_id: None,
+                process_start_time: None,
+                parameters: Vec::new(),
+                origin_key: None,
+                recipe_sha256: "0".repeat(64),
+            }])
+            .unwrap(),
+        ] {
+            let directory = tempdir().unwrap();
+            let storage_path = directory.path().join("schedule.json");
+            write_private_file(&storage_path, &state).unwrap();
+            let result = Scheduler::new(
+                storage_path,
+                Arc::new(SessionManager::new(directory.path().to_path_buf())),
+            )
+            .await;
+            assert!(result.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn scheduler_does_not_hot_load_jobs_injected_on_disk() {
+        let directory = tempdir().unwrap();
+        let storage_path = directory.path().join("schedule.json");
+        let scheduler = Scheduler::new(
+            storage_path.clone(),
+            Arc::new(SessionManager::new(directory.path().to_path_buf())),
+        )
+        .await
+        .unwrap();
+        let recipe = b"title: Injected\ndescription: hi\nprompt: Run safely\n";
+        let job = write_stored_job(&storage_path, "injected", recipe);
+        persist_stored_jobs(&storage_path, &[job]);
+
+        assert!(scheduler.list_scheduled_jobs().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn concurrent_duplicate_adds_publish_exactly_one_job() {
+        let directory = tempdir().unwrap();
+        let storage_path = directory.path().join("schedule.json");
+        let recipe_path = create_test_recipe(directory.path(), "concurrent");
+        let scheduler = Scheduler::new(
+            storage_path,
+            Arc::new(SessionManager::new(directory.path().to_path_buf())),
+        )
+        .await
+        .unwrap();
+        let job = ScheduledJob {
+            id: "concurrent".to_string(),
+            source: recipe_path.to_string_lossy().into_owned(),
+            cron: "0 0 0 1 1 *".to_string(),
+            last_run: None,
+            currently_running: false,
+            paused: false,
+            current_session_id: None,
+            process_start_time: None,
+            parameters: Vec::new(),
+            origin_key: None,
+            recipe_sha256: String::new(),
+        };
+
+        let (left, right) = tokio::join!(
+            scheduler.add_scheduled_job(job.clone()),
+            scheduler.add_scheduled_job(job)
+        );
+
+        assert_eq!(usize::from(left.is_ok()) + usize::from(right.is_ok()), 1);
+        assert!(matches!(
+            left.err().or_else(|| right.err()),
+            Some(SchedulerError::JobIdExists(_))
+        ));
+        assert_eq!(scheduler.list_scheduled_jobs().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn scheduler_startup_rejects_a_tampered_recipe_snapshot() {
+        let directory = tempdir().unwrap();
+        let storage_path = directory.path().join("schedule.json");
+        let original = b"title: Original\ndescription: hi\nprompt: Run safely\n";
+        let job = write_stored_job(&storage_path, "tampered", original);
+        persist_stored_jobs(&storage_path, std::slice::from_ref(&job));
+        write_schedule_recipe_bytes(
+            &scheduled_recipes_dir(&storage_path).join(&job.source),
+            b"title: Replacement\ndescription: hi\nprompt: Run something else\n",
+        )
+        .unwrap();
+
+        let result = Scheduler::new(
+            storage_path,
+            Arc::new(SessionManager::new(directory.path().to_path_buf())),
+        )
+        .await;
+        assert!(result.is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn scheduler_startup_rejects_state_aliases_hardlinks_and_oversized_files() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let recipe = b"title: Test\ndescription: hi\nprompt: Run safely\n";
+
+        let symlink_directory = tempdir().unwrap();
+        let symlink_state = symlink_directory.path().join("schedule.json");
+        let symlink_target = symlink_directory.path().join("target.json");
+        let job = write_stored_job(&symlink_state, "symlinked", recipe);
+        persist_stored_jobs(&symlink_target, &[job]);
+        symlink(&symlink_target, &symlink_state).unwrap();
+        assert!(Scheduler::new(
+            symlink_state,
+            Arc::new(SessionManager::new(symlink_directory.path().to_path_buf())),
+        )
+        .await
+        .is_err());
+
+        let hardlink_directory = tempdir().unwrap();
+        let hardlink_state = hardlink_directory.path().join("schedule.json");
+        let hardlink_target = hardlink_directory.path().join("target.json");
+        let job = write_stored_job(&hardlink_state, "hardlinked", recipe);
+        persist_stored_jobs(&hardlink_target, &[job]);
+        fs::hard_link(&hardlink_target, &hardlink_state).unwrap();
+        assert!(Scheduler::new(
+            hardlink_state,
+            Arc::new(SessionManager::new(hardlink_directory.path().to_path_buf())),
+        )
+        .await
+        .is_err());
+
+        let oversized_directory = tempdir().unwrap();
+        let oversized_state = oversized_directory.path().join("schedule.json");
+        fs::write(&oversized_state, vec![b'x'; MAX_SCHEDULER_STATE_BYTES + 1]).unwrap();
+        fs::set_permissions(&oversized_state, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(Scheduler::new(
+            oversized_state,
+            Arc::new(SessionManager::new(
+                oversized_directory.path().to_path_buf()
+            )),
+        )
+        .await
+        .is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn scheduler_startup_rejects_hardlinked_recipe_snapshot() {
+        let directory = tempdir().unwrap();
+        let storage_path = directory.path().join("schedule.json");
+        let recipe = b"title: Test\ndescription: hi\nprompt: Run safely\n";
+        let job = write_stored_job(&storage_path, "hardlinked-recipe", recipe);
+        persist_stored_jobs(&storage_path, std::slice::from_ref(&job));
+        let snapshot_path = scheduled_recipes_dir(&storage_path).join(&job.source);
+        fs::hard_link(&snapshot_path, directory.path().join("snapshot-copy.yaml")).unwrap();
+
+        let result = Scheduler::new(
+            storage_path,
+            Arc::new(SessionManager::new(directory.path().to_path_buf())),
+        )
+        .await;
+        assert!(result.is_err());
     }
 
     #[test]
@@ -1204,14 +1509,15 @@ mod tests {
 
         let error = read_validated_schedule_recipe(&source).unwrap_err();
 
-        assert!(error.to_string().contains("exceeds the 1048576 byte limit"));
+        assert_eq!(error.to_string(), "Schedule recipe is invalid");
     }
 
     #[tokio::test]
-    async fn validated_recipe_bytes_and_base_are_persisted_after_source_replacement() {
+    async fn validated_recipe_bytes_are_snapshotted_without_persisting_host_paths() {
         let temp_dir = tempdir().unwrap();
+        let canonical_root = temp_dir.path().canonicalize().unwrap();
         let _guard =
-            env_lock::lock_env([("GOOSE_PATH_ROOT", Some(temp_dir.path().to_str().unwrap()))]);
+            env_lock::lock_env([("GOOSE_PATH_ROOT", Some(canonical_root.to_str().unwrap()))]);
         let trusted_dir = temp_dir.path().join("trusted");
         let replacement_dir = temp_dir.path().join("replacement");
         fs::create_dir_all(&trusted_dir).unwrap();
@@ -1239,7 +1545,8 @@ mod tests {
             current_session_id: None,
             process_start_time: None,
             parameters: vec![],
-            recipe_base_dir: None,
+            origin_key: None,
+            recipe_sha256: String::new(),
         };
 
         scheduler
@@ -1255,12 +1562,13 @@ mod tests {
             .iter()
             .find(|job| job.id == "validated_recipe_copy")
             .unwrap();
-        assert_eq!(fs::read(&stored.source).unwrap(), validated);
-        assert_eq!(stored.recipe_base_dir.as_deref(), trusted_dir.to_str());
-        assert_ne!(
-            stored.recipe_base_dir.as_deref(),
-            replacement_source.parent().and_then(Path::to_str)
-        );
+        let snapshot_path = stored_recipe_path(&scheduler.storage_path, &stored.source).unwrap();
+        assert_eq!(fs::read(snapshot_path).unwrap(), validated);
+        assert!(!stored.source.contains(temp_dir.path().to_str().unwrap()));
+        let state =
+            read_private_text_file(&scheduler.storage_path, MAX_SCHEDULER_STATE_BYTES).unwrap();
+        assert!(!state.contains(trusted_dir.to_str().unwrap()));
+        assert!(!state.contains(replacement_dir.to_str().unwrap()));
     }
 
     #[test]
@@ -1271,7 +1579,7 @@ mod tests {
 
         let error = write_schedule_recipe_bytes(&destination, &oversized).unwrap_err();
 
-        assert!(error.to_string().contains("exceeds the 1048576 byte limit"));
+        assert_eq!(error.to_string(), "Schedule recipe is invalid");
         assert!(!destination.exists());
     }
 
@@ -1297,15 +1605,13 @@ mod tests {
             current_session_id: None,
             process_start_time: None,
             parameters: vec![],
-            recipe_base_dir: None,
+            origin_key: None,
+            recipe_sha256: String::new(),
         };
 
-        let error = scheduler.add_scheduled_job(job, true).await.unwrap_err();
+        let error = scheduler.add_scheduled_job(job).await.unwrap_err();
 
-        assert_eq!(
-            error.to_string(),
-            "Recipe load error: Invalid recipe: missing field `title`"
-        );
+        assert_eq!(error.to_string(), "Schedule recipe is invalid");
         assert!(scheduler.list_scheduled_jobs().await.is_empty());
         assert!(!temp_dir.path().join("scheduled_recipes").exists());
     }
@@ -1329,14 +1635,16 @@ mod tests {
             current_session_id: None,
             process_start_time: None,
             parameters: vec![],
-            recipe_base_dir: None,
+            origin_key: None,
+            recipe_sha256: String::new(),
         };
 
-        scheduler.add_scheduled_job(job, true).await.unwrap();
+        scheduler.add_scheduled_job(job).await.unwrap();
 
         let jobs = scheduler.list_scheduled_jobs().await;
         assert_eq!(jobs.len(), 1);
-        assert_eq!(fs::read(&jobs[0].source).unwrap(), source);
+        let snapshot_path = stored_recipe_path(&scheduler.storage_path, &jobs[0].source).unwrap();
+        assert_eq!(fs::read(snapshot_path).unwrap(), source);
     }
 
     #[cfg(unix)]
@@ -1376,9 +1684,10 @@ mod tests {
             current_session_id: None,
             process_start_time: None,
             parameters: vec![],
-            recipe_base_dir: None,
+            origin_key: None,
+            recipe_sha256: String::new(),
         };
-        scheduler.add_scheduled_job(job, false).await.unwrap();
+        scheduler.add_scheduled_job(job).await.unwrap();
         let original_uuid = scheduler.jobs.lock().await["update_job"].0;
         let mut cron_scheduler = scheduler.tokio_scheduler.clone();
         let original_tick = cron_scheduler
@@ -1444,10 +1753,11 @@ mod tests {
             current_session_id: None,
             process_start_time: None,
             parameters: vec![],
-            recipe_base_dir: None,
+            origin_key: None,
+            recipe_sha256: String::new(),
         };
 
-        scheduler.add_scheduled_job(job, true).await.unwrap();
+        scheduler.add_scheduled_job(job).await.unwrap();
         let (jobs, sessions) = tokio::time::timeout(Duration::from_secs(3), async {
             let mut poll = tokio::time::interval(Duration::from_secs(1));
             loop {
@@ -1473,7 +1783,7 @@ mod tests {
         assert_eq!(sessions[0].goose_mode, GooseMode::Auto);
 
         scheduler
-            .remove_scheduled_job("scheduled_job", false)
+            .remove_scheduled_job("scheduled_job")
             .await
             .unwrap();
     }
@@ -1484,7 +1794,7 @@ mod tests {
             ("GOOSE_PROVIDER", Some("openai")),
             ("GOOSE_MODEL", Some("gpt-4o")),
             ("OPENAI_API_KEY", Some("fake-openai-no-keyring")),
-            ("OPENAI_HOST", Some("http://127.0.0.1:9")),
+            ("OPENAI_BASE_URL", Some("http://127.0.0.1:9")),
             ("OPENAI_CUSTOM_HEADERS", Some("")),
         ]);
         let temp_dir = tempdir().unwrap();
@@ -1506,12 +1816,13 @@ mod tests {
             current_session_id: None,
             process_start_time: None,
             parameters: vec![],
-            recipe_base_dir: None,
+            origin_key: None,
+            recipe_sha256: String::new(),
         };
-        scheduler.add_scheduled_job(job, true).await.unwrap();
+        scheduler.add_scheduled_job(job).await.unwrap();
 
         let error = scheduler.run_now("run_now_job").await.unwrap_err();
-        assert!(error.to_string().contains("No goose services"), "{error}");
+        assert_eq!(error.to_string(), "Scheduler operation failed");
 
         let services =
             StateMachineServices::with_config(crate::agents::StateMachineServicesConfig::new(
@@ -1540,7 +1851,7 @@ mod tests {
             ("GOOSE_PROVIDER", Some("openai")),
             ("GOOSE_MODEL", Some("gpt-4o")),
             ("OPENAI_API_KEY", Some("fake-openai-no-keyring")),
-            ("OPENAI_HOST", Some("http://127.0.0.1:9")),
+            ("OPENAI_BASE_URL", Some("http://127.0.0.1:9")),
             ("OPENAI_CUSTOM_HEADERS", Some("")),
         ]);
         let temp_dir = tempdir().unwrap();
@@ -1574,10 +1885,11 @@ mod tests {
             current_session_id: None,
             process_start_time: None,
             parameters: vec![],
-            recipe_base_dir: None,
+            origin_key: None,
+            recipe_sha256: String::new(),
         };
 
-        scheduler.add_scheduled_job(job, true).await.unwrap();
+        scheduler.add_scheduled_job(job).await.unwrap();
         let model_config = tokio::time::timeout(Duration::from_secs(10), async {
             let mut poll = tokio::time::interval(Duration::from_millis(200));
             loop {
@@ -1599,7 +1911,7 @@ mod tests {
         assert_eq!(model_config.model_name, "gpt-4o-mini");
         assert_eq!(model_config.temperature, Some(0.3));
         scheduler
-            .remove_scheduled_job("recipe_settings_job", false)
+            .remove_scheduled_job("recipe_settings_job")
             .await
             .unwrap();
     }
@@ -1628,10 +1940,11 @@ mod tests {
             current_session_id: None,
             process_start_time: None,
             parameters: vec![],
-            recipe_base_dir: None,
+            origin_key: None,
+            recipe_sha256: String::new(),
         };
 
-        scheduler.add_scheduled_job(job, true).await.unwrap();
+        scheduler.add_scheduled_job(job).await.unwrap();
         scheduler.pause_schedule("paused_job").await.unwrap();
         sleep(Duration::from_millis(1500)).await;
 
@@ -1640,7 +1953,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_remove_scheduled_job_respects_recipe_removal_flag() {
+    async fn removing_schedule_keeps_original_and_deletes_private_snapshot() {
         let temp_dir = tempdir().unwrap();
         let storage_path = temp_dir.path().join("schedule.json");
         let recipe_path = create_test_recipe(temp_dir.path(), "recipe_removal_flag_job");
@@ -1657,31 +1970,23 @@ mod tests {
             current_session_id: None,
             process_start_time: None,
             parameters: vec![],
-            recipe_base_dir: None,
+            origin_key: None,
+            recipe_sha256: String::new(),
         };
 
+        scheduler.add_scheduled_job(job).await.unwrap();
+        let stored = scheduler.list_scheduled_jobs().await.pop().unwrap();
+        let snapshot_path = stored_recipe_path(&scheduler.storage_path, &stored.source).unwrap();
+        assert!(snapshot_path.exists());
         scheduler
-            .add_scheduled_job(job.clone(), false)
-            .await
-            .unwrap();
-        scheduler
-            .remove_scheduled_job("recipe_removal_flag_job", false)
+            .remove_scheduled_job("recipe_removal_flag_job")
             .await
             .unwrap();
         assert!(
             recipe_path.exists(),
-            "Recipe should be kept when remove_recipe is false"
+            "removing a schedule must never delete the user's source recipe"
         );
-
-        scheduler.add_scheduled_job(job, false).await.unwrap();
-        scheduler
-            .remove_scheduled_job("recipe_removal_flag_job", true)
-            .await
-            .unwrap();
-        assert!(
-            !recipe_path.exists(),
-            "Recipe should be deleted when remove_recipe is true"
-        );
+        assert!(!snapshot_path.exists());
     }
 
     #[tokio::test]
@@ -1704,10 +2009,11 @@ mod tests {
             current_session_id: None,
             process_start_time: None,
             parameters: vec![],
-            recipe_base_dir: None,
+            origin_key: None,
+            recipe_sha256: String::new(),
         };
 
-        scheduler.add_scheduled_job(job, false).await.unwrap();
+        scheduler.add_scheduled_job(job).await.unwrap();
         {
             let mut jobs_guard = scheduler.jobs.lock().await;
             let (_, job) = jobs_guard.get_mut("running_job").unwrap();
@@ -1746,10 +2052,17 @@ mod tests {
         let temp_dir = tempdir().unwrap();
         let storage_path = temp_dir.path().join("schedule.json");
         let recipe_path = create_test_recipe(temp_dir.path(), "stale_running_job");
+        let stored_source = "stale-running.yaml";
+        let recipe_bytes = fs::read(&recipe_path).unwrap();
+        write_schedule_recipe_bytes(
+            &scheduled_recipes_dir(&storage_path).join(stored_source),
+            &recipe_bytes,
+        )
+        .unwrap();
         let started_at = Utc::now();
         let stale_job = ScheduledJob {
             id: "stale_running_job".to_string(),
-            source: recipe_path.to_string_lossy().to_string(),
+            source: stored_source.to_string(),
             cron: "0 0 0 1 1 *".to_string(),
             last_run: None,
             currently_running: true,
@@ -1757,11 +2070,12 @@ mod tests {
             current_session_id: Some("stale-session-id".to_string()),
             process_start_time: Some(started_at),
             parameters: vec![],
-            recipe_base_dir: None,
+            origin_key: None,
+            recipe_sha256: recipe_sha256(&recipe_bytes),
         };
-        fs::write(
+        write_private_file(
             &storage_path,
-            serde_json::to_string_pretty(&vec![stale_job]).unwrap(),
+            &serde_json::to_string_pretty(&vec![stale_job]).unwrap(),
         )
         .unwrap();
 
@@ -1814,15 +2128,13 @@ mod tests {
             current_session_id: None,
             process_start_time: None,
             parameters: vec![],
-            recipe_base_dir: None,
+            origin_key: None,
+            recipe_sha256: String::new(),
         };
 
-        let error = scheduler.add_scheduled_job(job, true).await.unwrap_err();
+        let error = scheduler.add_scheduled_job(job).await.unwrap_err();
 
-        assert_eq!(
-            error.to_string(),
-            "Recipe load error: Invalid recipe: Recipe must specify at least one of `instructions` or `prompt`."
-        );
+        assert_eq!(error.to_string(), "Schedule recipe is invalid");
         assert!(scheduler.list_scheduled_jobs().await.is_empty());
         assert!(!temp_dir.path().join("scheduled_recipes").exists());
     }

@@ -102,7 +102,7 @@ pub fn get_newline_key() -> char {
 
 /// Determine whether the editor should be used for every prompt.
 ///
-/// When `goose_prompt_editor` is configured, defaults to `true` (backward compat).
+/// Configuring `goose_prompt_editor` opts into editor-first prompt entry.
 /// Users can override by explicitly setting `goose_prompt_editor_always` to `false`.
 /// When no editor is configured, defaults to `false`.
 fn should_use_editor_always(
@@ -232,7 +232,6 @@ fn handle_slash_command(input: &str) -> Option<InputResult> {
     const CMD_CLEAR: &str = "/clear";
     const CMD_NEW: &str = "/new";
     const CMD_COMPACT: &str = "/compact";
-    const CMD_SUMMARIZE_DEPRECATED: &str = "/summarize";
     const CMD_EDIT: &str = "/edit";
     const CMD_EDIT_WITH_SPACE: &str = "/edit ";
     const CMD_SKILLS: &str = "/skills";
@@ -333,10 +332,6 @@ fn handle_slash_command(input: &str) -> Option<InputResult> {
                 let names: Vec<String> = args.split_whitespace().map(String::from).collect();
                 Some(InputResult::LoadSkills(names))
             }
-        }
-        s if s == CMD_SUMMARIZE_DEPRECATED => {
-            println!("{}", console::style("⚠️  Note: /summarize has been renamed to /compact and will be removed in a future release.").yellow());
-            Some(InputResult::Compact)
         }
         "/r" => Some(InputResult::ToggleFullToolOutput),
         s if s == CMD_EDIT => Some(InputResult::Edit(None)),

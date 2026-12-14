@@ -1,20 +1,10 @@
 use super::*;
 use oi_kit_providers::thinking::ThinkingEffort;
 
-const SECRET_MASK_SHOW_LEN: usize = 8;
+const SECRET_MASK: &str = "********";
 
-fn mask_secret(secret: serde_json::Value) -> String {
-    let as_string = match secret {
-        serde_json::Value::String(s) => s,
-        _ => serde_json::to_string(&secret).unwrap_or_else(|_| secret.to_string()),
-    };
-
-    let chars: Vec<_> = as_string.chars().collect();
-    let show_len = std::cmp::min(chars.len() / 2, SECRET_MASK_SHOW_LEN);
-    let visible: String = chars.iter().take(show_len).collect();
-    let mask = "*".repeat(chars.len() - show_len);
-
-    format!("{}{}", visible, mask)
+fn mask_secret(_secret: serde_json::Value) -> String {
+    SECRET_MASK.to_string()
 }
 
 impl AcpConnection {
@@ -35,8 +25,9 @@ impl AcpConnection {
             let value = match config.get_param::<serde_json::Value>(def.config_key) {
                 Ok(value) => value,
                 Err(crate::config::ConfigError::NotFound(_)) => serde_json::Value::Null,
-                Err(e) => {
-                    return Err(agent_client_protocol::Error::internal_error().data(e.to_string()));
+                Err(_) => {
+                    return Err(agent_client_protocol::Error::internal_error()
+                        .data("Preference could not be read"));
                 }
             };
             values.push(PreferenceValue { key, value });
@@ -69,17 +60,25 @@ impl AcpConnection {
         let config = self.config()?;
 
         if req.key == "GOOSE_PROVIDER" || req.key == "active_provider" {
-            let value = config
-                .get_goose_provider()
-                .map(serde_json::Value::String)
-                .unwrap_or(serde_json::Value::Null);
+            let value = match config.get_goose_provider() {
+                Ok(provider) => serde_json::Value::String(provider),
+                Err(crate::config::ConfigError::NotFound(_)) => serde_json::Value::Null,
+                Err(_) => {
+                    return Err(agent_client_protocol::Error::internal_error()
+                        .data("Default provider could not be read"));
+                }
+            };
             return Ok(ConfigReadResponse { value });
         }
         if req.key == "GOOSE_MODEL" {
-            let value = config
-                .get_goose_model()
-                .map(serde_json::Value::String)
-                .unwrap_or(serde_json::Value::Null);
+            let value = match config.get_goose_model() {
+                Ok(model) => serde_json::Value::String(model),
+                Err(crate::config::ConfigError::NotFound(_)) => serde_json::Value::Null,
+                Err(_) => {
+                    return Err(agent_client_protocol::Error::internal_error()
+                        .data("Default model could not be read"));
+                }
+            };
             return Ok(ConfigReadResponse { value });
         }
 
@@ -87,8 +86,9 @@ impl AcpConnection {
             Ok(value) if req.is_secret => serde_json::Value::String(mask_secret(value)),
             Ok(value) => value,
             Err(crate::config::ConfigError::NotFound(_)) => serde_json::Value::Null,
-            Err(e) => {
-                return Err(agent_client_protocol::Error::internal_error().data(e.to_string()));
+            Err(_) => {
+                return Err(agent_client_protocol::Error::internal_error()
+                    .data("Configuration value could not be read"));
             }
         };
         Ok(ConfigReadResponse { value })
@@ -103,8 +103,16 @@ impl AcpConnection {
         if req.key == "GOOSE_PROVIDER" {
             if let Some(name) = req.value.as_str() {
                 let model = crate::config::get_provider_entry(config, name)
+                    .internal_err_ctx("Failed to read provider configuration")?
                     .map(|e| e.model)
-                    .or_else(|| config.get_goose_model().ok())
+                    .or(match config.get_goose_model() {
+                        Ok(model) => Some(model),
+                        Err(crate::config::ConfigError::NotFound(_)) => None,
+                        Err(_) => {
+                            return Err(agent_client_protocol::Error::internal_error()
+                                .data("Default model could not be read"));
+                        }
+                    })
                     .unwrap_or_default();
                 crate::config::set_active_provider(config, name, &model).internal_err()?;
                 return Ok(EmptyResponse {});
@@ -112,10 +120,19 @@ impl AcpConnection {
         }
         if req.key == "GOOSE_MODEL" {
             if let Some(model) = req.value.as_str() {
-                if let Ok(provider) = config.get_goose_provider() {
-                    crate::config::set_active_provider(config, &provider, model).internal_err()?;
-                    return Ok(EmptyResponse {});
-                }
+                let provider = match config.get_goose_provider() {
+                    Ok(provider) => provider,
+                    Err(crate::config::ConfigError::NotFound(_)) => {
+                        return Err(agent_client_protocol::Error::invalid_params()
+                            .data("A default provider must be selected before its model"));
+                    }
+                    Err(_) => {
+                        return Err(agent_client_protocol::Error::internal_error()
+                            .data("Default provider could not be read"));
+                    }
+                };
+                crate::config::set_active_provider(config, &provider, model).internal_err()?;
+                return Ok(EmptyResponse {});
             }
         }
 
@@ -135,12 +152,17 @@ impl AcpConnection {
             config.delete_secret(&req.key).internal_err()?;
         } else if req.key == "GOOSE_PROVIDER" || req.key == "active_provider" {
             config.delete("active_provider").internal_err()?;
-            config.delete("GOOSE_PROVIDER").internal_err()?;
         } else if req.key == "GOOSE_MODEL" {
-            if let Ok(provider) = config.get_goose_provider() {
-                crate::config::set_active_provider(config, &provider, "").internal_err()?;
+            match config.get_goose_provider() {
+                Ok(provider) => {
+                    crate::config::set_active_provider(config, &provider, "").internal_err()?;
+                }
+                Err(crate::config::ConfigError::NotFound(_)) => {}
+                Err(_) => {
+                    return Err(agent_client_protocol::Error::internal_error()
+                        .data("Default provider could not be read"));
+                }
             }
-            config.delete("GOOSE_MODEL").internal_err()?;
         } else {
             config.delete(&req.key).internal_err()?;
         }
@@ -162,9 +184,25 @@ impl AcpConnection {
         _req: DefaultsReadRequest,
     ) -> Result<DefaultsReadResponse, agent_client_protocol::Error> {
         let config = self.config()?;
+        let provider_id = match config.get_goose_provider() {
+            Ok(provider) => Some(provider),
+            Err(crate::config::ConfigError::NotFound(_)) => None,
+            Err(_) => {
+                return Err(agent_client_protocol::Error::internal_error()
+                    .data("Default provider could not be read"));
+            }
+        };
+        let model_id = match config.get_goose_model() {
+            Ok(model) => Some(model),
+            Err(crate::config::ConfigError::NotFound(_)) => None,
+            Err(_) => {
+                return Err(agent_client_protocol::Error::internal_error()
+                    .data("Default model could not be read"));
+            }
+        };
         Ok(DefaultsReadResponse {
-            provider_id: config.get_goose_provider().ok(),
-            model_id: config.get_goose_model().ok(),
+            provider_id,
+            model_id,
         })
     }
 
@@ -193,13 +231,13 @@ impl AcpConnection {
             .into_iter()
             .find(|entry| entry.provider_id == provider_id)
         else {
-            return Err(agent_client_protocol::Error::invalid_params()
-                .data(format!("Unknown provider: {provider_id}")));
+            return Err(agent_client_protocol::Error::invalid_params().data("Provider is unknown"));
         };
 
         if !entry.configured {
-            return Err(agent_client_protocol::Error::invalid_params()
-                .data(format!("Provider is not configured: {provider_id}")));
+            return Err(
+                agent_client_protocol::Error::invalid_params().data("Provider is not configured")
+            );
         }
 
         // Custom/unlisted model entry is always allowed (#7255), matching the CLI
@@ -214,19 +252,21 @@ impl AcpConnection {
                     || entry.models.iter().any(|model| model.id == model_id)
                     || local_inference_model_exists(model_id).await?;
                 if !model_exists {
-                    return Err(agent_client_protocol::Error::invalid_params().data(format!(
-                        "Model '{model_id}' is not available for provider '{provider_id}'"
-                    )));
+                    return Err(
+                        agent_client_protocol::Error::invalid_params().data("Model is unavailable")
+                    );
                 }
             }
         }
 
         let config = self.config()?;
-        let model = model_id.clone().unwrap_or_else(|| {
-            crate::config::get_provider_entry(config, &provider_id)
-                .map(|e| e.model)
-                .unwrap_or_default()
-        });
+        let model = match model_id.clone() {
+            Some(model) => model,
+            None => crate::config::get_provider_entry(config, &provider_id)
+                .internal_err_ctx("Failed to read provider configuration")?
+                .map(|entry| entry.model)
+                .unwrap_or_default(),
+        };
         crate::config::set_active_provider(config, &provider_id, &model)
             .internal_err_ctx("Failed to save default provider")?;
 
@@ -310,7 +350,7 @@ fn preference_def(
         .find(|def| def.key == key)
         .ok_or_else(|| {
             agent_client_protocol::Error::internal_error()
-                .data(format!("Missing preference definition for {key:?}"))
+                .data("Preference definition is unavailable")
         })
 }
 
@@ -336,9 +376,8 @@ fn prepare_thinking_effort(
         return Err(agent_client_protocol::Error::invalid_params()
             .data("gooseThinkingEffort must be a string"));
     };
-    let effort = value.parse::<ThinkingEffort>().map_err(|err| {
-        agent_client_protocol::Error::invalid_params()
-            .data(format!("Invalid gooseThinkingEffort: {err}"))
+    let effort = value.parse::<ThinkingEffort>().map_err(|_| {
+        agent_client_protocol::Error::invalid_params().data("gooseThinkingEffort is not supported")
     })?;
 
     Ok(serde_json::Value::String(effort.to_string()))

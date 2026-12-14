@@ -36,21 +36,41 @@ pub(crate) fn is_flatpak() -> bool {
 }
 
 #[cfg(not(windows))]
-const FLATPAK_HOST_ARGS: [&str; 2] = ["--host", "--watch-bus"];
+const FLATPAK_HOST_ARGS: [&str; 3] = ["--host", "--watch-bus", "--clear-env"];
+
+#[cfg(not(windows))]
+#[derive(Default)]
+struct HostLoginEnvironment {
+    path: Option<String>,
+    home: Option<String>,
+    user: Option<String>,
+    shell: Option<String>,
+}
 
 /// `flatpak-spawn --host` runs commands with the session helper's environment, not
 /// ours, and nothing outside the sandbox can resolve the host's login-shell PATH
 /// for us, so pass it along explicitly.
 #[cfg(not(windows))]
 pub(crate) async fn flatpak_spawn_command() -> tokio::process::Command {
-    static HOST_LOGIN_PATH: tokio::sync::OnceCell<Option<String>> =
+    static HOST_LOGIN_ENVIRONMENT: tokio::sync::OnceCell<HostLoginEnvironment> =
         tokio::sync::OnceCell::const_new();
-    let host_path = HOST_LOGIN_PATH.get_or_init(resolve_host_login_path).await;
+    let host = HOST_LOGIN_ENVIRONMENT
+        .get_or_init(resolve_host_login_environment)
+        .await;
 
     let mut command = tokio::process::Command::new("flatpak-spawn");
     command.args(FLATPAK_HOST_ARGS);
-    if let Some(path) = host_path {
+    if let Some(path) = &host.path {
         command.arg(format!("--env=PATH={path}"));
+    }
+    if let Some(home) = &host.home {
+        command.arg(format!("--env=HOME={home}"));
+    }
+    if let Some(user) = &host.user {
+        command.arg(format!("--env=USER={user}"));
+    }
+    if let Some(shell) = &host.shell {
+        command.arg(format!("--env=SHELL={shell}"));
     }
     command
 }
@@ -58,14 +78,38 @@ pub(crate) async fn flatpak_spawn_command() -> tokio::process::Command {
 /// Flatpak sets `SHELL=/bin/sh` inside the sandbox, so the login shell has to come
 /// from the host's account database.
 #[cfg(not(windows))]
-async fn resolve_host_login_path() -> Option<String> {
-    let passwd = run_on_host(&["sh", "-c", r#"getent passwd "$(id -un)""#]).await;
-    let shell = passwd
+async fn resolve_host_login_environment() -> HostLoginEnvironment {
+    let passwd = run_on_host(&[
+        "/bin/sh",
+        "-c",
+        r#"/usr/bin/getent passwd "$(/usr/bin/id -un)""#,
+    ])
+    .await;
+    let fields = passwd
         .as_deref()
-        .and_then(|entry| entry.split(':').nth(6))
-        .filter(|shell| !shell.is_empty())
-        .unwrap_or("bash");
-    run_on_host(&[shell, "-l", "-i", "-c", "printenv PATH"]).await
+        .map(|entry| entry.split(':').collect::<Vec<_>>())
+        .unwrap_or_default();
+    let user = fields
+        .first()
+        .filter(|value| !value.is_empty())
+        .map(|value| (*value).to_string());
+    let home = fields
+        .get(5)
+        .filter(|value| !value.is_empty())
+        .map(|value| (*value).to_string());
+    let shell = fields
+        .get(6)
+        .filter(|value| !value.is_empty())
+        .map(|value| (*value).to_string())
+        .unwrap_or_else(|| "/bin/bash".to_string());
+    let path = run_on_host(&[&shell, "-l", "-i", "-c", "printenv PATH"]).await;
+
+    HostLoginEnvironment {
+        path,
+        home,
+        user,
+        shell: Some(shell),
+    }
 }
 
 #[cfg(not(windows))]
@@ -105,8 +149,8 @@ fn unix_shell_command_args(command_line: &str) -> [&str; 2] {
 /// so callers only ever provide a bare executable path or name — see that
 /// function for the flag mapping.
 #[cfg(windows)]
-fn windows_shell() -> String {
-    std::env::var("GOOSE_SHELL").unwrap_or_else(|_| "cmd".to_string())
+fn default_shell() -> String {
+    "cmd".to_string()
 }
 
 /// Short, human-readable name of a shell path (the file stem), used both to
@@ -134,12 +178,16 @@ fn shell_basename(shell: &str) -> String {
 /// description so the LLM knows which dialect to write.
 #[cfg(windows)]
 pub fn shell_display_name() -> String {
-    shell_basename(&windows_shell())
+    configured_shell()
+        .map(|shell| shell_basename(&shell))
+        .unwrap_or_else(|_| "unavailable".to_string())
 }
 
 #[cfg(not(windows))]
 pub fn shell_display_name() -> String {
-    shell_basename(&unix_shell())
+    configured_shell()
+        .map(|shell| shell_basename(&shell))
+        .unwrap_or_else(|_| "unavailable".to_string())
 }
 
 /// The shell tool runs commands with `-c "..."`, and LLMs routinely emit
@@ -150,15 +198,23 @@ pub fn shell_display_name() -> String {
 /// to `sh`. Users who really want their login shell can opt in via
 /// `GOOSE_SHELL`.
 #[cfg(not(windows))]
-fn unix_shell() -> String {
-    if let Ok(shell) = std::env::var("GOOSE_SHELL") {
-        return shell;
-    }
+fn default_shell() -> String {
     if which::which("bash").is_ok() {
         "bash".to_string()
     } else {
         "sh".to_string()
     }
+}
+
+fn configured_shell() -> Result<String, String> {
+    crate::config::Config::global()
+        .get_optional_param::<String>("GOOSE_SHELL")
+        .map_err(|_| "Shell configuration is invalid".to_string())
+        .and_then(|shell| match shell {
+            Some(shell) if !shell.trim().is_empty() => Ok(shell),
+            Some(_) => Err("Shell configuration is empty".to_string()),
+            None => Ok(default_shell()),
+        })
 }
 
 const OUTPUT_LIMIT_LINES: usize = 2000;
@@ -170,7 +226,9 @@ const OUTPUT_SLOTS: usize = 8;
 const DEFAULT_CAPTURE_LIMIT_BYTES: usize = 10 * 1024 * 1024;
 /// Large enough that the biggest possible record always fits in half the budget.
 const MIN_CAPTURE_LIMIT_BYTES: usize = 1024;
+const MAX_CAPTURE_LIMIT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SEGMENT_BYTES: usize = 64 * 1024;
+const MAX_SHELL_TIMEOUT_SECS: u64 = 3600;
 /// Counted against the capture limit so output made of many tiny lines is bounded too.
 /// This allowance also covers separators and the omission marker in the interleaved log.
 const RECORD_OVERHEAD_BYTES: usize = 32;
@@ -276,9 +334,17 @@ impl ShellTool {
         if params.command.trim().is_empty() {
             return Self::error_result("Command cannot be empty.", None);
         }
+        let timeout_secs = match resolve_shell_timeout(params.timeout_secs) {
+            Ok(timeout_secs) => timeout_secs,
+            Err(error) => return Self::error_result(&error, None),
+        };
+        let shell = match configured_shell() {
+            Ok(shell) => shell,
+            Err(error) => return Self::error_result(&error, None),
+        };
 
         #[cfg(windows)]
-        if shell_basename(&windows_shell()) == "cmd" && params.command.contains(['\n', '\r']) {
+        if shell_basename(&shell) == "cmd" && params.command.contains(['\n', '\r']) {
             return Self::error_result(
                 "cmd.exe silently truncates commands at newlines — only the first line executes, \
                  with exit code 0. Use `&` to chain commands on one line \
@@ -289,7 +355,8 @@ impl ShellTool {
 
         let execution = match run_command(
             &params.command,
-            params.timeout_secs,
+            &shell,
+            timeout_secs,
             working_dir,
             session_id,
             notification_emitter,
@@ -338,7 +405,7 @@ impl ShellTool {
         let is_error = if execution.timed_out {
             rendered.push_str(&format!(
                 "\n\nCommand timed out after {} seconds",
-                resolve_shell_timeout(params.timeout_secs)
+                timeout_secs
             ));
             true
         } else {
@@ -473,12 +540,15 @@ impl CaptureBuffer {
     }
 }
 
-fn capture_limit_bytes() -> usize {
-    std::env::var("GOOSE_SHELL_CAPTURE_LIMIT_BYTES")
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(DEFAULT_CAPTURE_LIMIT_BYTES)
-        .max(MIN_CAPTURE_LIMIT_BYTES)
+fn capture_limit_bytes() -> Result<usize, String> {
+    let capture_limit = crate::config::Config::global()
+        .get_optional_param::<usize>("GOOSE_SHELL_CAPTURE_LIMIT_BYTES")
+        .map_err(|_| "Shell capture limit configuration is invalid".to_string())?
+        .unwrap_or(DEFAULT_CAPTURE_LIMIT_BYTES);
+    if !(MIN_CAPTURE_LIMIT_BYTES..=MAX_CAPTURE_LIMIT_BYTES).contains(&capture_limit) {
+        return Err("Shell capture limit is outside the supported range".to_string());
+    }
+    Ok(capture_limit)
 }
 
 /// Each invalid byte decodes to a 3-byte replacement character, so a segment must
@@ -488,26 +558,34 @@ fn max_segment_bytes(capture_limit: usize) -> usize {
         .clamp(1, MAX_SEGMENT_BYTES)
 }
 
-fn resolve_shell_timeout(timeout_secs: Option<u64>) -> u64 {
-    timeout_secs.unwrap_or_else(|| {
-        crate::config::Config::global()
-            .get_goose_default_extension_timeout()
-            .unwrap_or(crate::config::DEFAULT_EXTENSION_TIMEOUT)
-    })
+fn resolve_shell_timeout(timeout_secs: Option<u64>) -> Result<u64, String> {
+    let timeout_secs = match timeout_secs {
+        Some(timeout_secs) => timeout_secs,
+        None => match crate::config::Config::global().get_goose_default_extension_timeout() {
+            Ok(timeout_secs) => timeout_secs,
+            Err(crate::config::ConfigError::NotFound(_)) => {
+                crate::config::DEFAULT_EXTENSION_TIMEOUT
+            }
+            Err(_) => return Err("Shell timeout configuration is invalid".to_string()),
+        },
+    };
+    if !(1..=MAX_SHELL_TIMEOUT_SECS).contains(&timeout_secs) {
+        return Err("Shell timeout is outside the supported range".to_string());
+    }
+    Ok(timeout_secs)
 }
 
 async fn run_command(
     command_line: &str,
-    timeout_secs: Option<u64>,
+    shell: &str,
+    timeout_secs: u64,
     working_dir: Option<&std::path::Path>,
     session_id: Option<&str>,
     notification_emitter: Option<ToolCallNotificationEmitter>,
     cancellation_token: CancellationToken,
 ) -> Result<ExecutionOutput, String> {
-    let capture_limit = capture_limit_bytes();
-    let deadline = Some(resolve_shell_timeout(timeout_secs))
-        .filter(|secs| *secs > 0)
-        .map(|secs| tokio::time::Instant::now() + Duration::from_secs(secs));
+    let capture_limit = capture_limit_bytes()?;
+    let deadline = Some(tokio::time::Instant::now() + Duration::from_secs(timeout_secs));
     let not_started = |timed_out| ExecutionOutput {
         records: Vec::new(),
         head_record_count: 0,
@@ -523,7 +601,7 @@ async fn run_command(
         biased;
         _ = cancellation_token.cancelled() => return Ok(not_started(false)),
         _ = sleep_until_deadline(deadline) => return Ok(not_started(true)),
-        command = build_shell_command(command_line, working_dir, session_id) => command,
+        command = build_shell_command(command_line, shell, working_dir, session_id) => command,
     };
 
     command.stdout(Stdio::piped());
@@ -636,14 +714,14 @@ async fn sleep_until_deadline(deadline: Option<tokio::time::Instant>) {
 /// as `<shell> -c <line>`.
 async fn build_shell_command(
     command_line: &str,
+    shell: &str,
     working_dir: Option<&std::path::Path>,
     session_id: Option<&str>,
 ) -> tokio::process::Command {
     #[cfg(windows)]
     let mut command = {
-        let shell = windows_shell();
-        let shell_stem = shell_basename(&shell);
-        let mut command = tokio::process::Command::new(&shell);
+        let shell_stem = shell_basename(shell);
+        let mut command = tokio::process::Command::new(shell);
         match shell_stem.as_str() {
             "pwsh" | "powershell" => {
                 command.args(["-NoProfile", "-NonInteractive", "-Command", command_line]);
@@ -664,10 +742,8 @@ async fn build_shell_command(
 
     #[cfg(not(windows))]
     let mut command = {
-        let shell = unix_shell();
-
         if is_flatpak() {
-            flatpak_shell_command(&shell, command_line, working_dir, session_id).await
+            flatpak_shell_command(shell, command_line, working_dir, session_id).await
         } else {
             let mut command = tokio::process::Command::new(shell);
             command.args(unix_shell_command_args(command_line));
@@ -681,6 +757,7 @@ async fn build_shell_command(
 
     #[cfg(windows)]
     apply_session_environment(&mut command, session_id);
+    command.scrub_inherited_sensitive_environment();
     command.set_no_window();
     command
 }
@@ -1495,7 +1572,7 @@ mod tests {
     fn capture_limit_below_the_minimum_is_raised() {
         for value in ["0", "1", "1023"] {
             let _env = env_lock::lock_env([("GOOSE_SHELL_CAPTURE_LIMIT_BYTES", Some(value))]);
-            assert_eq!(capture_limit_bytes(), MIN_CAPTURE_LIMIT_BYTES);
+            assert!(capture_limit_bytes().is_err());
         }
     }
 
@@ -1542,7 +1619,7 @@ mod tests {
         std::fs::write(
             &fake_spawn,
             format!(
-                "#!/bin/sh\n[ \"$1 $2\" = '--host --watch-bus' ] || exit 1\nshift 2\nif [ \"$1\" = sh ]; then echo 'me:x:1000:1000::/home/me:{}'; exit; fi\nexec \"$@\"\n",
+                "#!/bin/sh\n[ \"$1 $2 $3\" = '--host --watch-bus --clear-env' ] || exit 1\nshift 3\nif [ \"$1\" = /bin/sh ]; then echo 'me:x:1000:1000::/home/me:{}'; exit; fi\nexec \"$@\"\n",
                 login_shell.display()
             ),
         )
@@ -1793,14 +1870,14 @@ mod tests {
 
     #[test]
     fn resolve_shell_timeout_prefers_explicit_value() {
-        assert_eq!(resolve_shell_timeout(Some(42)), 42);
+        assert_eq!(resolve_shell_timeout(Some(42)).unwrap(), 42);
     }
 
     #[test]
     fn resolve_shell_timeout_falls_back_to_a_bound_when_absent() {
         // The key behavioral guarantee: an omitted timeout no longer means
         // "run forever" — it resolves to the default extension timeout.
-        assert!(resolve_shell_timeout(None) > 0);
+        assert!(resolve_shell_timeout(None).unwrap() > 0);
     }
 
     #[cfg(not(windows))]

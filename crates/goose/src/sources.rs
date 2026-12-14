@@ -108,13 +108,12 @@ fn build_source_markdown(
         if key == "name" || key == "description" {
             continue;
         }
-        let value = serde_yaml::to_value(value).map_err(|e| {
-            Error::internal_error().data(format!("Failed to serialize source property: {e}"))
-        })?;
+        let value = serde_yaml::to_value(value)
+            .map_err(|_| Error::internal_error().data("Failed to serialize source property"))?;
         frontmatter.insert(serde_yaml::Value::String(key.clone()), value);
     }
     let yaml = serde_yaml::to_string(&frontmatter)
-        .map_err(|e| Error::internal_error().data(format!("Failed to serialize source: {e}")))?;
+        .map_err(|_| Error::internal_error().data("Failed to serialize source"))?;
     let mut md = format!("---\n{yaml}---\n");
     if !content.is_empty() {
         md.push('\n');
@@ -227,7 +226,7 @@ fn read_project_dir() -> Result<Vec<SourceEntry>, Error> {
         return Ok(Vec::new());
     }
     let entries = fs::read_dir(&dir)
-        .map_err(|e| Error::internal_error().data(format!("Failed to read projects dir: {e}")))?;
+        .map_err(|_| Error::internal_error().data("Failed to read projects directory"))?;
 
     let mut out = Vec::new();
     for entry in entries.flatten() {
@@ -378,13 +377,13 @@ fn slugify_agent_name(name: &str) -> String {
 
 fn parse_agent_frontmatter(raw: &str) -> Result<(MarkdownSourceFrontmatter, String), Error> {
     parse_frontmatter::<MarkdownSourceFrontmatter>(raw)
-        .map_err(|e| Error::invalid_params().data(format!("Invalid agent frontmatter: {e}")))?
+        .map_err(|_| Error::invalid_params().data("Invalid agent frontmatter"))?
         .ok_or_else(|| Error::invalid_params().data("Agent file is missing frontmatter"))
 }
 
 fn agent_source_entry(path: &Path, global: bool, writable: bool) -> Result<SourceEntry, Error> {
     let raw = read_source_path(path)
-        .map_err(|e| Error::internal_error().data(format!("Failed to read agent file: {e}")))?;
+        .map_err(|_| Error::internal_error().data("Failed to read agent file"))?;
     agent_source_entry_from_raw(&raw, path, global, writable)
 }
 
@@ -416,7 +415,7 @@ fn listed_agent_source_entry(
     writable: bool,
 ) -> Result<SourceEntry, Error> {
     let raw = crate::skills::read_source_file(root, relative_path)
-        .map_err(|e| Error::internal_error().data(format!("Failed to read agent file: {e}")))?;
+        .map_err(|_| Error::internal_error().data("Failed to read agent file"))?;
     agent_source_entry_from_raw(&raw, listed_path, global, writable)
 }
 
@@ -448,7 +447,6 @@ fn is_global_agent_file(path: &Path) -> bool {
     global_roots.push(Paths::agents_dir());
     if let Some(home) = dirs::home_dir() {
         global_roots.push(home.join(".agents").join("agents"));
-        global_roots.push(home.join(".goose").join("agents"));
         global_roots.push(home.join(".claude").join("agents"));
     }
     global_roots.push(Paths::config_dir().join("agents"));
@@ -480,10 +478,7 @@ fn resolve_agent_file_with_roots(
         .and_then(Path::file_name)
         .and_then(|name| name.to_str());
     let in_agent_dir = parent_name == Some("agents")
-        && matches!(
-            grandparent_name,
-            Some(".goose") | Some(".claude") | Some(".agents")
-        );
+        && matches!(grandparent_name, Some(".claude") | Some(".agents"));
     let in_additional_root = additional_roots
         .iter()
         .any(|root| is_under_root(&canonical_file, &root.path));
@@ -515,14 +510,12 @@ fn list_agent_dirs(
         };
         if let Some(working_dir) = working_dir {
             push(working_dir.join(".agents").join("agents"), false);
-            push(working_dir.join(".goose").join("agents"), false);
             push(working_dir.join(".claude").join("agents"), false);
         }
 
         push(Paths::agents_dir(), true);
         if let Some(home) = dirs::home_dir() {
             push(home.join(".agents").join("agents"), true);
-            push(home.join(".goose").join("agents"), true);
             push(home.join(".claude").join("agents"), true);
         }
         push(Paths::config_dir().join("agents"), true);
@@ -593,7 +586,7 @@ fn list_agent_sources(
                         sources.push(source);
                     }
                 }
-                Err(err) => warn!("Skipping agent source {}: {:?}", listed_path.display(), err),
+                Err(_) => warn!("Skipping invalid agent source"),
             }
         }
     }
@@ -627,12 +620,11 @@ fn create_agent_source(
         }
     }
 
-    fs::create_dir_all(&base).map_err(|e| {
-        Error::internal_error().data(format!("Failed to create source directory: {e}"))
-    })?;
+    fs::create_dir_all(&base)
+        .map_err(|_| Error::internal_error().data("Failed to create source directory"))?;
     let md = build_source_markdown(name, description, content, &properties)?;
     fs::write(&file_path, md)
-        .map_err(|e| Error::internal_error().data(format!("Failed to write agent file: {e}")))?;
+        .map_err(|_| Error::internal_error().data("Failed to write agent file"))?;
 
     agent_source_entry(&file_path, global, true)
 }
@@ -655,7 +647,7 @@ fn update_agent_source(
     };
     let md = build_source_markdown(name, description, content, &resolved_properties)?;
     fs::write(&file_path, md)
-        .map_err(|e| Error::internal_error().data(format!("Failed to write agent file: {e}")))?;
+        .map_err(|_| Error::internal_error().data("Failed to write agent file"))?;
 
     agent_source_entry(&file_path, global, true)
 }
@@ -686,14 +678,12 @@ pub fn create_source(
                     .data(format!("A source named \"{}\" already exists", name)));
             }
 
-            fs::create_dir_all(&dir).map_err(|e| {
-                Error::internal_error().data(format!("Failed to create source directory: {e}"))
-            })?;
+            fs::create_dir_all(&dir)
+                .map_err(|_| Error::internal_error().data("Failed to create source directory"))?;
             let file_path = dir.join("SKILL.md");
             let md = build_skill_md(name, description, content, &properties);
-            fs::write(&file_path, md).map_err(|e| {
-                Error::internal_error().data(format!("Failed to write SKILL.md: {e}"))
-            })?;
+            fs::write(&file_path, md)
+                .map_err(|_| Error::internal_error().data("Failed to write SKILL.md"))?;
 
             Ok(skill_source_entry(
                 name,
@@ -707,9 +697,8 @@ pub fn create_source(
         SourceType::Project => {
             validate_project_slug(name)?;
             let base = projects_dir();
-            fs::create_dir_all(&base).map_err(|e| {
-                Error::internal_error().data(format!("Failed to create projects dir: {e}"))
-            })?;
+            fs::create_dir_all(&base)
+                .map_err(|_| Error::internal_error().data("Failed to create projects directory"))?;
             let file = project_file_path(name);
             if file.exists() {
                 return Err(Error::invalid_params()
@@ -722,9 +711,8 @@ pub fn create_source(
                 .and_then(|v| v.as_str())
                 .unwrap_or(name);
             let md = build_source_markdown(display_name, description, content, &properties)?;
-            fs::write(&file, md).map_err(|e| {
-                Error::internal_error().data(format!("Failed to write project file: {e}"))
-            })?;
+            fs::write(&file, md)
+                .map_err(|_| Error::internal_error().data("Failed to write project file"))?;
             project_entry_from_file(&file)
                 .ok_or_else(|| Error::internal_error().data("Failed to read newly created project"))
         }
@@ -787,8 +775,8 @@ pub fn update_source_with_roots(
                         .data(format!("A source named \"{}\" already exists", name)));
                 }
 
-                fs::rename(&dir, &target_dir).map_err(|e| {
-                    Error::internal_error().data(format!("Failed to rename source directory: {e}"))
+                fs::rename(&dir, &target_dir).map_err(|_| {
+                    Error::internal_error().data("Failed to rename source directory")
                 })?;
 
                 target_dir
@@ -796,9 +784,8 @@ pub fn update_source_with_roots(
 
             let file_path = target_dir.join("SKILL.md");
             let md = build_skill_md(name, description, content, &resolved_properties);
-            fs::write(&file_path, md).map_err(|e| {
-                Error::internal_error().data(format!("Failed to write SKILL.md: {e}"))
-            })?;
+            fs::write(&file_path, md)
+                .map_err(|_| Error::internal_error().data("Failed to write SKILL.md"))?;
 
             Ok(skill_source_entry(
                 name,
@@ -835,9 +822,8 @@ pub fn update_source_with_roots(
                 .unwrap_or(name);
             let md =
                 build_source_markdown(display_name, description, content, &resolved_properties)?;
-            fs::write(&file, md).map_err(|e| {
-                Error::internal_error().data(format!("Failed to write project file: {e}"))
-            })?;
+            fs::write(&file, md)
+                .map_err(|_| Error::internal_error().data("Failed to write project file"))?;
             project_entry_from_file(&file)
                 .ok_or_else(|| Error::internal_error().data("Failed to read updated project"))
         }
@@ -859,22 +845,19 @@ pub fn delete_source_with_roots(
     match source_type {
         SourceType::Skill => {
             let dir = resolve_skill_dir(path)?;
-            fs::remove_dir_all(&dir).map_err(|e| {
-                Error::internal_error().data(format!("Failed to delete source: {e}"))
-            })?;
+            fs::remove_dir_all(&dir)
+                .map_err(|_| Error::internal_error().data("Failed to delete source"))?;
         }
         SourceType::Project => {
             let file = resolve_project_path(path)?;
-            fs::remove_file(&file).map_err(|e| {
-                Error::internal_error().data(format!("Failed to delete project: {e}"))
-            })?;
+            fs::remove_file(&file)
+                .map_err(|_| Error::internal_error().data("Failed to delete project"))?;
         }
         SourceType::Agent => {
             let file_path = resolve_agent_file_with_roots(path, additional_roots)?;
             reject_read_only_agent_file(&file_path, additional_roots)?;
-            fs::remove_file(&file_path).map_err(|e| {
-                Error::internal_error().data(format!("Failed to delete source: {e}"))
-            })?;
+            fs::remove_file(&file_path)
+                .map_err(|_| Error::internal_error().data("Failed to delete source"))?;
         }
         _ => unreachable!("guarded by require_mutable_type"),
     }
@@ -1023,9 +1006,8 @@ pub fn export_source_with_roots(
             let dir = resolve_discoverable_skill_dir(path)?;
 
             let md = dir.join("SKILL.md");
-            let raw = read_source_path(&md).map_err(|e| {
-                Error::internal_error().data(format!("Failed to read SKILL.md: {e}"))
-            })?;
+            let raw = read_source_path(&md)
+                .map_err(|_| Error::internal_error().data("Failed to read SKILL.md"))?;
             let (description, content) = parse_skill_frontmatter(&raw);
 
             let name = infer_skill_name(&dir);
@@ -1037,9 +1019,8 @@ pub fn export_source_with_roots(
                 "description": description,
                 "content": content,
             });
-            let json = serde_json::to_string_pretty(&export).map_err(|e| {
-                Error::internal_error().data(format!("Failed to serialize source: {e}"))
-            })?;
+            let json = serde_json::to_string_pretty(&export)
+                .map_err(|_| Error::internal_error().data("Failed to serialize source"))?;
             let filename = format!("{}.skill.json", name);
             Ok((json, filename))
         }
@@ -1058,17 +1039,15 @@ pub fn export_source_with_roots(
                 "description": source.description,
                 "content": source.content,
             });
-            let json = serde_json::to_string_pretty(&export).map_err(|e| {
-                Error::internal_error().data(format!("Failed to serialize source: {e}"))
-            })?;
+            let json = serde_json::to_string_pretty(&export)
+                .map_err(|_| Error::internal_error().data("Failed to serialize source"))?;
             let filename = format!("{}.agent.json", slugify_agent_name(&source.name));
             Ok((json, filename))
         }
         SourceType::Project => {
             let file = resolve_project_path(path)?;
-            let raw = read_source_path(&file).map_err(|e| {
-                Error::internal_error().data(format!("Failed to read project file: {e}"))
-            })?;
+            let raw = read_source_path(&file)
+                .map_err(|_| Error::internal_error().data("Failed to read project file"))?;
             let (title, description, content, properties) = parse_project_frontmatter(&raw);
             let slug = file
                 .file_stem()
@@ -1092,9 +1071,8 @@ pub fn export_source_with_roots(
             if !properties.is_empty() {
                 export["properties"] = serde_json::to_value(&properties).unwrap_or_default();
             }
-            let json = serde_json::to_string_pretty(&export).map_err(|e| {
-                Error::internal_error().data(format!("Failed to serialize project: {e}"))
-            })?;
+            let json = serde_json::to_string_pretty(&export)
+                .map_err(|_| Error::internal_error().data("Failed to serialize project"))?;
             let filename = format!("{}.project.json", slug);
             Ok((json, filename))
         }
@@ -1110,8 +1088,11 @@ pub fn import_sources(
     global: bool,
     project_dir: Option<&str>,
 ) -> Result<Vec<SourceEntry>, Error> {
-    let value: serde_json::Value = serde_json::from_str(data)
-        .map_err(|e| Error::invalid_params().data(format!("Invalid JSON: {e}")))?;
+    let value: serde_json::Value =
+        serde_json::from_str(data).map_err(|_| Error::invalid_params().data("Invalid JSON"))?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| Error::invalid_params().data("Source export must be a JSON object"))?;
 
     let version = value
         .get("version")
@@ -1126,7 +1107,7 @@ pub fn import_sources(
     let type_str = value
         .get("type")
         .and_then(|v| v.as_str())
-        .unwrap_or("skill");
+        .ok_or_else(|| Error::invalid_params().data("Missing or invalid \"type\" field"))?;
     let source_type = match type_str {
         "skill" => SourceType::Skill,
         "project" => SourceType::Project,
@@ -1137,6 +1118,28 @@ pub fn import_sources(
         }
     };
 
+    let allowed_fields: &[&str] = match source_type {
+        SourceType::Project => &[
+            "version",
+            "type",
+            "name",
+            "title",
+            "description",
+            "content",
+            "properties",
+        ],
+        SourceType::Skill | SourceType::Agent => {
+            &["version", "type", "name", "description", "content"]
+        }
+        _ => unreachable!(),
+    };
+    if let Some(field) = object
+        .keys()
+        .find(|field| !allowed_fields.contains(&field.as_str()))
+    {
+        return Err(Error::invalid_params().data(format!("Unknown source field: {field}")));
+    }
+
     let name = value
         .get("name")
         .and_then(|v| v.as_str())
@@ -1146,11 +1149,11 @@ pub fn import_sources(
         return Err(Error::invalid_params().data("Source name must not be empty"));
     }
 
-    // Skills require a description; projects can omit it.
+    // The current export format always carries description; skills also require it to be non-empty.
     let description = value
         .get("description")
         .and_then(|v| v.as_str())
-        .unwrap_or("")
+        .ok_or_else(|| Error::invalid_params().data("Missing or invalid \"description\" field"))?
         .to_string();
     if source_type == SourceType::Skill && description.is_empty() {
         return Err(Error::invalid_params().data("Source description must not be empty"));
@@ -1158,19 +1161,27 @@ pub fn import_sources(
 
     let content = value
         .get("content")
-        .or_else(|| value.get("instructions"))
         .and_then(|v| v.as_str())
-        .unwrap_or("")
+        .ok_or_else(|| Error::invalid_params().data("Missing or invalid \"content\" field"))?
         .to_string();
 
-    let mut properties: HashMap<String, serde_json::Value> = value
-        .get("properties")
-        .and_then(|v| serde_json::from_value(v.clone()).ok())
-        .unwrap_or_default();
+    let mut properties: HashMap<String, serde_json::Value> = match value.get("properties") {
+        Some(value) => serde_json::from_value(value.clone())
+            .map_err(|_| Error::invalid_params().data("Invalid \"properties\" field"))?,
+        None => HashMap::new(),
+    };
     // The export's top-level "title" wins over a properties.title if both
     // exist.
     if source_type == SourceType::Project {
-        if let Some(title) = value.get("title").and_then(|v| v.as_str()) {
+        if let Some(title) = value
+            .get("title")
+            .map(|value| {
+                value
+                    .as_str()
+                    .ok_or_else(|| Error::invalid_params().data("Invalid \"title\" field"))
+            })
+            .transpose()?
+        {
             if !title.is_empty() {
                 properties.insert("title".into(), serde_json::Value::String(title.into()));
             }
@@ -1178,13 +1189,6 @@ pub fn import_sources(
     }
 
     if source_type == SourceType::Agent {
-        if let Some(legacy_metadata) = value.get("metadata").and_then(|v| v.as_object()) {
-            for (key, value) in legacy_metadata {
-                properties
-                    .entry(key.clone())
-                    .or_insert_with(|| value.clone());
-            }
-        }
         return create_agent_source(&name, &description, &content, properties, global)
             .map(|source| vec![source]);
     }
@@ -1260,7 +1264,7 @@ mod tests {
 
         let tmp = TempDir::new().unwrap();
         let project = tmp.path().join("project");
-        for source_dir in [".agents", ".goose", ".claude"] {
+        for source_dir in [".agents", ".claude"] {
             let external_root = tmp.path().join(format!("external-{source_dir}"));
             write_agent(
                 &external_root.join(format!("{source_dir}.md")),
@@ -1281,7 +1285,7 @@ mod tests {
 
         assert!(!listed
             .iter()
-            .any(|source| { matches!(source.name.as_str(), ".agents" | ".goose" | ".claude") }));
+            .any(|source| { matches!(source.name.as_str(), ".agents" | ".claude") }));
     }
 
     #[cfg(unix)]
@@ -1291,7 +1295,7 @@ mod tests {
 
         let tmp = TempDir::new().unwrap();
         let project = tmp.path().join("project");
-        for source_dir in [".agents", ".goose", ".claude"] {
+        for source_dir in [".agents", ".claude"] {
             let external_agent = tmp.path().join(format!("external-{source_dir}.md"));
             write_agent(&external_agent, source_dir, "external");
             let agent_root = project.join(source_dir).join("agents");
@@ -1308,7 +1312,7 @@ mod tests {
 
         assert!(!listed
             .iter()
-            .any(|source| { matches!(source.name.as_str(), ".agents" | ".goose" | ".claude") }));
+            .any(|source| { matches!(source.name.as_str(), ".agents" | ".claude") }));
     }
 
     #[cfg(unix)]
@@ -1433,10 +1437,11 @@ mod tests {
         )
         .unwrap();
 
-        for name in ["Agents unique", "Goose unique", "Claude unique"] {
+        for name in ["Agents unique", "Claude unique"] {
             let source = listed.iter().find(|source| source.name == name).unwrap();
             assert!(!source.global);
         }
+        assert!(!listed.iter().any(|source| source.name == "Goose unique"));
         let shared: Vec<_> = listed
             .iter()
             .filter(|source| source.name == "Shared")
@@ -1449,7 +1454,7 @@ mod tests {
     fn skill_name_validation() {
         assert!(validate_skill_name("my-skill").is_ok());
         assert!(validate_skill_name("abc123").is_ok());
-        assert!(validate_skill_name("double--hyphen").is_ok());
+        assert!(validate_skill_name("double--hyphen").is_err());
         assert!(validate_skill_name("").is_err());
         assert!(validate_skill_name("-leading").is_err());
         assert!(validate_skill_name("trailing-").is_err());
@@ -1624,6 +1629,54 @@ mod tests {
         )
         .unwrap_err();
         assert!(format!("{:?}", err).contains("projectDir"));
+    }
+
+    #[test]
+    fn source_import_rejects_ambiguous_formats() {
+        let payloads = [
+            serde_json::json!({
+                "version": 1,
+                "name": "missing-type",
+                "description": "description",
+                "content": "content"
+            }),
+            serde_json::json!({
+                "version": 1,
+                "type": "skill",
+                "name": "instructions-alias",
+                "description": "description",
+                "instructions": "content"
+            }),
+            serde_json::json!({
+                "version": 1,
+                "type": "agent",
+                "name": "metadata-alias",
+                "description": "description",
+                "content": "content",
+                "metadata": { "model": "untrusted" }
+            }),
+            serde_json::json!({
+                "version": 1,
+                "type": "project",
+                "name": "invalid-properties",
+                "title": "Invalid properties",
+                "description": "description",
+                "content": "content",
+                "properties": "not-an-object"
+            }),
+            serde_json::json!({
+                "version": 1,
+                "type": "skill",
+                "name": "unknown-field",
+                "description": "description",
+                "content": "content",
+                "unexpected": true
+            }),
+        ];
+
+        for payload in payloads {
+            assert!(import_sources(&payload.to_string(), true, None).is_err());
+        }
     }
 
     #[test]
@@ -1996,18 +2049,14 @@ mod tests {
     }
 
     #[test]
-    fn project_sources_prefer_agents_directory_over_legacy_goose() {
+    fn project_sources_ignore_legacy_goose_directory() {
         let tmp = TempDir::new().unwrap();
         let agents_skill_dir = tmp
             .path()
             .join(".agents")
             .join("skills")
             .join("shared-skill");
-        let legacy_skill_dir = tmp
-            .path()
-            .join(".goose")
-            .join("skills")
-            .join("shared-skill");
+        let legacy_skill_dir = tmp.path().join(".goose").join("skills").join("legacy-only");
         std::fs::create_dir_all(&agents_skill_dir).unwrap();
         std::fs::create_dir_all(&legacy_skill_dir).unwrap();
         std::fs::write(
@@ -2017,7 +2066,7 @@ mod tests {
         .unwrap();
         std::fs::write(
             legacy_skill_dir.join("SKILL.md"),
-            build_skill_md("shared-skill", "legacy", "Goose", &HashMap::new()),
+            build_skill_md("legacy-only", "legacy", "Goose", &HashMap::new()),
         )
         .unwrap();
 
@@ -2034,9 +2083,24 @@ mod tests {
         assert_eq!(matching.len(), 1);
         assert!(matching[0].path.contains(".agents/skills"));
         assert_eq!(matching[0].description, "preferred");
+        assert!(!listed.iter().any(|source| source.name == "legacy-only"));
 
         let exported = export_source(SourceType::Skill, matching[0].path.as_str()).unwrap();
         assert!(exported.0.contains("preferred"));
+
+        let err = update_source_with_roots(
+            SourceType::Skill,
+            legacy_skill_dir.to_str().unwrap(),
+            "legacy-only",
+            "updated",
+            "updated",
+            UpdateSourceOptions {
+                properties: Some(HashMap::new()),
+                additional_roots: &[],
+            },
+        )
+        .unwrap_err();
+        assert!(format!("{err:?}").contains("not found"));
     }
 
     #[test]
@@ -2118,7 +2182,7 @@ mod tests {
     fn update_rejects_path_traversal() {
         let tmp = TempDir::new().unwrap();
         let project = tmp.path();
-        let escaped_dir = project.join(".goose").join("escaped");
+        let escaped_dir = project.join(".agents").join("escaped");
         std::fs::create_dir_all(&escaped_dir).unwrap();
         std::fs::write(
             escaped_dir.join("SKILL.md"),
@@ -2126,7 +2190,7 @@ mod tests {
         )
         .unwrap();
 
-        let attempted_escape = project.join(".goose").join("escaped");
+        let attempted_escape = project.join(".agents").join("escaped");
         let err = update_source_with_roots(
             SourceType::Skill,
             attempted_escape.to_str().unwrap(),

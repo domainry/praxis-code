@@ -131,15 +131,15 @@ fn custom_file_model_info(provider: &str, model: &str) -> Option<ModelInfo> {
     }
     let content = match std::fs::read_to_string(&path) {
         Ok(content) => content,
-        Err(e) => {
-            warn!(path = %path.display(), error = %e, "custom provider config unreadable; cost fallback disabled");
+        Err(_) => {
+            warn!("Custom provider config unreadable; cost fallback disabled");
             return None;
         }
     };
     let config = match deserialize_provider_config(&content) {
         Ok(config) => config,
-        Err(e) => {
-            warn!(provider = %provider, error = %e, "custom provider config failed to parse; cost fallback disabled");
+        Err(_) => {
+            warn!("Custom provider config failed to parse; cost fallback disabled");
             return None;
         }
     };

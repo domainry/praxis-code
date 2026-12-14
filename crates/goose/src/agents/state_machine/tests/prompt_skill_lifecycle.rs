@@ -108,7 +108,7 @@ async fn builtin_commands_win_over_skills_and_recipes() -> Result<()> {
     )?;
     let mappings = json!([
         { "command": "status", "recipe_path": recipe_path },
-        { "command": "summarize", "recipe_path": recipe_path },
+        { "command": "compact", "recipe_path": recipe_path },
     ])
     .to_string();
     let _guard = env_lock::lock_env([("SLASH_COMMANDS", Some(mappings.as_str()))]);
@@ -121,7 +121,7 @@ async fn builtin_commands_win_over_skills_and_recipes() -> Result<()> {
     pipeline.run(["first turn"]).await?;
     api.on("Please summarize the conversation history")
         .reply("summary");
-    let compacted = pipeline.run(["/summarize"]).await?;
+    let compacted = pipeline.run(["/compact"]).await?;
     compacted.assert_emitted("Compaction complete");
 
     let cleared = pipeline.run(["/clear"]).await?;

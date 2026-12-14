@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
@@ -112,8 +113,8 @@ impl GatewayManager {
     pub async fn check_auto_start(&self) {
         let configs = match Self::load_saved_configs() {
             Ok(configs) => configs,
-            Err(e) => {
-                tracing::warn!(error = %e, "failed to load saved gateway configs");
+            Err(_) => {
+                tracing::warn!("Failed to load saved gateway configs");
                 return;
             }
         };
@@ -121,21 +122,23 @@ impl GatewayManager {
         for mut config in configs {
             let gateway = match super::create_gateway(&mut config) {
                 Ok(gw) => gw,
-                Err(e) => {
+                Err(_) => {
                     tracing::error!(
                         gateway = %config.gateway_type,
-                        error = %e,
-                        "failed to create saved gateway"
+                        "Failed to create saved gateway"
                     );
                     continue;
                 }
             };
 
-            if let Err(e) = self.start_gateway_internal(config.clone(), gateway).await {
+            if self
+                .start_gateway_internal(config.clone(), gateway)
+                .await
+                .is_err()
+            {
                 tracing::error!(
                     gateway = %config.gateway_type,
-                    error = %e,
-                    "failed to auto-start gateway"
+                    "Failed to auto-start gateway"
                 );
             } else {
                 tracing::info!(gateway = %config.gateway_type, "gateway auto-started");
@@ -149,8 +152,8 @@ impl GatewayManager {
         config: GatewayConfig,
         gateway: Arc<dyn Gateway>,
     ) -> anyhow::Result<()> {
-        self.start_gateway_internal(config.clone(), gateway).await?;
         Self::save_config(&config)?;
+        self.start_gateway_internal(config, gateway).await?;
         Ok(())
     }
 
@@ -180,15 +183,10 @@ impl GatewayManager {
             let _ = instance.handle.await;
         }
 
-        if let Err(e) = self
-            .pairing_store
+        self.pairing_store
             .remove_all_for_platform(gateway_type)
-            .await
-        {
-            tracing::warn!(gateway = %gateway_type, error = %e, "failed to clear pairings on remove");
-        }
-
-        Self::remove_saved_config(gateway_type);
+            .await?;
+        Self::remove_saved_config(gateway_type)?;
         tracing::info!(gateway = %gateway_type, "gateway removed");
         Ok(())
     }
@@ -196,7 +194,7 @@ impl GatewayManager {
     /// Restart a stopped gateway using its saved config.
     pub async fn restart_gateway(&self, gateway_type: &str) -> anyhow::Result<()> {
         if self.gateways.read().await.contains_key(gateway_type) {
-            anyhow::bail!("Gateway '{}' is already running", gateway_type);
+            anyhow::bail!("Gateway is already running");
         }
 
         let configs = Self::load_saved_configs()?;
@@ -238,8 +236,12 @@ impl GatewayManager {
         let gateway_type_for_task = gw_type.clone();
 
         let handle = tokio::spawn(async move {
-            if let Err(e) = gateway_clone.start(handler_for_task, cancel_clone).await {
-                tracing::error!(gateway = %gateway_type_for_task, error = %e, "gateway stopped with error");
+            if gateway_clone
+                .start(handler_for_task, cancel_clone)
+                .await
+                .is_err()
+            {
+                tracing::error!(gateway = %gateway_type_for_task, "Gateway stopped with error");
             }
         });
 
@@ -357,25 +359,15 @@ impl GatewayManager {
     fn load_saved_configs() -> anyhow::Result<Vec<GatewayConfig>> {
         let config = Config::global();
 
-        let entries: Vec<SavedGatewayEntry> = match config.get_param(GATEWAY_CONFIGS_KEY) {
-            Ok(entries) => entries,
-            Err(_) => return Ok(Vec::new()),
-        };
+        let entries: Vec<SavedGatewayEntry> = config
+            .get_optional_param(GATEWAY_CONFIGS_KEY)?
+            .unwrap_or_default();
 
         let mut configs = Vec::new();
         for entry in entries {
-            let platform_config: serde_json::Value =
-                match config.get_secret(&secret_key_for(&entry.gateway_type)) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        tracing::warn!(
-                            gateway = %entry.gateway_type,
-                            error = %e,
-                            "skipping gateway with missing platform config secret"
-                        );
-                        continue;
-                    }
-                };
+            let platform_config: serde_json::Value = config
+                .get_secret(&secret_key_for(&entry.gateway_type))
+                .context("Saved gateway credential is unavailable")?;
 
             let mut platform_config = platform_config;
             if let Some(ids) = &entry.allowed_user_ids {
@@ -395,17 +387,9 @@ impl GatewayManager {
     fn save_config(gw_config: &GatewayConfig) -> anyhow::Result<()> {
         let config = Config::global();
 
-        // Save platform_config (contains secrets like bot tokens) to the secret store.
-        config
-            .set_secret(
-                &secret_key_for(&gw_config.gateway_type),
-                &gw_config.platform_config,
-            )
-            .map_err(|e| anyhow::anyhow!("failed to save gateway secret: {}", e))?;
-
-        // Load existing entries, add/replace this one, save back.
-        let mut entries: Vec<SavedGatewayEntry> =
-            config.get_param(GATEWAY_CONFIGS_KEY).unwrap_or_default();
+        let mut entries: Vec<SavedGatewayEntry> = config
+            .get_optional_param(GATEWAY_CONFIGS_KEY)?
+            .unwrap_or_default();
         entries.retain(|e| e.gateway_type != gw_config.gateway_type);
         entries.push(SavedGatewayEntry {
             gateway_type: gw_config.gateway_type.clone(),
@@ -415,25 +399,30 @@ impl GatewayManager {
 
         config
             .set_param(GATEWAY_CONFIGS_KEY, &entries)
-            .map_err(|e| anyhow::anyhow!("failed to save gateway config: {}", e))?;
+            .context("Failed to save gateway config")?;
+
+        config
+            .set_secret(
+                &secret_key_for(&gw_config.gateway_type),
+                &gw_config.platform_config,
+            )
+            .context("Failed to save gateway secret")?;
 
         Ok(())
     }
 
-    fn remove_saved_config(gateway_type: &str) {
+    fn remove_saved_config(gateway_type: &str) -> anyhow::Result<()> {
         let config = Config::global();
-
-        // Remove the secret.
-        if let Err(e) = config.delete_secret(&secret_key_for(gateway_type)) {
-            tracing::warn!(error = %e, "failed to remove gateway secret");
-        }
-
-        // Remove from the config entries list.
-        let mut entries: Vec<SavedGatewayEntry> =
-            config.get_param(GATEWAY_CONFIGS_KEY).unwrap_or_default();
+        let mut entries: Vec<SavedGatewayEntry> = config
+            .get_optional_param(GATEWAY_CONFIGS_KEY)?
+            .unwrap_or_default();
         entries.retain(|e| e.gateway_type != gateway_type);
-        if let Err(e) = config.set_param(GATEWAY_CONFIGS_KEY, &entries) {
-            tracing::warn!(error = %e, "failed to update gateway config list");
-        }
+        config
+            .delete_secret(&secret_key_for(gateway_type))
+            .context("Failed to remove gateway secret")?;
+        config
+            .set_param(GATEWAY_CONFIGS_KEY, &entries)
+            .context("Failed to update gateway config list")?;
+        Ok(())
     }
 }

@@ -1,6 +1,13 @@
 use super::*;
 use goose_acp_macros::custom_methods;
 
+fn managed_runtime_allows_custom_method(method: &str) -> bool {
+    <SteerSessionRequest as agent_client_protocol::JsonRpcMessage>::matches_method(method)
+        || <GetExecutionEvidenceRequest as agent_client_protocol::JsonRpcMessage>::matches_method(
+            method,
+        )
+}
+
 #[custom_methods]
 impl AcpConnection {
     pub async fn dispatch_custom_request(
@@ -9,14 +16,7 @@ impl AcpConnection {
         method: &str,
         params: serde_json::Value,
     ) -> Result<serde_json::Value, agent_client_protocol::Error> {
-        if self.is_managed_runtime()
-            && !<SteerSessionRequest as agent_client_protocol::JsonRpcMessage>::matches_method(
-                method,
-            )
-            && !<GetExecutionEvidenceRequest as agent_client_protocol::JsonRpcMessage>::matches_method(
-                method,
-            )
-        {
+        if self.is_managed_runtime() && !managed_runtime_allows_custom_method(method) {
             return Err(agent_client_protocol::Error::method_not_found().data(
                 "Praxis Runtime only exposes guarded Steer and read-only execution evidence custom methods",
             ));
@@ -26,8 +26,9 @@ impl AcpConnection {
             {
                 let req = recipe::deserialize_save_recipe_request(params)?;
                 let result = self.on_save_recipe(req).await?;
-                return serde_json::to_value(&result).map_err(|e| {
-                    agent_client_protocol::Error::internal_error().data(e.to_string())
+                return serde_json::to_value(&result).map_err(|_| {
+                    agent_client_protocol::Error::internal_error()
+                        .data("Recipe response could not be encoded")
                 });
             }
 
@@ -35,8 +36,8 @@ impl AcpConnection {
         }
         .await;
 
-        if let Err(error) = &result {
-            tracing::error!(method, error = ?error, "ACP custom request failed");
+        if result.is_err() {
+            tracing::error!("ACP custom request failed");
         }
 
         result
@@ -482,22 +483,6 @@ impl AcpConnection {
         self.on_defaults_clear(req).await
     }
 
-    #[custom_method(OnboardingImportScanRequest)]
-    async fn dispatch_onboarding_import_scan(
-        &self,
-        req: OnboardingImportScanRequest,
-    ) -> Result<OnboardingImportScanResponse, agent_client_protocol::Error> {
-        self.on_onboarding_import_scan(req).await
-    }
-
-    #[custom_method(OnboardingImportApplyRequest)]
-    async fn dispatch_onboarding_import_apply(
-        &self,
-        req: OnboardingImportApplyRequest,
-    ) -> Result<OnboardingImportApplyResponse, agent_client_protocol::Error> {
-        self.on_onboarding_import_apply(req).await
-    }
-
     #[custom_method(ExportSessionRequest)]
     async fn dispatch_export_session(
         &self,
@@ -937,5 +922,33 @@ impl AcpConnection {
     ) -> Result<LocalInferenceBuiltinChatTemplatesListResponse, agent_client_protocol::Error> {
         self.on_local_inference_builtin_chat_templates_list(req)
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn managed_runtime_custom_methods_are_an_exact_allowlist() {
+        assert!(managed_runtime_allows_custom_method(
+            "_goose/unstable/session/steer"
+        ));
+        assert!(managed_runtime_allows_custom_method(
+            "_praxis/code/execution-evidence"
+        ));
+
+        for denied in [
+            "_goose/unstable/sources/create",
+            "_goose/unstable/sources/list",
+            "_goose/unstable/sources/update",
+            "_goose/unstable/sources/delete",
+            "_goose/unstable/sources/export",
+            "_goose/unstable/sources/import",
+            "_goose/unstable/tools/call",
+            "_goose/unstable/config/upsert",
+        ] {
+            assert!(!managed_runtime_allows_custom_method(denied), "{denied}");
+        }
     }
 }

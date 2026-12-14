@@ -8,6 +8,7 @@ use futures::future::BoxFuture;
 use oi_kit_providers::api_client::{ApiClient, AuthMethod, TlsConfig};
 use oi_kit_providers::base::{ModelInfo, ProviderDescriptor};
 use oi_kit_providers::errors::ProviderError;
+use oi_kit_providers::http_status::read_json_response;
 use oi_kit_providers::model::ModelConfig;
 use oi_kit_providers::ollama::fetch_ollama_model_names;
 use oi_kit_providers::openai::OpenAiProvider;
@@ -94,7 +95,7 @@ impl OllamaCloudProvider {
             return None;
         }
 
-        let json: Value = response.json().await.ok()?;
+        let json: Value = read_json_response(response).await.ok()?;
         json.get("model_info")
             .and_then(|info| info.as_object())
             .and_then(|obj| {

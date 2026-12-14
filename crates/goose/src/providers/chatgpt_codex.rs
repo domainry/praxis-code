@@ -5,8 +5,12 @@ use crate::providers::base::{
     ConfigKey, MessageStream, Provider, ProviderDef, ProviderMetadata,
     DEFAULT_CONNECT_TIMEOUT_SECS, DEFAULT_PROVIDER_TIMEOUT_SECS,
 };
+use crate::providers::oauth_transport::{
+    client_for_endpoints, parse_bounded_json, read_bounded_json_body, validate_endpoint,
+    validate_oauth_credential,
+};
 use crate::providers::openai_compatible::handle_status;
-use crate::providers::private_file::write_private_file;
+use crate::providers::private_file::{read_private_credential_file, write_private_file};
 use crate::providers::retry::ProviderRetry;
 use anyhow::{anyhow, Result};
 use async_stream::try_stream;
@@ -409,53 +413,48 @@ fn build_input_items(messages: &[Message], model_name: &str) -> Result<Vec<Value
     Ok(items)
 }
 
-fn get_reasoning_effort(model_name: &str) -> String {
+fn get_reasoning_effort(model_name: &str) -> Result<String> {
     let config = crate::config::Config::global();
-    let effort = config
-        .get_chatgpt_codex_reasoning_effort()
-        .map(String::from)
-        .unwrap_or_else(|_| "medium".to_string());
+    let effort = match config.get_chatgpt_codex_reasoning_effort() {
+        Ok(effort) => String::from(effort),
+        Err(crate::config::ConfigError::NotFound(_)) => "medium".to_string(),
+        Err(error) => return Err(error.into()),
+    };
 
     let valid_levels = reasoning_levels_for_model(model_name);
-    if valid_levels.contains(&effort.as_str()) {
-        effort
-    } else {
-        tracing::warn!(
-            "Invalid CHATGPT_CODEX_REASONING_EFFORT '{}' for model '{}', using 'medium'",
-            effort,
-            model_name
-        );
-        "medium".to_string()
-    }
+    anyhow::ensure!(
+        valid_levels.contains(&effort.as_str()),
+        "CHATGPT_CODEX_REASONING_EFFORT is not supported by the selected model"
+    );
+    Ok(effort.to_string())
 }
 
-fn reasoning_effort_for_config(model_config: &ModelConfig) -> Option<String> {
+fn reasoning_effort_for_config(model_config: &ModelConfig) -> Result<Option<String>> {
     use oi_kit_providers::thinking::ThinkingEffort;
 
-    model_config
-        .thinking_effort()
-        .map(|effort| {
-            let valid_levels = reasoning_levels_for_model(&model_config.model_name);
-            let preferred_levels: &[&str] = match effort {
-                ThinkingEffort::Off => {
-                    return Some(if valid_levels.contains(&"none") {
-                        "none".to_string()
-                    } else {
-                        "low".to_string()
-                    });
-                }
-                ThinkingEffort::Low => &["low", "medium", "high", "xhigh"],
-                ThinkingEffort::Medium => &["medium", "high", "low", "xhigh"],
-                ThinkingEffort::High => &["high", "medium", "xhigh", "low"],
-                ThinkingEffort::Max => &["xhigh", "high", "medium", "low"],
-            };
+    let Some(effort) = model_config.thinking_effort() else {
+        return get_reasoning_effort(&model_config.model_name).map(Some);
+    };
 
-            preferred_levels
-                .iter()
-                .find(|level| valid_levels.contains(level))
-                .map(|level| (*level).to_string())
-        })
-        .unwrap_or_else(|| Some(get_reasoning_effort(&model_config.model_name)))
+    let valid_levels = reasoning_levels_for_model(&model_config.model_name);
+    let preferred_levels: &[&str] = match effort {
+        ThinkingEffort::Off => {
+            return Ok(Some(if valid_levels.contains(&"none") {
+                "none".to_string()
+            } else {
+                "low".to_string()
+            }));
+        }
+        ThinkingEffort::Low => &["low", "medium", "high", "xhigh"],
+        ThinkingEffort::Medium => &["medium", "high", "low", "xhigh"],
+        ThinkingEffort::High => &["high", "medium", "xhigh", "low"],
+        ThinkingEffort::Max => &["xhigh", "high", "medium", "low"],
+    };
+
+    Ok(preferred_levels
+        .iter()
+        .find(|level| valid_levels.contains(level))
+        .map(|level| (*level).to_string()))
 }
 
 fn uses_developer_prompt(model_name: &str) -> bool {
@@ -487,7 +486,7 @@ fn create_codex_request(
             }),
         );
     }
-    let reasoning_effort = reasoning_effort_for_config(model_config);
+    let reasoning_effort = reasoning_effort_for_config(model_config)?;
 
     let mut payload = json!({
         "model": model_config.model_name,
@@ -532,7 +531,10 @@ fn create_codex_request(
     Ok(payload)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+const TOKEN_CACHE_VERSION: u32 = 1;
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TokenData {
     access_token: String,
     refresh_token: String,
@@ -541,9 +543,50 @@ struct TokenData {
     account_id: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+impl std::fmt::Debug for TokenData {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("TokenData")
+            .field("access_token", &"[REDACTED]")
+            .field("refresh_token", &"[REDACTED]")
+            .field("id_token", &self.id_token.as_ref().map(|_| "[REDACTED]"))
+            .field("expires_at", &self.expires_at)
+            .field("account_id", &self.account_id)
+            .finish()
+    }
+}
+
+fn validate_token_data(token: &TokenData) -> Result<()> {
+    validate_oauth_credential(&token.access_token)?;
+    validate_oauth_credential(&token.refresh_token)?;
+    if let Some(id_token) = token.id_token.as_deref() {
+        validate_oauth_credential(id_token)?;
+    }
+    if let Some(account_id) = token.account_id.as_deref() {
+        validate_oauth_credential(account_id)?;
+    }
+    Ok(())
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredTokenData {
+    version: u32,
+    token: TokenData,
+}
+
+#[derive(Clone)]
 pub(crate) struct TokenCache {
     cache_path: PathBuf,
+}
+
+impl std::fmt::Debug for TokenCache {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("TokenCache")
+            .field("cache_path", &"[REDACTED]")
+            .finish()
+    }
 }
 
 fn get_cache_path() -> PathBuf {
@@ -559,25 +602,40 @@ impl TokenCache {
         Self { cache_path }
     }
 
-    fn load(&self) -> Option<TokenData> {
-        if let Ok(contents) = std::fs::read_to_string(&self.cache_path) {
-            serde_json::from_str(&contents).ok()
-        } else {
-            None
-        }
+    fn load(&self) -> Result<Option<TokenData>> {
+        let contents = match read_private_credential_file(&self.cache_path) {
+            Ok(contents) => contents,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(anyhow!("ChatGPT Codex token cache could not be loaded")),
+        };
+        let stored: StoredTokenData = serde_json::from_str(&contents)?;
+        anyhow::ensure!(
+            stored.version == TOKEN_CACHE_VERSION,
+            "unsupported ChatGPT Codex token cache version"
+        );
+        validate_token_data(&stored.token)?;
+        Ok(Some(stored.token))
     }
     pub(crate) fn has_token(&self) -> bool {
-        self.load().is_some()
+        self.load().map(|token| token.is_some()).unwrap_or(true)
     }
 
     fn save(&self, token_data: &TokenData) -> Result<()> {
-        let contents = serde_json::to_string(token_data)?;
+        validate_token_data(token_data)?;
+        let contents = serde_json::to_string(&StoredTokenData {
+            version: TOKEN_CACHE_VERSION,
+            token: token_data.clone(),
+        })?;
         write_private_file(&self.cache_path, &contents)?;
         Ok(())
     }
 
-    fn clear(&self) {
-        let _ = std::fs::remove_file(&self.cache_path);
+    fn clear(&self) -> Result<()> {
+        match std::fs::remove_file(&self.cache_path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
     }
 }
 
@@ -676,12 +734,24 @@ fn build_authorize_url(redirect_uri: &str, pkce: &PkceChallenge, state: &str) ->
     Ok(format!("{}/oauth/authorize?{}", ISSUER, query))
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct TokenResponse {
     access_token: String,
     refresh_token: String,
     id_token: Option<String>,
     expires_in: Option<i64>,
+}
+
+impl std::fmt::Debug for TokenResponse {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("TokenResponse")
+            .field("access_token", &"[REDACTED]")
+            .field("refresh_token", &"[REDACTED]")
+            .field("id_token", &self.id_token.as_ref().map(|_| "[REDACTED]"))
+            .field("expires_in", &self.expires_in)
+            .finish()
+    }
 }
 
 async fn exchange_code_for_tokens_with_issuer(
@@ -690,7 +760,9 @@ async fn exchange_code_for_tokens_with_issuer(
     redirect_uri: &str,
     pkce: &PkceChallenge,
 ) -> Result<TokenResponse> {
-    let client = reqwest::Client::new();
+    let token_url = format!("{}/oauth/token", issuer);
+    let token_url = validate_endpoint(&token_url)?;
+    let client = client_for_endpoints(&[token_url.as_str()], None)?;
     let params = [
         ("grant_type", "authorization_code"),
         ("code", code),
@@ -700,26 +772,29 @@ async fn exchange_code_for_tokens_with_issuer(
     ];
 
     let resp = client
-        .post(format!("{}/oauth/token", issuer))
+        .post(token_url)
         .header("Content-Type", "application/x-www-form-urlencoded")
         .form(&params)
         .send()
         .await?;
 
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        return Err(anyhow!("Token exchange failed ({}): {}", status, text));
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(anyhow!("Token exchange failed ({status})"));
     }
-
-    Ok(resp.json().await?)
+    let (_, tokens) = parse_bounded_json(resp).await?;
+    Ok(tokens)
 }
 
 async fn refresh_access_token_with_issuer(
     issuer: &str,
     refresh_token: &str,
-) -> Result<TokenResponse> {
-    let client = reqwest::Client::new();
+) -> Result<TokenResponse, ProviderError> {
+    let token_url = format!("{}/oauth/token", issuer);
+    let token_url = validate_endpoint(&token_url)
+        .map_err(|error| ProviderError::ExecutionError(error.to_string()))?;
+    let client = client_for_endpoints(&[token_url.as_str()], None)
+        .map_err(|error| ProviderError::ExecutionError(error.to_string()))?;
     let params = [
         ("grant_type", "refresh_token"),
         ("refresh_token", refresh_token),
@@ -727,19 +802,37 @@ async fn refresh_access_token_with_issuer(
     ];
 
     let resp = client
-        .post(format!("{}/oauth/token", issuer))
+        .post(token_url)
         .header("Content-Type", "application/x-www-form-urlencoded")
         .form(&params)
         .send()
-        .await?;
+        .await
+        .map_err(ProviderError::from)?;
 
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        return Err(anyhow!("Token refresh failed ({}): {}", status, text));
+    let (status, body) = read_bounded_json_body(resp)
+        .await
+        .map_err(|error| ProviderError::RequestFailed(error.to_string()))?;
+    if !status.is_success() {
+        let oauth_error = serde_json::from_slice::<Value>(&body)
+            .ok()
+            .and_then(|value| value.get("error")?.as_str().map(str::to_owned));
+        let details = format!("ChatGPT Codex token refresh failed ({status})");
+        return Err(if oauth_error.as_deref() == Some("invalid_grant") {
+            ProviderError::Authentication(details)
+        } else if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            ProviderError::RateLimitExceeded {
+                details,
+                retry_delay: None,
+            }
+        } else if status.is_server_error() {
+            ProviderError::ServerError(details)
+        } else {
+            ProviderError::RequestFailed(details)
+        });
     }
 
-    Ok(resp.json().await?)
+    serde_json::from_slice(&body)
+        .map_err(|_| ProviderError::RequestFailed("OAuth response JSON is invalid".to_string()))
 }
 
 const HTML_SUCCESS_TEMPLATE: &str = r#"<!doctype html>
@@ -939,9 +1032,8 @@ async fn perform_oauth_flow(auth_state: &ChatGptCodexAuthState) -> Result<TokenD
     let server_handle = spawn_oauth_server(app).await?;
     let mut server_guard = ServerHandleGuard::new(server_handle);
 
-    if webbrowser::open(&auth_url).is_err() {
-        tracing::info!("Please open this URL in your browser:\n{}", auth_url);
-    }
+    webbrowser::open(&auth_url)
+        .map_err(|_| ProviderError::Authentication("Unable to open OAuth browser".to_string()))?;
 
     let code_result = wait_for_oauth_code(rx).await;
     server_guard.abort();
@@ -978,12 +1070,8 @@ impl ChatGptCodexAuthProvider {
         }
     }
 
-    fn clear_cached_tokens(&self) {
-        self.cache.clear();
-    }
-
     async fn get_valid_token(&self) -> Result<TokenData> {
-        if let Some(mut token_data) = self.cache.load() {
+        if let Some(mut token_data) = self.cache.load()? {
             if token_data.expires_at > Utc::now() + chrono::Duration::seconds(60) {
                 return Ok(token_data);
             }
@@ -1005,17 +1093,23 @@ impl ChatGptCodexAuthProvider {
                     tracing::info!("Token refreshed successfully");
                     return Ok(token_data);
                 }
-                Err(e) => {
-                    tracing::warn!("Token refresh failed, will re-authenticate: {}", e);
-                    self.cache.clear();
+                Err(error @ ProviderError::Authentication(_)) => {
+                    tracing::warn!(
+                        "Token refresh was rejected; explicit re-authentication required"
+                    );
+                    self.cache.clear()?;
+                    return Err(error.into());
+                }
+                Err(error) => {
+                    if token_data.expires_at > Utc::now() {
+                        return Ok(token_data);
+                    }
+                    return Err(error.into());
                 }
             }
         }
 
-        tracing::info!("Starting OAuth flow for ChatGPT Codex");
-        let token_data = perform_oauth_flow(self.state.as_ref()).await?;
-        self.cache.save(&token_data)?;
-        Ok(token_data)
+        Err(ProviderError::NotConfigured.into())
     }
 }
 
@@ -1042,8 +1136,7 @@ pub struct ChatGptCodexProvider {
 
 impl ChatGptCodexProvider {
     pub async fn cleanup() -> Result<()> {
-        TokenCache::new().clear();
-        Ok(())
+        TokenCache::new().clear()
     }
 
     pub async fn from_env(
@@ -1170,10 +1263,7 @@ impl Provider for ChatGptCodexProvider {
             Err(ProviderError::RequestFailed(message))
                 if is_encrypted_reasoning_error(&message) =>
             {
-                tracing::warn!(
-                    error = %message,
-                    "API rejected replayed reasoning; retrying once without it"
-                );
+                tracing::warn!("API rejected replayed reasoning; retrying once without it");
                 strip_reasoning_items(&mut payload);
                 self.with_retry(|| async { self.post_streaming(&payload).await })
                     .await
@@ -1200,8 +1290,15 @@ impl Provider for ChatGptCodexProvider {
     }
 
     async fn configure_oauth(&self) -> Result<(), ProviderError> {
-        let previous_token = self.auth_provider.cache.load();
-        self.auth_provider.clear_cached_tokens();
+        let previous_token = self
+            .auth_provider
+            .cache
+            .load()
+            .map_err(ProviderError::from)?;
+        self.auth_provider
+            .cache
+            .clear()
+            .map_err(ProviderError::from)?;
 
         let result = perform_oauth_flow(self.auth_provider.state.as_ref())
             .await
@@ -1209,7 +1306,13 @@ impl Provider for ChatGptCodexProvider {
 
         if let Err(e) = result {
             if let Some(previous_token) = previous_token.as_ref() {
-                if self.auth_provider.cache.load().is_none() {
+                if self
+                    .auth_provider
+                    .cache
+                    .load()
+                    .map_err(ProviderError::from)?
+                    .is_none()
+                {
                     let _ = self.auth_provider.cache.save(previous_token);
                 }
             }
@@ -1237,6 +1340,67 @@ mod tests {
     use test_case::test_case;
     use wiremock::matchers::{body_string_contains, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn token_fixture() -> TokenData {
+        TokenData {
+            access_token: "access-secret".to_string(),
+            refresh_token: "refresh-secret".to_string(),
+            id_token: Some("id-secret".to_string()),
+            expires_at: Utc::now() + chrono::Duration::hours(1),
+            account_id: Some("account".to_string()),
+        }
+    }
+
+    #[test]
+    fn token_debug_redacts_credentials() {
+        let debug = format!("{:?}", token_fixture());
+        for secret in ["access-secret", "refresh-secret", "id-secret"] {
+            assert!(!debug.contains(secret));
+        }
+    }
+
+    #[test]
+    fn token_response_debug_redacts_credentials() {
+        let debug = format!(
+            "{:?}",
+            TokenResponse {
+                access_token: "response-access-secret".to_string(),
+                refresh_token: "response-refresh-secret".to_string(),
+                id_token: Some("response-id-secret".to_string()),
+                expires_in: Some(3600),
+            }
+        );
+
+        for secret in [
+            "response-access-secret",
+            "response-refresh-secret",
+            "response-id-secret",
+        ] {
+            assert!(!debug.contains(secret));
+        }
+        assert!(debug.contains("[REDACTED]"));
+    }
+
+    #[tokio::test]
+    async fn missing_or_corrupt_cache_does_not_start_oauth() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache_path = directory.path().join("tokens.json");
+        let auth = ChatGptCodexAuthProvider {
+            cache: TokenCache {
+                cache_path: cache_path.clone(),
+            },
+            state: ChatGptCodexAuthState::instance(),
+        };
+
+        let missing = auth.get_valid_token().await.unwrap_err();
+        assert_eq!(
+            missing.downcast_ref::<ProviderError>(),
+            Some(&ProviderError::NotConfigured)
+        );
+
+        write_private_file(&cache_path, "{}").unwrap();
+        assert!(auth.get_valid_token().await.is_err());
+    }
 
     fn input_kinds(payload: &Value) -> Vec<String> {
         payload["input"]
@@ -1291,10 +1455,15 @@ mod tests {
     #[serial_test::serial]
     fn inventory_configured_uses_oauth_token_cache() {
         let root = tempfile::tempdir().unwrap();
-        let root_path = root.path().to_string_lossy().to_string();
+        let root_path = root
+            .path()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
         let _guard = env_lock::lock_env([("GOOSE_PATH_ROOT", Some(root_path.as_str()))]);
 
-        TokenCache::new().clear();
+        TokenCache::new().clear().unwrap();
         assert!(!TokenCache::new().has_token());
 
         TokenCache::new()

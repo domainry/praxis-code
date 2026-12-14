@@ -4,13 +4,11 @@ use praxis_protocol::{
     RuntimeWorkspaceCommandResult, RuntimeWorkspacePolicy, SafeCheckpoint, UnixMillis,
 };
 use sha2::{Digest, Sha256};
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
-use sqlx::{Pool, Row, Sqlite};
+use sqlx::{Pool, Postgres, Row};
+use std::fs;
 use std::path::{Path, PathBuf};
 
-const RUNTIME_METADATA_SCHEMA_VERSION: i64 = 1;
 const RUNTIME_METADATA_DIRECTORY: &str = ".praxis-runtime";
-const RUNTIME_METADATA_DATABASE: &str = "runtime-state.sqlite3";
 
 #[derive(Debug, Clone)]
 pub(crate) struct StoredRuntimeWorkspace {
@@ -26,7 +24,7 @@ pub(crate) struct StoredWorkspaceCommand {
 }
 
 pub(crate) struct RuntimeMetadataStore {
-    pool: Pool<Sqlite>,
+    pool: Pool<Postgres>,
     private_root: PathBuf,
 }
 
@@ -37,21 +35,13 @@ impl RuntimeMetadataStore {
         runtime_owner_key: &RuntimeOwnerKey,
     ) -> Result<Self> {
         let private_root = workspaces_root.join(RUNTIME_METADATA_DIRECTORY);
-        std::fs::create_dir_all(&private_root)?;
-        secure_directory(&private_root)?;
-        let database_path = private_root.join(RUNTIME_METADATA_DATABASE);
-        let options = SqliteConnectOptions::new()
-            .filename(&database_path)
-            .create_if_missing(true)
-            .foreign_keys(true)
-            .busy_timeout(std::time::Duration::from_secs(30))
-            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
-            .synchronous(sqlx::sqlite::SqliteSynchronous::Full);
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(options)
-            .await?;
-        secure_file(&database_path)?;
+        prepare_private_directory(&private_root)?;
+        let pool = crate::database::open(
+            &private_root,
+            "runtime-metadata",
+            crate::runtime::managed_database_active(),
+        )
+        .await?;
         let store = Self { pool, private_root };
         store.initialize(runtime_id, runtime_owner_key).await?;
         Ok(store)
@@ -62,17 +52,10 @@ impl RuntimeMetadataStore {
         runtime_id: &RuntimeId,
         runtime_owner_key: &RuntimeOwnerKey,
     ) -> Result<()> {
-        let schema_version: i64 = sqlx::query_scalar("PRAGMA user_version")
-            .fetch_one(&self.pool)
-            .await?;
-        anyhow::ensure!(
-            matches!(schema_version, 0 | RUNTIME_METADATA_SCHEMA_VERSION),
-            "Praxis Runtime metadata schema version is unsupported"
-        );
-        let mut transaction = self.pool.begin().await?;
+        let mut transaction = crate::database::begin_storage_write(&self.pool).await?;
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS runtime_binding (\
-                singleton INTEGER PRIMARY KEY CHECK (singleton = 1), \
+                singleton BIGINT PRIMARY KEY CHECK (singleton = 1), \
                 binding_sha256 TEXT NOT NULL\
             )",
         )
@@ -99,18 +82,15 @@ impl RuntimeMetadataStore {
         .await?;
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS runtime_activity (\
-                singleton INTEGER PRIMARY KEY CHECK (singleton = 1), \
-                occurred_at INTEGER NOT NULL\
+                singleton BIGINT PRIMARY KEY CHECK (singleton = 1), \
+                occurred_at BIGINT NOT NULL\
             )",
         )
         .execute(&mut *transaction)
         .await?;
-        sqlx::query("PRAGMA user_version = 1")
-            .execute(&mut *transaction)
-            .await?;
         let expected_binding = runtime_binding(runtime_id, runtime_owner_key);
         sqlx::query(
-            "INSERT OR IGNORE INTO runtime_binding (singleton, binding_sha256) VALUES (1, ?)",
+            "INSERT INTO runtime_binding (singleton, binding_sha256) VALUES (1, $1) ON CONFLICT (singleton) DO NOTHING",
         )
         .bind(&expected_binding)
         .execute(&mut *transaction)
@@ -124,8 +104,8 @@ impl RuntimeMetadataStore {
             "Praxis Runtime volume belongs to a different Runtime owner"
         );
         sqlx::query(
-            "INSERT INTO runtime_activity (singleton, occurred_at) VALUES (1, ?) \
-             ON CONFLICT(singleton) DO UPDATE SET occurred_at = MAX(occurred_at, excluded.occurred_at)",
+            "INSERT INTO runtime_activity (singleton, occurred_at) VALUES (1, $1) \
+             ON CONFLICT(singleton) DO UPDATE SET occurred_at = GREATEST(runtime_activity.occurred_at, excluded.occurred_at)",
         )
         .bind(now_unix_millis().0)
         .execute(&mut *transaction)
@@ -141,7 +121,7 @@ impl RuntimeMetadataStore {
     async fn store_activity(&self, occurred_at: UnixMillis) -> Result<()> {
         anyhow::ensure!(occurred_at.0 > 0, "Runtime activity timestamp is invalid");
         sqlx::query(
-            "UPDATE runtime_activity SET occurred_at = MAX(occurred_at, ?) WHERE singleton = 1",
+            "UPDATE runtime_activity SET occurred_at = GREATEST(occurred_at, $1) WHERE singleton = 1",
         )
         .bind(occurred_at.0)
         .execute(&self.pool)
@@ -185,7 +165,7 @@ impl RuntimeMetadataStore {
     ) -> Result<Option<StoredRuntimeWorkspace>> {
         let row = sqlx::query(
             "SELECT workspace_json, policy_json, checkpoint_json \
-             FROM runtime_workspaces WHERE workspace_id = ?",
+             FROM runtime_workspaces WHERE workspace_id = $1",
         )
         .bind(workspace_id)
         .fetch_optional(&self.pool)
@@ -210,15 +190,15 @@ impl RuntimeMetadataStore {
     ) -> Result<StoredWorkspaceCommand> {
         let command_json = serde_json::to_string(command)?;
         sqlx::query(
-            "INSERT OR IGNORE INTO runtime_workspace_commands \
-             (command_id, command_json, result_json) VALUES (?, ?, NULL)",
+            "INSERT INTO runtime_workspace_commands \
+             (command_id, command_json, result_json) VALUES ($1, $2, NULL) ON CONFLICT (command_id) DO NOTHING",
         )
         .bind(command_id)
         .bind(&command_json)
         .execute(&self.pool)
         .await?;
         let row = sqlx::query(
-            "SELECT command_json, result_json FROM runtime_workspace_commands WHERE command_id = ?",
+            "SELECT command_json, result_json FROM runtime_workspace_commands WHERE command_id = $1",
         )
         .bind(command_id)
         .fetch_one(&self.pool)
@@ -277,13 +257,28 @@ impl RuntimeMetadataStore {
     pub(crate) async fn delete_workspace_and_complete(
         &self,
         workspace_id: &str,
+        delete_data: bool,
         result: &RuntimeWorkspaceCommandResult,
     ) -> Result<()> {
         let mut transaction = self.pool.begin().await?;
-        sqlx::query("DELETE FROM runtime_workspaces WHERE workspace_id = ?")
+        sqlx::query("DELETE FROM runtime_workspaces WHERE workspace_id = $1")
             .bind(workspace_id)
             .execute(&mut *transaction)
             .await?;
+        if delete_data {
+            let directory = self
+                .private_root
+                .parent()
+                .ok_or_else(|| anyhow::anyhow!("Runtime Workspace root is unavailable"))?
+                .join(workspace_id)
+                .join(".praxis/state/sessions");
+            let schema = crate::database::storage_schema(&directory, "sessions");
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "DROP SCHEMA IF EXISTS {schema} CASCADE"
+            )))
+            .execute(&mut *transaction)
+            .await?;
+        }
         complete_command(&mut transaction, result).await?;
         transaction.commit().await?;
         Ok(())
@@ -293,13 +288,13 @@ impl RuntimeMetadataStore {
         &self,
         executor: E,
         stored: &StoredRuntimeWorkspace,
-    ) -> Result<sqlx::sqlite::SqliteQueryResult>
+    ) -> Result<sqlx::postgres::PgQueryResult>
     where
-        E: sqlx::Executor<'e, Database = Sqlite>,
+        E: sqlx::Executor<'e, Database = Postgres>,
     {
         Ok(sqlx::query(
             "INSERT INTO runtime_workspaces \
-             (workspace_id, workspace_json, policy_json, checkpoint_json) VALUES (?, ?, ?, ?) \
+             (workspace_id, workspace_json, policy_json, checkpoint_json) VALUES ($1, $2, $3, $4) \
              ON CONFLICT(workspace_id) DO UPDATE SET \
                 workspace_json = excluded.workspace_json, \
                 policy_json = excluded.policy_json, \
@@ -336,12 +331,12 @@ impl RuntimeMetadataStore {
 }
 
 async fn complete_command(
-    transaction: &mut sqlx::Transaction<'_, Sqlite>,
+    transaction: &mut sqlx::Transaction<'_, Postgres>,
     result: &RuntimeWorkspaceCommandResult,
 ) -> Result<()> {
     let updated = sqlx::query(
-        "UPDATE runtime_workspace_commands SET result_json = ? \
-         WHERE command_id = ? AND result_json IS NULL",
+        "UPDATE runtime_workspace_commands SET result_json = $1 \
+         WHERE command_id = $2 AND result_json IS NULL",
     )
     .bind(serde_json::to_string(result)?)
     .bind(&result.command_id.0)
@@ -367,20 +362,48 @@ fn runtime_binding(runtime_id: &RuntimeId, runtime_owner_key: &RuntimeOwnerKey) 
         .collect()
 }
 
-fn secure_directory(path: &Path) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
-    }
-    Ok(())
-}
+pub(crate) fn prepare_private_directory(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => anyhow::ensure!(
+            metadata.is_dir() && !metadata.file_type().is_symlink(),
+            "Praxis Runtime metadata directory is not a private directory"
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
 
-fn secure_file(path: &Path) -> Result<()> {
+                fs::DirBuilder::new().mode(0o700).create(path)?;
+            }
+            #[cfg(not(unix))]
+            fs::create_dir(path)?;
+        }
+        Err(error) => return Err(error.into()),
+    }
+    let metadata = fs::symlink_metadata(path)?;
+    anyhow::ensure!(
+        metadata.is_dir() && !metadata.file_type().is_symlink(),
+        "Praxis Runtime metadata directory is not a private directory"
+    );
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        anyhow::ensure!(
+            metadata.uid() == unsafe { libc::geteuid() }
+                && metadata.permissions().mode() & 0o077 == 0,
+            "Praxis Runtime metadata directory ownership or permissions are invalid"
+        );
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        anyhow::ensure!(
+            metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+            "Praxis Runtime metadata directory reparse points are forbidden"
+        );
     }
     Ok(())
 }
@@ -391,7 +414,7 @@ fn now_unix_millis() -> UnixMillis {
 
 #[cfg(test)]
 mod tests {
-    use super::RuntimeMetadataStore;
+    use super::{prepare_private_directory, RuntimeMetadataStore};
     use praxis_protocol::{RuntimeId, RuntimeOwnerKey, UnixMillis};
 
     #[tokio::test]
@@ -417,5 +440,19 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(reopened.last_activity_at().await.unwrap(), later);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn runtime_metadata_directory_rejects_aliases_and_broad_permissions() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join(".praxis-runtime");
+        prepare_private_directory(&directory).unwrap();
+        let alias = root.path().join("alias");
+        symlink(&directory, &alias).unwrap();
+        assert!(prepare_private_directory(&alias).is_err());
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(prepare_private_directory(&directory).is_err());
     }
 }

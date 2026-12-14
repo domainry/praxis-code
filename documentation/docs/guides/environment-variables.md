@@ -157,7 +157,7 @@ These variables control how goose manages conversation sessions and context.
 | `GOOSE_STANDALONE_COMPACTION` | Summarize with a separate request instead of asking the model in the conversation itself. Separate requests cannot reuse the conversation's prompt cache. | "true" to enable | false |
 | `GOOSE_TOOL_CALL_CUTOFF` | Number of tool calls to keep in full detail before summarizing older tool outputs to help maintain efficient context usage | Integer (e.g., 5, 10, 20) | Computed from the model context limit and auto-compaction threshold |
 | `GOOSE_MOIM_MESSAGE_TEXT` | Injects persistent text into goose's [working memory](/docs/guides/context-engineering/using-persistent-instructions) every turn. Useful for behavioral guardrails or persistent reminders. | Any text string | Not set |
-| `GOOSE_MOIM_MESSAGE_FILE` | Path to a file whose contents are injected into goose's [working memory](/docs/guides/context-engineering/using-persistent-instructions) every turn. Supports `~/`. Max 64 KB per file. | File path | Not set |
+| `GOOSE_MOIM_MESSAGE_FILE` | Path to a private, regular, single-link UTF-8 file whose contents are injected into goose's [working memory](/docs/guides/context-engineering/using-persistent-instructions) every turn. Supports `~/`; maximum 64 KB; Unix mode must be `0600`. | File path | Not set |
 
 For subagents, recipe [`settings.goose_provider` and `settings.goose_model`](/docs/guides/recipes/recipe-reference#settings) take precedence over the `GOOSE_SUBAGENT_PROVIDER` and `GOOSE_SUBAGENT_MODEL` environment variables.
 
@@ -306,7 +306,7 @@ You only ever set `GOOSE_SHELL` to a shell executable path or name. goose inject
 
 ## Security and Privacy
 
-These variables control security features, credential storage, and anonymous usage data collection.
+These variables control security features and credential storage.
 
 | Variable | Purpose | Values | Default |
 |----------|---------|---------|---------|
@@ -317,7 +317,6 @@ These variables control security features, credential storage, and anonymous usa
 | `SECURITY_PROMPT_CLASSIFIER_ENABLED` | Enable ML-based prompt injection detection for advanced threat identification | true/false | false |
 | `SECURITY_PROMPT_CLASSIFIER_ENDPOINT` | Classification endpoint URL for ML-based prompt injection detection | URL (e.g., "https://api.example.com/classify") | Unset |
 | `SECURITY_PROMPT_CLASSIFIER_TOKEN` | Authentication token for `SECURITY_PROMPT_CLASSIFIER_ENDPOINT` | String | Unset |
-| `GOOSE_TELEMETRY_ENABLED` | Enable or disable [anonymous usage data collection](/docs/guides/usage-data) | true/false | false |
 
 **Examples**
 
@@ -335,9 +334,6 @@ export SECURITY_PROMPT_CLASSIFIER_ENABLED=true
 export SECURITY_PROMPT_CLASSIFIER_ENDPOINT="https://your-endpoint.com/classify"
 export SECURITY_PROMPT_CLASSIFIER_TOKEN="your-auth-token"
 
-# Control anonymous usage data collection
-export GOOSE_TELEMETRY_ENABLED=false  # Disable telemetry
-export GOOSE_TELEMETRY_ENABLED=true   # Enable telemetry
 ```
 
 :::tip
@@ -468,11 +464,12 @@ These variables configure the [Langfuse integration for observability](/docs/tut
 
 | Variable | Purpose | Values | Default |
 |----------|---------|---------|---------|
-| `LANGFUSE_PUBLIC_KEY` | Public key for Langfuse integration | String | None |
-| `LANGFUSE_SECRET_KEY` | Secret key for Langfuse integration | String | None |
-| `LANGFUSE_URL` | Custom URL for Langfuse service | URL String | Default Langfuse URL |
-| `LANGFUSE_INIT_PROJECT_PUBLIC_KEY` | Alternative public key for Langfuse | String | None |
-| `LANGFUSE_INIT_PROJECT_SECRET_KEY` | Alternative secret key for Langfuse | String | None |
+| `LANGFUSE_ENABLED` | Explicitly enable the low-sensitivity Langfuse observer | `true`, `false` | `false` |
+| `LANGFUSE_PUBLIC_KEY` | Public key; required when enabled | String | None |
+| `LANGFUSE_SECRET_KEY` | Secret key; required when enabled and handled as a secret | String | None |
+| `LANGFUSE_URL` | HTTPS service root; loopback HTTP is allowed only for local development | URL String | None |
+
+The observer uses only these canonical keys and fails startup on partial or malformed configuration. It does not export prompts, model output, tool names/arguments/results, model or session identifiers, arbitrary log fields, or remote error bodies. Managed Praxis Runtime processes do not install the observer.
 
 ## goose ACP Server
 
@@ -534,14 +531,15 @@ These variables are primarily used for development, testing, and debugging goose
 
 | Variable | Purpose | Values | Default |
 |----------|---------|---------|---------|
-| `GOOSE_PATH_ROOT` | Override the root directory for all goose data, config, and state files | Absolute path to directory | Platform-specific defaults |
+| `GOOSE_PATH_ROOT` | Override the root directory for all Praxis Code data, config, and state files in local CLI and test processes | Absolute path to directory | Platform-specific defaults |
 
 **Default locations:**
-- macOS: `~/Library/Application Support/Block/goose/`
-- Linux: `~/.local/share/goose/`
-- Windows: `%APPDATA%\Block\goose\`
+- macOS and Linux config: `${XDG_CONFIG_HOME:-~/.config}/praxis-code/`
+- macOS and Linux data: `${XDG_DATA_HOME:-~/.local/share}/praxis-code/`
+- macOS and Linux state: `${XDG_STATE_HOME:-~/.local/state}/praxis-code/`
+- Windows: `%APPDATA%\Domainry\Praxis Code\`
 
-When set, goose creates `config/`, `data/`, and `state/` subdirectories under the specified path. Useful for isolating test environments, running multiple configurations, or CI/CD pipelines.
+When set, the local CLI creates `config/`, `data/`, and `state/` subdirectories under the specified path. Useful for isolating test environments, running multiple configurations, or CI/CD pipelines. Managed Praxis Runtime rejects this variable and uses its image-owned private path root.
 
 **Examples**
 
@@ -555,9 +553,17 @@ GOOSE_PATH_ROOT="/tmp/goose-isolated" goose run --recipe my-recipe.yaml
 # CI/CD usage
 GOOSE_PATH_ROOT="$(mktemp -d)" goose run --recipe integration-test.yaml
 
-# Use with developer tools
-GOOSE_PATH_ROOT="/tmp/goose-test" ./scripts/goose-db-helper.sh status
+# Inspect the configured PostgreSQL database with standard libpq settings
+./scripts/goose-db-helper.sh status
 ```
+
+## PostgreSQL session storage
+
+Local Praxis Code reads the PostgreSQL DSN from the private file named by
+`PRAXIS_CODE_POSTGRES_DSN_FILE`. Use a dedicated database and role. The file must
+be readable only by your user. The remote server certificate must match the
+hostname in the connection URL. Session schemas are scoped to the local data
+directory, so two values of `GOOSE_PATH_ROOT` use separate schemas.
 
 ## Variables Controlled by goose
 

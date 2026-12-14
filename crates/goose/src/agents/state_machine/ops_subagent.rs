@@ -123,7 +123,11 @@ impl SubagentRunner<Session> for ForegroundSubagentRunner {
     ) -> BoxStream<'static, SubagentUpdate> {
         let subagent = match self.load(subagent_session_id).await {
             Ok(subagent) => subagent,
-            Err(error) => return ended(SubagentOutcome::Failed(error.to_string())),
+            Err(_) => {
+                return ended(SubagentOutcome::Failed(
+                    "Subagent session could not be loaded".to_string(),
+                ))
+            }
         };
         if subagent.session_type != SessionType::SubAgent
             || subagent.parent_session_id.as_deref() != Some(parent_session.id.as_str())

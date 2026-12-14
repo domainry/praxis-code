@@ -29,31 +29,31 @@ use oi_kit_providers::conversation::token_usage::Usage;
 use oi_kit_providers::formats::openai_responses::{ResponseOutputItem, ResponsesApiResponse};
 
 pub fn convert(content: &str) -> Result<String> {
-    let lines: Vec<Value> = content
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-        .collect();
-
-    if lines.is_empty() {
-        return Err(anyhow!("Codex import: no parseable JSON lines"));
+    let lines = super::parse_json_lines(content)?;
+    if lines
+        .iter()
+        .any(|line| line.get("type").and_then(Value::as_str).is_none())
+    {
+        return Err(anyhow!("Codex import contains an untyped record"));
     }
 
     let meta = lines
-        .iter()
-        .find(|v| v.get("type").and_then(|t| t.as_str()) == Some("session_meta"))
+        .first()
+        .filter(|v| v.get("type").and_then(|t| t.as_str()) == Some("session_meta"))
         .and_then(|v| v.get("payload"));
+    let meta = meta.ok_or_else(|| anyhow!("Codex import is missing the session header"))?;
 
     let cwd = meta
-        .and_then(|m| m.get("cwd"))
+        .get("cwd")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
 
     let session_id = meta
-        .and_then(|m| m.get("id"))
+        .get("id")
         .and_then(|v| v.as_str())
-        .unwrap_or("imported")
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| anyhow!("Codex import is missing a session identifier"))?
         .to_string();
 
     let mut messages: Vec<Message> = Vec::new();

@@ -11,6 +11,10 @@ use reqwest::header::HeaderMap;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 
+use super::oauth_transport::{
+    parse_bounded_json, read_bounded_json_body, validate_endpoint, validate_oauth_credential,
+};
+
 tokio::task_local! {
     /// When set, called instead of the default CLI announce when a device code
     /// is obtained. Args: (user_code, verification_uri, expires_in_secs).
@@ -47,7 +51,7 @@ pub enum RequestEncoding {
 }
 
 /// Connection details for a provider's device flow.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct DeviceFlowConfig<'a> {
     /// `device_authorization_endpoint` (RFC 8628 §3.1).
     /// `None` when only the refresh grant is needed.
@@ -64,8 +68,22 @@ pub struct DeviceFlowConfig<'a> {
     pub encoding: RequestEncoding,
 }
 
+impl std::fmt::Debug for DeviceFlowConfig<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("DeviceFlowConfig")
+            .field("device_auth_url", &"[REDACTED]")
+            .field("token_url", &"[REDACTED]")
+            .field("client_id", &"[REDACTED]")
+            .field("scopes", &"[REDACTED]")
+            .field("extra_headers", &"[REDACTED]")
+            .field("encoding", &self.encoding)
+            .finish()
+    }
+}
+
 /// Fields returned by `/device_authorization` (RFC 8628 §3.2).
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct DeviceCodeResponse {
     pub device_code: String,
     pub user_code: String,
@@ -75,6 +93,26 @@ pub struct DeviceCodeResponse {
     pub verification_uri_complete: Option<String>,
     pub interval: Option<u64>,
     pub expires_in: Option<u64>,
+}
+
+impl std::fmt::Debug for DeviceCodeResponse {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("DeviceCodeResponse")
+            .field("device_code", &"[REDACTED]")
+            .field("user_code", &"[REDACTED]")
+            .field("verification_uri", &"[REDACTED]")
+            .field(
+                "verification_uri_complete",
+                &self
+                    .verification_uri_complete
+                    .as_ref()
+                    .map(|_| "[REDACTED]"),
+            )
+            .field("interval", &self.interval)
+            .field("expires_in", &self.expires_in)
+            .finish()
+    }
 }
 
 impl DeviceCodeResponse {
@@ -87,7 +125,7 @@ impl DeviceCodeResponse {
 }
 
 /// Access + optional refresh credentials from a device-code exchange.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct DeviceFlowTokens {
     pub access_token: String,
     /// Some providers (GitHub Copilot) do not issue a refresh token.
@@ -97,12 +135,25 @@ pub struct DeviceFlowTokens {
     pub expires_at: Option<DateTime<Utc>>,
 }
 
+impl std::fmt::Debug for DeviceFlowTokens {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("DeviceFlowTokens")
+            .field("access_token", &"[REDACTED]")
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
-#[error("token refresh failed ({status}): {body}")]
+#[error("token refresh failed ({status})")]
 pub struct DeviceFlowTokenRefreshError {
     pub status: reqwest::StatusCode,
-    pub error: Option<String>,
-    body: String,
+    pub invalid_grant: bool,
 }
 
 // ── Public entry points ──────────────────────────────────────────────────────
@@ -127,14 +178,17 @@ pub async fn request_device_code(
     let url = cfg
         .device_auth_url
         .ok_or_else(|| anyhow!("device_auth_url is required for device code request"))?;
-    send_request(client, cfg, url, &body)
+    let response = send_request(client, cfg, url, &body)
         .await
-        .context("failed to request device authorization")?
-        .error_for_status()
-        .context("device authorization request failed")?
-        .json::<DeviceCodeResponse>()
+        .context("failed to request device authorization")?;
+    let (status, response) = parse_bounded_json::<DeviceCodeResponse>(response)
         .await
-        .context("failed to parse device authorization response")
+        .context("failed to parse device authorization response")?;
+    anyhow::ensure!(
+        status.is_success(),
+        "device authorization request failed ({status})"
+    );
+    Ok(response)
 }
 
 /// Poll the token endpoint until the user authorizes (or the device code expires).
@@ -231,17 +285,24 @@ pub async fn refresh_device_flow_token(
         .await
         .context("failed to refresh token")?;
     let status = response.status();
-    let bytes = response
-        .bytes()
-        .await
-        .context("failed to read token refresh response")?;
+    let bytes = match read_bounded_json_body(response).await {
+        Ok((_, bytes)) => bytes,
+        Err(_) if !status.is_success() => {
+            return Err(anyhow::Error::new(DeviceFlowTokenRefreshError {
+                status,
+                invalid_grant: false,
+            }));
+        }
+        Err(error) => return Err(error).context("failed to read token refresh response"),
+    };
     let raw = serde_json::from_slice::<TokenResponseBody>(&bytes);
 
     if !status.is_success() {
+        let invalid_grant =
+            raw.ok().and_then(|body| body.error).as_deref() == Some("invalid_grant");
         return Err(anyhow::Error::new(DeviceFlowTokenRefreshError {
             status,
-            error: raw.ok().and_then(|body| body.error),
-            body: String::from_utf8_lossy(&bytes).into_owned(),
+            invalid_grant,
         }));
     }
 
@@ -250,23 +311,57 @@ pub async fn refresh_device_flow_token(
     let access_token = raw
         .access_token
         .ok_or_else(|| anyhow!("refresh response missing access_token"))?;
+    validated_device_flow_tokens(access_token, raw.refresh_token, raw.expires_in)
+}
+
+fn validated_device_flow_tokens(
+    access_token: String,
+    refresh_token: Option<String>,
+    expires_in: Option<i64>,
+) -> Result<DeviceFlowTokens> {
+    validate_oauth_credential(&access_token)?;
+    if let Some(refresh_token) = refresh_token.as_deref() {
+        validate_oauth_credential(refresh_token)?;
+    }
+    if let Some(expires_in) = expires_in {
+        anyhow::ensure!(
+            (1..=86_400).contains(&expires_in),
+            "OAuth credential lifetime is invalid"
+        );
+    }
     Ok(DeviceFlowTokens {
         access_token,
-        refresh_token: raw.refresh_token,
-        expires_at: raw
-            .expires_in
-            .map(|secs| Utc::now() + Duration::seconds(secs)),
+        refresh_token,
+        expires_at: expires_in.map(|secs| Utc::now() + Duration::seconds(secs)),
     })
 }
 
 // ── Internals ────────────────────────────────────────────────────────────────
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct TokenResponseBody {
     access_token: Option<String>,
     refresh_token: Option<String>,
     expires_in: Option<i64>,
     error: Option<String>,
+}
+
+impl std::fmt::Debug for TokenResponseBody {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("TokenResponseBody")
+            .field(
+                "access_token",
+                &self.access_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("expires_in", &self.expires_in)
+            .field("error", &self.error.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
 }
 
 enum TokenPollOutcome {
@@ -278,33 +373,30 @@ enum TokenPollOutcome {
 
 async fn parse_token_response(response: reqwest::Response) -> Result<TokenPollOutcome> {
     let status = response.status();
-    let bytes = response
-        .bytes()
-        .await
-        .context("failed to read token poll response")?;
+    let bytes = match read_bounded_json_body(response).await {
+        Ok((_, bytes)) => bytes,
+        Err(_) if !status.is_success() => {
+            return Err(anyhow!("token poll request failed ({status})"));
+        }
+        Err(error) => return Err(error).context("failed to read token poll response"),
+    };
 
     let body: TokenResponseBody = match serde_json::from_slice(&bytes) {
         Ok(p) => p,
         Err(e) => {
             if !status.is_success() {
-                return Err(anyhow!(
-                    "token poll HTTP {}: {}",
-                    status,
-                    String::from_utf8_lossy(&bytes)
-                ));
+                return Err(anyhow!("token poll request failed ({status})"));
             }
             return Err(anyhow::Error::new(e).context("failed to parse token poll response"));
         }
     };
 
     if let Some(access_token) = body.access_token {
-        return Ok(TokenPollOutcome::Issued(DeviceFlowTokens {
+        return Ok(TokenPollOutcome::Issued(validated_device_flow_tokens(
             access_token,
-            refresh_token: body.refresh_token,
-            expires_at: body
-                .expires_in
-                .map(|secs| Utc::now() + Duration::seconds(secs)),
-        }));
+            body.refresh_token,
+            body.expires_in,
+        )?));
     }
 
     Ok(match body.error.as_deref() {
@@ -322,7 +414,8 @@ async fn send_request<T: Serialize + ?Sized>(
     cfg: &DeviceFlowConfig<'_>,
     url: &str,
     body: &T,
-) -> reqwest::Result<reqwest::Response> {
+) -> Result<reqwest::Response> {
+    let url = validate_endpoint(url)?;
     let builder = client
         .post(url)
         .timeout(std::time::Duration::from_secs(
@@ -333,7 +426,7 @@ async fn send_request<T: Serialize + ?Sized>(
         RequestEncoding::Form => builder.form(body),
         RequestEncoding::Json => builder.json(body),
     };
-    builder.send().await
+    Ok(builder.send().await?)
 }
 
 fn announce_user_action(device: &DeviceCodeResponse) {
@@ -355,8 +448,8 @@ fn announce_user_action(device: &DeviceCodeResponse) {
         .ok()
         .and_then(|mut cb| cb.set_text(&device.user_code).ok())
         .is_some();
-    if let Err(e) = webbrowser::open(&verify_url) {
-        tracing::warn!("Failed to open browser: {}", e);
+    if webbrowser::open(&verify_url).is_err() {
+        tracing::warn!("Failed to open OAuth browser");
     }
     // stderr keeps stdout clean for CLI workflows parsing provider output.
     let clipboard_hint = if copied { " (copied to clipboard)" } else { "" };
@@ -382,6 +475,60 @@ mod tests {
             extra_headers: HeaderMap::new(),
             encoding: RequestEncoding::Form,
         }
+    }
+
+    #[test]
+    fn oauth_debug_redacts_credentials_and_provider_data() {
+        let mut cfg = make_cfg(
+            Some("https://issuer.example/device?secret=device-url-secret"),
+            "https://issuer.example/token?secret=token-url-secret",
+        );
+        cfg.client_id = "client-id-secret";
+        cfg.scopes = Some("scope-secret");
+        cfg.extra_headers.insert(
+            "x-provider-secret",
+            reqwest::header::HeaderValue::from_static("header-secret"),
+        );
+        let device = DeviceCodeResponse {
+            device_code: "device-code-secret".to_string(),
+            user_code: "user-code-secret".to_string(),
+            verification_uri: "https://verify.example/user-code-secret".to_string(),
+            verification_uri_complete: Some(
+                "https://verify.example/complete?code=user-code-secret".to_string(),
+            ),
+            interval: Some(5),
+            expires_in: Some(300),
+        };
+        let tokens = DeviceFlowTokens {
+            access_token: "access-token-secret".to_string(),
+            refresh_token: Some("refresh-token-secret".to_string()),
+            expires_at: None,
+        };
+        let response = TokenResponseBody {
+            access_token: Some("response-access-secret".to_string()),
+            refresh_token: Some("response-refresh-secret".to_string()),
+            expires_in: Some(900),
+            error: Some("provider-error-secret".to_string()),
+        };
+
+        let debug = format!("{cfg:?} {device:?} {tokens:?} {response:?}");
+        for secret in [
+            "device-url-secret",
+            "token-url-secret",
+            "client-id-secret",
+            "scope-secret",
+            "header-secret",
+            "device-code-secret",
+            "user-code-secret",
+            "access-token-secret",
+            "refresh-token-secret",
+            "response-access-secret",
+            "response-refresh-secret",
+            "provider-error-secret",
+        ] {
+            assert!(!debug.contains(secret), "debug output exposed {secret}");
+        }
+        assert!(debug.contains("[REDACTED]"));
     }
 
     #[tokio::test]

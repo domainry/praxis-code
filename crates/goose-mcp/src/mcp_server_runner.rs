@@ -5,8 +5,6 @@ use rmcp::{transport::stdio, ServiceExt};
 
 #[derive(Clone, Debug)]
 pub enum McpCommand {
-    AutoVisualiser,
-    ComputerController,
     Memory,
     Tutorial,
 }
@@ -16,8 +14,6 @@ impl FromStr for McpCommand {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.to_lowercase().replace(' ', "").as_str() {
-            "autovisualiser" => Ok(McpCommand::AutoVisualiser),
-            "computercontroller" => Ok(McpCommand::ComputerController),
             "memory" => Ok(McpCommand::Memory),
             "tutorial" => Ok(McpCommand::Tutorial),
             _ => Err(format!("Invalid command: {}", s)),
@@ -28,8 +24,6 @@ impl FromStr for McpCommand {
 impl McpCommand {
     pub fn name(&self) -> &str {
         match self {
-            McpCommand::AutoVisualiser => "autovisualiser",
-            McpCommand::ComputerController => "computercontroller",
             McpCommand::Memory => "memory",
             McpCommand::Tutorial => "tutorial",
         }
@@ -40,8 +34,8 @@ pub async fn serve<S>(server: S) -> Result<()>
 where
     S: rmcp::ServerHandler,
 {
-    let service = server.serve(stdio()).await.inspect_err(|e| {
-        tracing::error!("serving error: {:?}", e);
+    let service = server.serve(stdio()).await.inspect_err(|_| {
+        tracing::error!("MCP server failed to start");
     })?;
 
     service.waiting().await?;

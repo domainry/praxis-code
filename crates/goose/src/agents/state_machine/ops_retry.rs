@@ -19,10 +19,10 @@ use crate::session::{GoalState, Session};
 pub(super) const NUDGED: &str = "nudged";
 pub(super) const ATTEMPTS: &str = "attempts";
 
-fn retry_error(error: &str) -> Message {
+fn retry_error() -> Message {
     Message::assistant().with_error(
         MessageErrorKind::Other,
-        format!("Retry logic encountered an error: {error}"),
+        "Retry validation failed. Review the retry configuration and try again.",
     )
 }
 
@@ -261,8 +261,8 @@ impl Operation<Session, GooseEffect> for RetryOperation {
             execute_success_checks_with_timeout(&retry_config.checks, retry_timeout).await;
         let success = match success {
             Ok(success) => success,
-            Err(error) => {
-                let message = emit.message(retry_error(&error.to_string()));
+            Err(_) => {
+                let message = emit.message(retry_error());
                 return applied([message.into()]);
             }
         };
@@ -285,11 +285,6 @@ impl Operation<Session, GooseEffect> for RetryOperation {
                     retry_config.max_retries
                 ),
             );
-            #[cfg(feature = "telemetry")]
-            crate::posthog::emit_error(
-                "retry_max_exceeded",
-                &format!("Max retries ({}) exceeded", retry_config.max_retries),
-            );
             let message = emit.message(message);
             return applied([message.into()]);
         }
@@ -299,8 +294,11 @@ impl Operation<Session, GooseEffect> for RetryOperation {
                 .on_failure_timeout_seconds
                 .map(Duration::from_secs)
                 .unwrap_or(self.on_failure_timeout);
-            if let Err(error) = execute_on_failure_command_with_timeout(command, timeout).await {
-                let message = emit.message(retry_error(&error.to_string()));
+            if execute_on_failure_command_with_timeout(command, timeout)
+                .await
+                .is_err()
+            {
+                let message = emit.message(retry_error());
                 return applied([message.into()]);
             }
         }

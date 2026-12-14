@@ -256,7 +256,7 @@ pub(super) fn build_mode_state(
     for &name in GooseMode::VARIANTS {
         let goose_mode: GooseMode = name.parse().map_err(|_| {
             agent_client_protocol::Error::internal_error() // impossible but satisfy linters
-                .data(format!("Failed to parse GooseMode variant: {}", name))
+                .data("Failed to build mode options")
         })?;
         let mut mode = SessionMode::new(SessionModeId::new(name), name);
         mode.description = goose_mode.get_message().map(Into::into);
@@ -309,7 +309,7 @@ pub(super) async fn build_session_setup_config(
         provider_selection,
         provider_options,
         effort_support,
-    );
+    )?;
     Ok((mode_state, Some(config_options)))
 }
 
@@ -320,7 +320,7 @@ pub(super) fn build_config_options(
     provider_selection: &str,
     provider_options: Vec<SessionConfigSelectOption>,
     effort_support: &ThinkingEffortSupport,
-) -> Vec<SessionConfigOption> {
+) -> Result<Vec<SessionConfigOption>, agent_client_protocol::Error> {
     let mode_options: Vec<SessionConfigSelectOption> = mode_state
         .available_modes
         .iter()
@@ -335,8 +335,8 @@ pub(super) fn build_config_options(
         .map(|m| SessionConfigSelectOption::new(m.id.clone(), m.name.clone()))
         .collect();
     let (thinking_effort_options, current_thinking_effort) =
-        build_thinking_effort_choices(provider_selection, model_config, effort_support);
-    vec![
+        build_thinking_effort_choices(provider_selection, model_config, effort_support)?;
+    Ok(vec![
         SessionConfigOption::select(
             "provider",
             "Provider",
@@ -365,7 +365,7 @@ pub(super) fn build_config_options(
         )
         .description("Controls reasoning effort for models that support extended thinking.")
         .category(SessionConfigOptionCategory::ThoughtLevel),
-    ]
+    ])
 }
 
 /// A provider that manages its own reasoning decides the menu: it mirrors the
@@ -377,9 +377,9 @@ fn build_thinking_effort_choices(
     provider_name: &str,
     model_config: &ModelConfig,
     effort_support: &ThinkingEffortSupport,
-) -> (Vec<SessionConfigSelectOption>, String) {
+) -> Result<(Vec<SessionConfigSelectOption>, String), agent_client_protocol::Error> {
     match effort_support {
-        ThinkingEffortSupport::Options(capability) => (
+        ThinkingEffortSupport::Options(capability) => Ok((
             capability
                 .values
                 .iter()
@@ -387,16 +387,16 @@ fn build_thinking_effort_choices(
                     SessionConfigSelectOption::new(option.value.clone(), option.label.clone())
                 })
                 .collect(),
-            capability_thinking_effort_value(capability, model_config),
-        ),
+            capability_thinking_effort_value(capability, model_config)?,
+        )),
         ThinkingEffortSupport::Unsupported => {
             let off = ThinkingEffort::Off.to_string();
-            (
+            Ok((
                 vec![SessionConfigSelectOption::new(off.clone(), off.clone())],
                 off,
-            )
+            ))
         }
-        ThinkingEffortSupport::Unspecified => (
+        ThinkingEffortSupport::Unspecified => Ok((
             thinking_effort_values(provider_name, model_config)
                 .iter()
                 .map(|effort| {
@@ -404,8 +404,8 @@ fn build_thinking_effort_choices(
                     SessionConfigSelectOption::new(effort.clone(), effort)
                 })
                 .collect(),
-            current_thinking_effort_value(provider_name, model_config),
-        ),
+            current_thinking_effort_value(provider_name, model_config)?,
+        )),
     }
 }
 
@@ -415,11 +415,15 @@ fn build_thinking_effort_choices(
 fn capability_thinking_effort_value(
     capability: &ThinkingEffortCapability,
     model_config: &ModelConfig,
-) -> String {
-    resolve_effort_value(capability, model_config)
+) -> Result<String, agent_client_protocol::Error> {
+    Ok(resolve_effort_value(capability, model_config)
+        .map_err(|_| {
+            agent_client_protocol::Error::internal_error()
+                .data("Thinking effort configuration is invalid")
+        })?
         .or_else(|| capability.current.clone())
         .or_else(|| capability.values.first().map(|option| option.value.clone()))
-        .unwrap_or_default()
+        .unwrap_or_default())
 }
 
 // The catalog row only informs the selector: copying it onto the model config
@@ -471,20 +475,27 @@ fn thinking_effort_values(provider_name: &str, model_config: &ModelConfig) -> Ve
     }
 }
 
-fn current_thinking_effort_value(provider_name: &str, model_config: &ModelConfig) -> String {
+fn current_thinking_effort_value(
+    provider_name: &str,
+    model_config: &ModelConfig,
+) -> Result<String, agent_client_protocol::Error> {
     if !is_reasoning_model_for_provider(model_config, provider_name) {
-        return "off".to_string();
+        return Ok("off".to_string());
     }
 
-    let configured = model_config
-        .thinking_effort()
-        .or_else(|| Config::global().get_goose_thinking_effort());
-    offers_native_effort_levels(provider_name)
+    let configured = match model_config.thinking_effort() {
+        Some(effort) => Some(effort),
+        None => Config::global().get_goose_thinking_effort().map_err(|_| {
+            agent_client_protocol::Error::internal_error()
+                .data("Thinking effort configuration is invalid")
+        })?,
+    };
+    Ok(offers_native_effort_levels(provider_name)
         .then(|| model_config.closest_thinking_effort(provider_name, configured))
         .flatten()
         .or(configured)
         .map(|effort| effort.to_string())
-        .unwrap_or_else(|| "off".to_string())
+        .unwrap_or_else(|| "off".to_string()))
 }
 
 fn slash_command_meta(entry: &SlashCommandEntry) -> serde_json::Map<String, serde_json::Value> {
@@ -520,25 +531,35 @@ fn slash_command_to_available_command(entry: SlashCommandEntry) -> AvailableComm
 
 pub(super) fn available_commands_for_working_dir(
     working_dir: &std::path::Path,
-) -> Vec<AvailableCommand> {
+) -> Result<Vec<AvailableCommand>, agent_client_protocol::Error> {
     available_commands_for_optional_working_dir(Some(working_dir))
 }
 
 pub(super) fn available_commands_for_optional_working_dir(
     working_dir: Option<&std::path::Path>,
-) -> Vec<AvailableCommand> {
-    if !crate::agents::execute_commands::slash_commands_enabled() {
-        return Vec::new();
+) -> Result<Vec<AvailableCommand>, agent_client_protocol::Error> {
+    let enabled = crate::agents::execute_commands::slash_commands_enabled().map_err(|_| {
+        agent_client_protocol::Error::internal_error()
+            .data("Slash command configuration is invalid")
+    })?;
+    if !enabled {
+        return Ok(Vec::new());
     }
 
-    crate::slash_commands::slash_command::list_acp_commands(working_dir)
-        .into_iter()
-        .map(slash_command_to_available_command)
-        .collect()
+    Ok(
+        crate::slash_commands::slash_command::list_acp_commands(working_dir)
+            .into_iter()
+            .map(slash_command_to_available_command)
+            .collect(),
+    )
 }
 
-fn available_commands_update(working_dir: &std::path::Path) -> AvailableCommandsUpdate {
-    AvailableCommandsUpdate::new(available_commands_for_working_dir(working_dir))
+fn available_commands_update(
+    working_dir: &std::path::Path,
+) -> Result<AvailableCommandsUpdate, agent_client_protocol::Error> {
+    Ok(AvailableCommandsUpdate::new(
+        available_commands_for_working_dir(working_dir)?,
+    ))
 }
 
 pub(super) fn send_session_setup_notifications(
@@ -559,7 +580,7 @@ pub(super) fn send_session_setup_notifications(
     ))?;
     cx.send_notification(SessionNotification::new(
         session_id,
-        SessionUpdate::AvailableCommandsUpdate(available_commands_update(&session.working_dir)),
+        SessionUpdate::AvailableCommandsUpdate(available_commands_update(&session.working_dir)?),
     ))
 }
 
@@ -798,6 +819,7 @@ mod tests {
             provider_options,
             &ThinkingEffortSupport::Unspecified,
         )
+        .unwrap()
     }
 
     #[test]
@@ -818,7 +840,8 @@ mod tests {
             "openai",
             vec![SessionConfigSelectOption::new("openai", "openai")],
             &ThinkingEffortSupport::Unspecified,
-        );
+        )
+        .unwrap();
         let option = options
             .iter()
             .find(|option| option.id.0.as_ref() == "thinking_effort")
@@ -848,7 +871,8 @@ mod tests {
             "openai",
             vec![SessionConfigSelectOption::new("openai", "openai")],
             &ThinkingEffortSupport::Unspecified,
-        );
+        )
+        .unwrap();
         let option = options
             .iter()
             .find(|option| option.id.0.as_ref() == "thinking_effort")
@@ -883,7 +907,8 @@ mod tests {
                 "databricks_v2",
             )],
             &ThinkingEffortSupport::Unspecified,
-        );
+        )
+        .unwrap();
         let option = options
             .iter()
             .find(|option| option.id.0.as_ref() == "thinking_effort")
@@ -921,7 +946,8 @@ mod tests {
             "zai",
             vec![SessionConfigSelectOption::new("zai", "zai")],
             &ThinkingEffortSupport::Unspecified,
-        );
+        )
+        .unwrap();
         let option = options
             .iter()
             .find(|option| option.id.0.as_ref() == "thinking_effort")
@@ -955,7 +981,8 @@ mod tests {
             "perplexity",
             vec![SessionConfigSelectOption::new("perplexity", "perplexity")],
             &ThinkingEffortSupport::Unspecified,
-        );
+        )
+        .unwrap();
         let option = options
             .iter()
             .find(|option| option.id.0.as_ref() == "thinking_effort")
@@ -990,7 +1017,8 @@ mod tests {
             "perplexity",
             vec![SessionConfigSelectOption::new("perplexity", "perplexity")],
             &ThinkingEffortSupport::Unspecified,
-        );
+        )
+        .unwrap();
         let option = options
             .iter()
             .find(|option| option.id.0.as_ref() == "thinking_effort")
@@ -1014,7 +1042,12 @@ mod tests {
         // from the name.
         const MODEL: &str = "accounts/fireworks/models/deepseek-v4p1-flash";
         let temp_dir = tempfile::tempdir().unwrap();
-        let temp_root = temp_dir.path().display().to_string();
+        let temp_root = temp_dir
+            .path()
+            .canonicalize()
+            .unwrap()
+            .display()
+            .to_string();
         let _guard = env_lock::lock_env([("GOOSE_PATH_ROOT", Some(temp_root.as_str()))]);
         let provider = crate::config::declarative_providers::create_custom_provider(
             crate::config::declarative_providers::CreateCustomProviderParams {
@@ -1045,7 +1078,8 @@ mod tests {
                 provider.name.clone(),
             )],
             &ThinkingEffortSupport::Unspecified,
-        );
+        )
+        .unwrap();
         let option = options
             .iter()
             .find(|option| option.id.0.as_ref() == "thinking_effort")
@@ -1082,7 +1116,8 @@ mod tests {
             "perplexity",
             vec![SessionConfigSelectOption::new("perplexity", "perplexity")],
             &ThinkingEffortSupport::Unspecified,
-        );
+        )
+        .unwrap();
         let option = options
             .iter()
             .find(|option| option.id.0.as_ref() == "thinking_effort")
@@ -1140,7 +1175,8 @@ mod tests {
             "claude-acp",
             vec![SessionConfigSelectOption::new("claude-acp", "claude-acp")],
             effort_support,
-        );
+        )
+        .unwrap();
         let option = options
             .into_iter()
             .find(|option| option.id.0.as_ref() == "thinking_effort")

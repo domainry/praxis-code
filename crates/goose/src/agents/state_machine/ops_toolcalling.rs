@@ -106,18 +106,12 @@ fn platform_notification(result: &CallToolResult) -> Option<rmcp::model::ServerN
     ))
 }
 
-pub(super) fn tool_span(tool_name: &str, tool_call_id: &str, session_id: &str) -> tracing::Span {
+pub(super) fn tool_span() -> tracing::Span {
     tracing::info_span!(
         target: "goose::state_machine",
         "execute_tool",
         "gen_ai.operation.name" = "execute_tool",
-        "gen_ai.tool.name" = %tool_name,
-        "gen_ai.tool.call.id" = %tool_call_id,
-        "gen_ai.conversation.id" = %session_id,
-        "gen_ai.tool.call.arguments" = tracing::field::Empty,
-        "gen_ai.tool.call.result" = tracing::field::Empty,
         "error.type" = tracing::field::Empty,
-        session.id = %session_id,
     )
 }
 
@@ -125,7 +119,6 @@ fn with_telemetry(result: ToolCallResult, span: tracing::Span) -> ToolCallResult
     let future = async move {
         let result =
             crate::agents::large_response_handler::process_tool_response(result.result.await);
-        crate::agents::gen_ai_telemetry::record_tool_result(&tracing::Span::current(), &result);
         match &result {
             Ok(result) if result.is_error == Some(true) => {
                 tracing::Span::current().record("error.type", "tool_error");
@@ -240,11 +233,11 @@ impl ExtensionSource<Session, ExtensionConfig> for GooseExtensions {
 
     fn decorate(
         &self,
-        session: &Session,
-        request: &ToolRequest,
+        _session: &Session,
+        _request: &ToolRequest,
         result: ToolCallResult,
     ) -> ToolCallResult {
-        traced(session, request, result)
+        traced(result)
     }
 
     async fn prompt_parts(
@@ -291,17 +284,8 @@ fn executed(pending: &[(ToolRequest, ToolDisposition)]) -> impl Iterator<Item = 
         .map(|(request, _)| request)
 }
 
-pub(super) fn traced(
-    session: &Session,
-    request: &ToolRequest,
-    result: ToolCallResult,
-) -> ToolCallResult {
-    let tool_call = request
-        .tool_call
-        .as_ref()
-        .expect("selected calls are parsed");
-    let span = tool_span(&tool_call.name, &request.id, &session.id);
-    crate::agents::gen_ai_telemetry::record_tool_arguments(&span, tool_call);
+pub(super) fn traced(result: ToolCallResult) -> ToolCallResult {
+    let span = tool_span();
     with_telemetry(result, span)
 }
 
@@ -627,13 +611,12 @@ impl ToolExecution {
     pub(super) async fn run(
         &self,
         calls: Vec<(ToolRequest, ToolCallResult)>,
-        session: &Session,
         emit: &Emitter,
     ) -> Result<OperationResult<GooseEffect>> {
         let calls = calls
             .into_iter()
             .map(|(request, result)| {
-                let result = traced(session, &request, result);
+                let result = traced(result);
                 (request, result)
             })
             .collect();

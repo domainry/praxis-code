@@ -16,6 +16,7 @@ use tracing::warn;
 
 const INSTALL_METADATA: &str = ".goose-plugin-install.json";
 const AUTO_UPDATE_INTERVAL_HOURS: i64 = 24;
+const MAX_INSTALL_METADATA_BYTES: usize = 128 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PluginFormat {
@@ -118,7 +119,10 @@ pub(crate) fn configured_project_plugin_skill_dirs(config: &Config) -> Vec<PathB
         .into_keys()
         .map(PathBuf::from)
         .filter(|path| is_project_plugin_install_dir(path) && !path.starts_with(&user_plugins_dir))
-        .flat_map(|path| formats::open_plugins::installed_skill_dirs(&path))
+        .flat_map(|path| {
+            let target = path.canonicalize().unwrap_or(path);
+            formats::open_plugins::installed_skill_dirs(&target)
+        })
         .filter(|path| seen.insert(path.clone()))
         .collect()
 }
@@ -137,8 +141,15 @@ pub(crate) fn enabled_plugin_skill_dirs_with_config(
         }
     }
 
+    let plugins = match discovery::discover_enabled_plugins_with_config(project_root, config) {
+        Ok(plugins) => plugins,
+        Err(_) => {
+            warn!("Plugin authorization config is invalid; plugin skills are disabled");
+            return Vec::new();
+        }
+    };
     let mut seen = HashSet::new();
-    discovery::discover_enabled_plugins_with_config(project_root, config)
+    plugins
         .into_iter()
         .flat_map(|plugin| {
             let plugin_dir = plugin.root;
@@ -158,7 +169,60 @@ pub fn install_plugin_with_options(
     source: &str,
     options: PluginInstallOptions,
 ) -> Result<PluginInstall> {
-    install_plugin_with_options_at_root(source, options, &plugin_install_dir())
+    let install = install_plugin_with_options_at_root(source, options, &plugin_install_dir())?;
+    set_plugin_enabled_with_config(&install.directory, true, Config::global())?;
+    Ok(install)
+}
+
+pub fn set_plugin_enabled(path: &Path, enabled: bool) -> Result<PathBuf> {
+    set_plugin_enabled_with_config(path, enabled, Config::global())
+}
+
+fn set_plugin_enabled_with_config(path: &Path, enabled: bool, config: &Config) -> Result<PathBuf> {
+    let canonical = path
+        .canonicalize()
+        .map_err(|_| anyhow!("Plugin directory does not exist"))?;
+    anyhow::ensure!(canonical.is_dir(), "Plugin path must be a directory");
+
+    let user_plugins_root = plugin_install_dir().canonicalize().ok();
+    let is_user_plugin = user_plugins_root
+        .as_deref()
+        .is_some_and(|root| canonical.parent() == Some(root));
+    let is_project_plugin = canonical.parent().is_some_and(|parent| {
+        parent.file_name().and_then(|name| name.to_str()) == Some("plugins")
+            && parent
+                .parent()
+                .and_then(|grandparent| grandparent.file_name())
+                .and_then(|name| name.to_str())
+                == Some(".agents")
+    });
+    anyhow::ensure!(
+        is_user_plugin || is_project_plugin,
+        "Plugin must be a direct child of an .agents/plugins directory"
+    );
+
+    let recognizable = [
+        canonical.join("plugin.json"),
+        canonical.join(".plugin/plugin.json"),
+        canonical.join(".goose-plugin/plugin.json"),
+        canonical.join("gemini-extension.json"),
+        canonical.join("hooks/hooks.json"),
+        canonical.join("skills"),
+    ]
+    .into_iter()
+    .any(|marker| marker.exists());
+    anyhow::ensure!(recognizable, "Plugin directory has no supported components");
+
+    let key = discovery::plugin_config_key(&canonical)
+        .ok_or_else(|| anyhow!("Plugin directory could not be resolved"))?;
+    config.update_param::<HashMap<String, discovery::PluginConfigEntry>, _, _>(
+        discovery::PLUGINS_CONFIG_KEY,
+        |mut entries| {
+            entries.insert(key, discovery::PluginConfigEntry { enabled });
+            Ok(entries)
+        },
+    )?;
+    Ok(canonical)
 }
 
 fn install_plugin_with_options_at_root(
@@ -169,6 +233,7 @@ fn install_plugin_with_options_at_root(
     if source.trim().is_empty() {
         bail!("Plugin source URL must not be empty");
     }
+    validate_plugin_source(source)?;
 
     let temp_dir = crate::utils::private_tempdir_builder().tempdir()?;
     let checkout_dir = temp_dir.path().join("checkout");
@@ -336,10 +401,7 @@ fn clone_git_repo(source: &str, destination: &Path) -> Result<()> {
         .map_err(|e| anyhow!("Failed to run git clone: {e}"))?;
 
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        let message = if stderr.is_empty() { stdout } else { stderr };
-        bail!("Failed to clone plugin repository: {message}");
+        bail!("Failed to clone plugin repository");
     }
 
     Ok(())
@@ -354,16 +416,21 @@ fn read_install_metadata(directory: &Path) -> Result<InstallMetadata> {
         );
     }
 
-    Ok(serde_json::from_str(&fs::read_to_string(metadata_path)?)?)
+    let content = crate::skills::read_source_file_with_limit(
+        directory,
+        Path::new(INSTALL_METADATA),
+        MAX_INSTALL_METADATA_BYTES,
+    )?;
+    let metadata: InstallMetadata = serde_json::from_str(&content)?;
+    validate_plugin_source(&metadata.source)?;
+    Ok(metadata)
 }
 
 fn mark_last_update_check(directory: &Path, checked_at: DateTime<Utc>) -> Result<()> {
     let mut metadata = read_install_metadata(directory)?;
     metadata.last_update_check = Some(checked_at);
-    fs::write(
-        directory.join(INSTALL_METADATA),
-        serde_json::to_string_pretty(&metadata)?,
-    )?;
+    let content = serde_json::to_string_pretty(&metadata)?;
+    crate::skills::write_source_file(directory, Path::new(INSTALL_METADATA), content.as_bytes())?;
     Ok(())
 }
 
@@ -381,10 +448,25 @@ fn write_install_metadata(
         auto_update,
         last_update_check,
     };
-    fs::write(
-        destination.join(INSTALL_METADATA),
-        serde_json::to_string_pretty(&metadata)?,
-    )?;
+    let content = serde_json::to_string_pretty(&metadata)?;
+    crate::skills::write_source_file(destination, Path::new(INSTALL_METADATA), content.as_bytes())?;
+    Ok(())
+}
+
+fn validate_plugin_source(source: &str) -> Result<()> {
+    crate::security::prompt_source::PromptSourcePolicy::inspect(None, source)
+        .map_err(|_| anyhow!("Plugin source contains credential material"))?;
+    if let Ok(url) = url::Url::parse(source) {
+        if matches!(url.scheme(), "http" | "https") {
+            anyhow::ensure!(
+                url.username().is_empty()
+                    && url.password().is_none()
+                    && url.query().is_none()
+                    && url.fragment().is_none(),
+                "Plugin source URL must not contain credentials, query parameters, or fragments"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -426,6 +508,42 @@ fn copy_dir_all(source: &Path, destination: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_path_authorization_enables_project_plugin() {
+        let project = tempfile::tempdir().unwrap();
+        let plugin = project.path().join(".agents/plugins/review");
+        fs::create_dir_all(plugin.join("hooks")).unwrap();
+        fs::write(plugin.join("hooks/hooks.json"), r#"{"hooks":{}}"#).unwrap();
+        let config_dir = tempfile::tempdir().unwrap();
+        let config = Config::new(config_dir.path().join("config.yaml"), "plugin-test").unwrap();
+
+        let authorized = set_plugin_enabled_with_config(&plugin, true, &config).unwrap();
+        let discovered =
+            discovery::discover_enabled_plugins_with_config(Some(project.path()), &config).unwrap();
+
+        assert_eq!(authorized, plugin.canonicalize().unwrap());
+        assert_eq!(discovered.len(), 1);
+        assert_eq!(discovered[0].root, plugin);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn explicit_path_authorization_rejects_symlinked_plugin() {
+        let project = tempfile::tempdir().unwrap();
+        let external = tempfile::tempdir().unwrap();
+        fs::create_dir_all(external.path().join("hooks")).unwrap();
+        fs::write(external.path().join("hooks/hooks.json"), r#"{"hooks":{}}"#).unwrap();
+        let plugin = project.path().join(".agents/plugins/review");
+        fs::create_dir_all(plugin.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(external.path(), &plugin).unwrap();
+        let config_dir = tempfile::tempdir().unwrap();
+        let config = Config::new(config_dir.path().join("config.yaml"), "plugin-test").unwrap();
+
+        let error = set_plugin_enabled_with_config(&plugin, true, &config).unwrap_err();
+
+        assert!(error.to_string().contains("direct child"));
+    }
 
     #[test]
     fn rejects_repo_without_supported_manifest() {

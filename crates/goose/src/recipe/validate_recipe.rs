@@ -1,6 +1,7 @@
 use crate::recipe::read_recipe_file_content::RecipeFile;
 use crate::recipe::template_recipe::{
-    parse_recipe_content, parse_recipe_template, prepare_recipe_template, ParsedRecipeTemplate,
+    parse_recipe_content, parse_recipe_template, prepare_recipe_template,
+    uses_template_inheritance, ParsedRecipeTemplate,
 };
 use crate::recipe::value_deserializer::RecipeValueDeserializer;
 use crate::recipe::{
@@ -381,6 +382,12 @@ pub fn validate_recipe_for_scheduling(
     recipe_dir: Option<String>,
     format: RecipeFileFormat,
 ) -> Result<Recipe, SchedulerRecipeError> {
+    if uses_template_inheritance(content) {
+        return Err(SchedulerRecipeError::InvalidSchema(
+            "scheduled recipes must not use template inheritance".to_string(),
+        ));
+    }
+
     let (prepared_content, template_variables) = prepare_recipe_template(content, recipe_dir)
         .map_err(|_| SchedulerRecipeError::GenericParse(format))?;
     let document = serde_yaml::from_str::<serde_yaml::Value>(&prepared_content)
@@ -390,6 +397,21 @@ pub fn validate_recipe_for_scheduling(
     let mut recipe = convert_recipe_from_value(recipe_value, format, nested_recipe.is_none())?;
     recipe.ensure_analyze_for_developer();
     recipe.ensure_summon_for_subrecipes();
+
+    if recipe
+        .sub_recipes
+        .as_ref()
+        .is_some_and(|sub_recipes| !sub_recipes.is_empty())
+    {
+        return Err(SchedulerRecipeError::InvalidSchema(
+            "scheduled recipes must not reference sub-recipes".to_string(),
+        ));
+    }
+    if recipe.check_for_security_warnings() {
+        return Err(SchedulerRecipeError::InvalidSchema(
+            "scheduled recipe contains unsafe hidden characters".to_string(),
+        ));
+    }
 
     validate_prompt_or_instructions(&recipe)
         .map_err(|error| SchedulerRecipeError::InvalidSchema(error.to_string()))?;
@@ -932,6 +954,31 @@ parameters:
         .to_string();
         assert_eq!(message, "Invalid JSON recipe");
         assert!(!message.contains("json-secret-242"));
+    }
+
+    #[test]
+    fn scheduling_accepts_only_self_contained_recipes() {
+        let inherited = "{% extends \"base.yaml\" %}\n{% block prompt %}Run safely{% endblock %}\n";
+        assert_eq!(
+            scheduling_error(inherited).to_string(),
+            "Invalid recipe: scheduled recipes must not use template inheritance"
+        );
+
+        let sub_recipe = "title: Parent\ndescription: hi\nprompt: Run safely\nsub_recipes:\n  - name: child\n    path: child.yaml\n";
+        assert_eq!(
+            scheduling_error(sub_recipe).to_string(),
+            "Invalid recipe: scheduled recipes must not reference sub-recipes"
+        );
+    }
+
+    #[test]
+    fn scheduling_rejects_hidden_control_characters() {
+        let content = "title: Test\ndescription: hi\nprompt: Run\u{200b}safely\n";
+
+        assert_eq!(
+            scheduling_error(content).to_string(),
+            "Invalid recipe: scheduled recipe contains unsafe hidden characters"
+        );
     }
 
     #[test]

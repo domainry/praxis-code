@@ -961,7 +961,7 @@ async fn enable_session_extensions(
     session: &Session,
     calculator: &Arc<CalculatorExtension>,
 ) -> Result<()> {
-    let mut extensions = EnabledExtensionsState::from_extension_data(&session.extension_data)
+    let mut extensions = EnabledExtensionsState::from_extension_data(&session.extension_data)?
         .map(|state| state.extensions)
         .unwrap_or_else(default_extensions);
     for recipe_extension in session

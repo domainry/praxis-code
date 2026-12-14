@@ -1,59 +1,27 @@
 use anyhow::{bail, Context, Result};
 use goose::agents::{StateMachineServices, StateMachineServicesConfig};
 use goose::scheduler::{
-    get_default_scheduled_recipes_dir, get_default_scheduler_storage_path, ScheduledJob, Scheduler,
+    get_default_scheduler_storage_path, normalize_cron_expression, ScheduledJob, Scheduler,
     SchedulerError,
 };
 use goose::session::SessionManager;
-use std::path::Path;
 use std::sync::Arc;
 
 fn validate_cron_expression(cron: &str) -> Result<()> {
-    // Basic validation and helpful suggestions
-    if cron.trim().is_empty() {
-        bail!("Cron expression cannot be empty");
-    }
-
-    // Check for common mistakes and provide helpful suggestions
+    normalize_cron_expression(cron).map_err(|error| anyhow::anyhow!(error.to_string()))?;
     let parts: Vec<&str> = cron.split_whitespace().collect();
 
     match parts.len() {
         5 => {
-            // Standard 5-field cron (minute hour day month weekday)
             println!("✅ Using standard 5-field cron format: {}", cron);
         }
         6 => {
-            // 6-field cron with seconds (second minute hour day month weekday)
             println!("✅ Using 6-field cron format with seconds: {}", cron);
         }
         1 if cron.starts_with('@') => {
-            // Shorthand expressions like @hourly, @daily, etc.
-            let valid_shorthands = [
-                "@yearly",
-                "@annually",
-                "@monthly",
-                "@weekly",
-                "@daily",
-                "@midnight",
-                "@hourly",
-            ];
-            if valid_shorthands.contains(&cron) {
-                println!("✅ Using cron shorthand: {}", cron);
-            } else {
-                println!(
-                    "⚠️  Unknown cron shorthand '{}'. Valid options: {}",
-                    cron,
-                    valid_shorthands.join(", ")
-                );
-            }
+            println!("✅ Using cron shorthand: {}", cron);
         }
-        _ => {
-            println!("⚠️  Unusual cron format detected: '{}'", cron);
-            println!("   Common formats:");
-            println!("   - 5 fields: '0 * * * *' (minute hour day month weekday)");
-            println!("   - 6 fields: '0 0 * * * *' (second minute hour day month weekday)");
-            println!("   - Shorthand: '@hourly', '@daily', '@weekly', '@monthly'");
-        }
+        _ => unreachable!("normalization accepts only current cron formats"),
     }
 
     // Provide examples for common scheduling needs
@@ -72,11 +40,6 @@ pub async fn handle_schedule_add(
     recipe_source_arg: String, // This is expected to be a file path by the Scheduler
     params: Vec<(String, String)>,
 ) -> Result<()> {
-    println!(
-        "[CLI Debug] Scheduling job ID: {}, Cron: {}, Recipe Source Path: {}",
-        schedule_id, cron, recipe_source_arg
-    );
-
     validate_cron_expression(&cron)?;
 
     // The Scheduler's add_scheduled_job will handle copying the recipe from recipe_source_arg
@@ -91,7 +54,8 @@ pub async fn handle_schedule_add(
         current_session_id: None,
         process_start_time: None,
         parameters: params,
-        recipe_base_dir: None,
+        origin_key: None,
+        recipe_sha256: String::new(),
     };
 
     let scheduler_storage_path =
@@ -101,23 +65,9 @@ pub async fn handle_schedule_add(
         .await
         .context("Failed to initialize scheduler")?;
 
-    match scheduler.add_scheduled_job(job, true).await {
+    match scheduler.add_scheduled_job(job).await {
         Ok(_) => {
-            // The scheduler has copied the recipe to its internal directory.
-            // We can reconstruct the likely path for display if needed, or adjust success message.
-            let scheduled_recipes_dir = get_default_scheduled_recipes_dir()
-                .unwrap_or_else(|_| Path::new("./.goose_scheduled_recipes").to_path_buf()); // Fallback for display
-            let extension = Path::new(&recipe_source_arg)
-                .extension()
-                .and_then(|ext| ext.to_str())
-                .unwrap_or("yaml");
-            let final_recipe_path =
-                scheduled_recipes_dir.join(format!("{}.{}", schedule_id, extension));
-
-            println!(
-                "Scheduled job '{}' added. Recipe expected at {:?}",
-                schedule_id, final_recipe_path
-            );
+            println!("Scheduled job added.");
             Ok(())
         }
         Err(e) => {
@@ -184,10 +134,10 @@ pub async fn handle_schedule_remove(schedule_id: String) -> Result<()> {
         .await
         .context("Failed to initialize scheduler")?;
 
-    match scheduler.remove_scheduled_job(&schedule_id, false).await {
+    match scheduler.remove_scheduled_job(&schedule_id).await {
         Ok(_) => {
             println!(
-                "Scheduled job '{}' removed. Associated recipe was kept.",
+                "Scheduled job '{}' and its private recipe snapshot were removed.",
                 schedule_id
             );
             Ok(())
@@ -248,7 +198,7 @@ pub async fn handle_schedule_run_now(schedule_id: String) -> Result<()> {
     let scheduler = Scheduler::new(scheduler_storage_path, session_manager.clone())
         .await
         .context("Failed to initialize scheduler")?;
-    let mut config = StateMachineServicesConfig::cli();
+    let mut config = StateMachineServicesConfig::cli()?;
     config.disable_session_naming = true;
     config.scheduler_service = Some(scheduler.clone());
     let _services = StateMachineServices::with_config(config);
@@ -267,22 +217,6 @@ pub async fn handle_schedule_run_now(schedule_id: String) -> Result<()> {
             _ => bail!("Failed to run schedule '{}' now: {:?}", schedule_id, e),
         },
     }
-    Ok(())
-}
-
-pub async fn handle_schedule_services_status() -> Result<()> {
-    println!("Service management has been removed as Temporal scheduler is no longer supported.");
-    println!(
-        "The built-in scheduler runs within the goose process and requires no external services."
-    );
-    Ok(())
-}
-
-pub async fn handle_schedule_services_stop() -> Result<()> {
-    println!("Service management has been removed as Temporal scheduler is no longer supported.");
-    println!(
-        "The built-in scheduler runs within the goose process and requires no external services."
-    );
     Ok(())
 }
 

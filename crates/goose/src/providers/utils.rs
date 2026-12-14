@@ -1,3 +1,4 @@
+#[cfg(unix)]
 use crate::config::paths::Paths;
 use anyhow::{anyhow, Context, Result};
 use fs_err::File;
@@ -270,26 +271,28 @@ struct LogDir {
 #[cfg(not(unix))]
 impl LogDir {
     fn open() -> Result<Self> {
-        let path = Paths::in_state_dir("logs");
-        fs_err::create_dir_all(&path)?;
-        Ok(Self { path })
+        anyhow::bail!("Full LLM request logging is unavailable on this platform")
     }
 
-    fn create_new(&self, name: &str) -> std::io::Result<std::fs::File> {
-        std::fs::File::options()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(self.path.join(name))
+    fn create_new(&self, _name: &str) -> std::io::Result<std::fs::File> {
+        Err(unsupported_request_log_error())
     }
 
-    fn rename(&self, from: &str, to: &str) -> std::io::Result<()> {
-        std::fs::rename(self.path.join(from), self.path.join(to))
+    fn rename(&self, _from: &str, _to: &str) -> std::io::Result<()> {
+        Err(unsupported_request_log_error())
     }
 
-    fn remove(&self, name: &str) -> std::io::Result<()> {
-        std::fs::remove_file(self.path.join(name))
+    fn remove(&self, _name: &str) -> std::io::Result<()> {
+        Err(unsupported_request_log_error())
     }
+}
+
+#[cfg(not(unix))]
+fn unsupported_request_log_error() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        "Full LLM request logging is unavailable on this platform",
+    )
 }
 
 struct FileLogHandle {

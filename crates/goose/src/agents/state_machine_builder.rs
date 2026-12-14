@@ -71,18 +71,19 @@ pub(crate) struct StateMachineConfig<'a> {
 pub(crate) fn context_relevance_provider(
     config: &Config,
     provider: &dyn Provider,
-) -> Option<Arc<dyn DecisionProvider>> {
-    if provider.manages_own_context()
-        || !config
-            .get_param::<bool>("GOOSE_CONTEXT_RELEVANCE_SHADOW")
-            .unwrap_or(false)
-    {
-        return None;
+) -> anyhow::Result<Option<Arc<dyn DecisionProvider>>> {
+    if provider.manages_own_context() {
+        return Ok(None);
     }
-    Some(typesafe_provider(config).unwrap_or_else(|error| {
-        tracing::error!("context relevance shadow is enabled but TypeSafe setup failed: {error}");
-        Arc::new(UnavailableDecisions(error.to_string()))
-    }))
+    if !config.get_param_or("GOOSE_CONTEXT_RELEVANCE_SHADOW", false)? {
+        return Ok(None);
+    }
+    Ok(Some(typesafe_provider(config).unwrap_or_else(|_| {
+        tracing::error!("context relevance shadow is enabled but TypeSafe setup failed");
+        Arc::new(UnavailableDecisions(
+            "Context relevance provider is unavailable".to_string(),
+        ))
+    })))
 }
 
 fn typesafe_provider(config: &Config) -> anyhow::Result<Arc<dyn DecisionProvider>> {
@@ -129,6 +130,10 @@ pub(crate) fn build_state_machine(
         cancel,
         context_relevance,
     } = config;
+    let max_concurrent_subagents = Config::global()
+        .get_optional_param::<NonZeroUsize>("GOOSE_MAX_CONCURRENT_SUBAGENTS")?
+        .unwrap_or(NonZeroUsize::new(5).expect("five is non-zero"));
+    let slash_commands_enabled = crate::agents::execute_commands::slash_commands_enabled()?;
     let manages_own_context = provider.manages_own_context();
     let deferral = Arc::new(ToolDeferral::new(defer_tools, always_load_tools));
 
@@ -204,11 +209,8 @@ pub(crate) fn build_state_machine(
         )),
         Arc::new(UnhandledToolCallsOperation::new()),
         Arc::new(
-            SubagentOperation::new(Arc::new(subagent_runner)).with_max_concurrency(
-                Config::global()
-                    .get_param::<NonZeroUsize>("GOOSE_MAX_CONCURRENT_SUBAGENTS")
-                    .unwrap_or(NonZeroUsize::new(5).unwrap()),
-            ),
+            SubagentOperation::new(Arc::new(subagent_runner))
+                .with_max_concurrency(max_concurrent_subagents),
         ),
         Arc::new(SteerOperation::new(steer_queue)),
         Arc::new(ToolPairCompactionOperation::new(
@@ -240,7 +242,7 @@ pub(crate) fn build_state_machine(
             .with_request_preparer(Arc::new(request_preparer)),
     );
     let mut steps = Vec::new();
-    if crate::agents::execute_commands::slash_commands_enabled() {
+    if slash_commands_enabled {
         let mut command_operations: Vec<_> = operations
             .iter()
             .filter(|operation| !Arc::ptr_eq(operation, &skills))

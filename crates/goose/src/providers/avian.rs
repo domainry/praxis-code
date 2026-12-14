@@ -44,9 +44,7 @@ impl ProviderDef for AvianProvider {
         Box::pin(async move {
             let config = crate::config::Config::global();
             let api_key: String = config.get_secret("AVIAN_API_KEY")?;
-            let host: String = config
-                .get_param("AVIAN_HOST")
-                .unwrap_or_else(|_| AVIAN_API_HOST.to_string());
+            let host: String = config.get_param_or("AVIAN_HOST", AVIAN_API_HOST.to_string())?;
 
             let api_client =
                 ApiClient::new_with_tls(host, AuthMethod::BearerToken(api_key), tls_config)?

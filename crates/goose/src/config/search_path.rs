@@ -13,9 +13,9 @@ pub struct SearchPaths {
 }
 
 impl SearchPaths {
-    pub fn builder() -> Self {
+    pub fn builder() -> Result<Self> {
         let mut paths = Config::global()
-            .get_goose_search_paths()
+            .get_optional_param::<Vec<String>>("GOOSE_SEARCH_PATHS")?
             .unwrap_or_default();
 
         paths.push("~/.local/bin".into());
@@ -30,12 +30,12 @@ impl SearchPaths {
             paths.push("/opt/local/bin".into());
         }
 
-        Self {
+        Ok(Self {
             paths: paths
                 .into_iter()
                 .map(|s| PathBuf::from(&*shellexpand::tilde(&s)))
                 .collect(),
-        }
+        })
     }
 
     pub fn with_npm(mut self) -> Self {
@@ -49,9 +49,9 @@ impl SearchPaths {
         self
     }
 
-    pub fn path(self) -> Result<OsString> {
+    pub fn path(&self) -> Result<OsString> {
         env::join_paths(
-            self.paths.into_iter().chain(
+            self.paths.iter().cloned().chain(
                 env::var_os("PATH")
                     .as_ref()
                     .map(env::split_paths)
@@ -62,7 +62,7 @@ impl SearchPaths {
         .map_err(Into::into)
     }
 
-    pub fn resolve<N>(self, name: N) -> Result<PathBuf>
+    pub fn resolve<N>(&self, name: N) -> Result<PathBuf>
     where
         N: AsRef<OsStr>,
     {
@@ -83,7 +83,7 @@ mod tests {
 
     #[test]
     fn test_path_preserves_existing_path() {
-        let search_paths = SearchPaths::builder();
+        let search_paths = SearchPaths::builder().unwrap();
         let combined_path = search_paths.path().unwrap();
 
         if let Some(existing_path) = env::var_os("PATH") {
@@ -96,7 +96,7 @@ mod tests {
 
     #[test]
     fn test_resolve_nonexistent_executable() {
-        let search_paths = SearchPaths::builder();
+        let search_paths = SearchPaths::builder().unwrap();
 
         let result = search_paths.resolve("nonexistent_executable_12345_abcdef");
 
@@ -108,7 +108,7 @@ mod tests {
 
     #[test]
     fn test_resolve_common_executable() {
-        let search_paths = SearchPaths::builder();
+        let search_paths = SearchPaths::builder().unwrap();
 
         #[cfg(unix)]
         let test_executable = "sh";

@@ -33,8 +33,7 @@ impl AcpConnection {
             req.provider.clone(),
         ))
         .map_err(|_| {
-            agent_client_protocol::Error::invalid_params()
-                .data(format!("Unknown provider: {}", req.provider))
+            agent_client_protocol::Error::invalid_params().data("Dictation provider is invalid")
         })?;
 
         let audio_bytes = BASE64.decode(&req.audio).map_err(|_| {
@@ -53,9 +52,9 @@ impl AcpConnection {
             "audio/mpeg" | "audio/mpga" => "mp3",
             "audio/m4a" => "m4a",
             "audio/wav" | "audio/x-wav" => "wav",
-            other => {
+            _ => {
                 return Err(agent_client_protocol::Error::invalid_params()
-                    .data(format!("Unsupported format: {other}")));
+                    .data("Audio format is not supported"));
             }
         };
 
@@ -76,6 +75,7 @@ impl AcpConnection {
             remote => {
                 let (model_param, default_model) = dictation_transcribe_params(remote);
                 let model = dictation_selected_model(config, remote)
+                    .internal_err()?
                     .unwrap_or_else(|| default_model.to_string());
                 transcribe_with_provider(
                     remote,
@@ -104,17 +104,20 @@ impl AcpConnection {
             let provider = def.provider;
             let host = if let Some(host_key) = def.host_key {
                 config
-                    .get(host_key, false)
-                    .ok()
-                    .and_then(|v| v.as_str().map(|s| s.to_string()))
+                    .get_optional_param::<String>(host_key)
+                    .internal_err()?
             } else {
                 None
             };
 
             let provider_key = serde_json::to_value(provider)
-                .ok()
-                .and_then(|v| v.as_str().map(|s| s.to_string()))
-                .unwrap_or_else(|| format!("{:?}", provider).to_lowercase());
+                .internal_err()?
+                .as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| {
+                    agent_client_protocol::Error::internal_error()
+                        .data("Dictation provider identifier is invalid")
+                })?;
             providers.insert(
                 provider_key,
                 DictationProviderStatusEntry {
@@ -129,8 +132,8 @@ impl AcpConnection {
                         None
                     },
                     model_config_key: dictation_model_config_key(provider),
-                    default_model: dictation_default_model(provider),
-                    selected_model: dictation_selected_model(config, provider),
+                    default_model: dictation_default_model(config, provider).internal_err()?,
+                    selected_model: dictation_selected_model(config, provider).internal_err()?,
                     available_models: dictation_available_models(provider),
                 },
             );
@@ -208,11 +211,16 @@ impl AcpConnection {
                                     .is_some_and(|model| model.is_downloaded())
                             });
                         if already_selected.is_none() {
-                            if let Err(e) = config.set_param(
-                                whisper::LOCAL_WHISPER_MODEL_CONFIG_KEY,
-                                model_id_for_config.clone(),
-                            ) {
-                                error!("Failed to save LOCAL_WHISPER_MODEL after download: {}", e);
+                            if config
+                                .set_param(
+                                    whisper::LOCAL_WHISPER_MODEL_CONFIG_KEY,
+                                    model_id_for_config.clone(),
+                                )
+                                .is_err()
+                            {
+                                error!(
+                                    "Failed to save local speech model selection after download"
+                                );
                             }
                         }
                     })),
@@ -328,44 +336,55 @@ fn dictation_transcribe_params(provider: DictationProvider) -> (&'static str, &'
     }
 }
 
-fn dictation_default_model(provider: DictationProvider) -> Option<String> {
-    match provider {
+fn dictation_default_model(
+    config: &Config,
+    provider: DictationProvider,
+) -> anyhow::Result<Option<String>> {
+    Ok(match provider {
         DictationProvider::OpenAI => Some(OPENAI_TRANSCRIPTION_MODEL.to_string()),
         DictationProvider::Groq => Some(GROQ_TRANSCRIPTION_MODEL.to_string()),
         DictationProvider::ElevenLabs => Some(ELEVENLABS_TRANSCRIPTION_MODEL.to_string()),
-        DictationProvider::ModelNative => crate::config::Config::global()
-            .get_param::<String>("GOOSE_MODEL")
-            .ok(),
+        DictationProvider::ModelNative => crate::config::providers::get_active_model(config)?,
         #[cfg(feature = "local-inference")]
         DictationProvider::Local => Some(whisper::recommend_model().to_string()),
-    }
+    })
 }
 
-fn dictation_selected_model(config: &Config, provider: DictationProvider) -> Option<String> {
+fn dictation_selected_model(
+    config: &Config,
+    provider: DictationProvider,
+) -> anyhow::Result<Option<String>> {
     if provider == DictationProvider::ModelNative {
-        return crate::config::Config::global()
-            .get_param::<String>("GOOSE_MODEL")
-            .ok();
+        return Ok(crate::config::providers::get_active_model(config)?);
     }
 
     #[cfg(feature = "local-inference")]
     if provider == DictationProvider::Local {
-        return config
-            .get(whisper::LOCAL_WHISPER_MODEL_CONFIG_KEY, false)
-            .ok()
-            .and_then(|value| value.as_str().map(str::to_owned))
-            .filter(|model_id| whisper::get_model(model_id).is_some())
-            .or_else(|| dictation_default_model(provider));
+        if let Some(model_id) =
+            config.get_optional_param::<String>(whisper::LOCAL_WHISPER_MODEL_CONFIG_KEY)?
+        {
+            if whisper::get_model(&model_id).is_none() {
+                anyhow::bail!("Configured local speech model is invalid");
+            }
+            return Ok(Some(model_id));
+        }
+        return dictation_default_model(config, provider);
     }
 
-    dictation_model_config_key(provider)
-        .and_then(|key| {
-            config
-                .get(&key, false)
-                .ok()
-                .and_then(|value| value.as_str().map(str::to_owned))
-        })
-        .or_else(|| dictation_default_model(provider))
+    let selected = match dictation_model_config_key(provider) {
+        Some(key) => config.get_optional_param::<String>(&key)?,
+        None => None,
+    };
+    if selected
+        .as_ref()
+        .is_some_and(|model| model.trim().is_empty())
+    {
+        anyhow::bail!("Configured dictation model must not be blank");
+    }
+    match selected {
+        Some(model) => Ok(Some(model)),
+        None => dictation_default_model(config, provider),
+    }
 }
 
 fn dictation_available_models(provider: DictationProvider) -> Vec<DictationModelOption> {

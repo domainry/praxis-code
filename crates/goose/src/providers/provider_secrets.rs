@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
@@ -9,6 +9,7 @@ use crate::config::paths::Paths;
 use crate::config::{Config, ConfigError};
 use crate::providers::base::{ProviderMetadata, ProviderType};
 use crate::providers::huggingface_auth;
+use crate::providers::private_file::read_private_credential_file;
 
 pub const SECRET_STORE_ID_PREFIX: &str = "secret_store:";
 pub const PROVIDER_CACHE_ID_PREFIX: &str = "provider_cache:";
@@ -108,12 +109,6 @@ struct ProviderCacheSecretDefinition {
 
 const PROVIDER_CACHE_SECRET_DEFINITIONS: &[ProviderCacheSecretDefinition] = &[
     ProviderCacheSecretDefinition {
-        provider: "gemini_oauth",
-        name: "OAuth token",
-        path: "gemini_oauth/tokens.json",
-        is_directory: false,
-    },
-    ProviderCacheSecretDefinition {
         provider: "chatgpt_codex",
         name: "OAuth token",
         path: "chatgpt_codex/tokens.json",
@@ -179,81 +174,110 @@ fn provider_cache_providers_sharing_cache(provider: &str) -> Vec<&'static str> {
         .collect()
 }
 
-fn read_json_file(path: &Path) -> Option<Value> {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|contents| serde_json::from_str(&contents).ok())
+const MAX_PROVIDER_CACHE_ENTRIES: usize = 128;
+const MAX_PROVIDER_CACHE_DEPTH: usize = 4;
+
+#[derive(Default)]
+struct ProviderCacheInspection {
+    exists: bool,
+    expiries: Vec<DateTime<Utc>>,
 }
 
-fn collect_json_expiries(path: &Path, is_directory: bool) -> Vec<DateTime<Utc>> {
+fn provider_cache_inspection_error() -> ConfigError {
+    ConfigError::DeserializeError("Provider credential cache is invalid".to_string())
+}
+
+fn read_json_file(path: &Path) -> Result<Option<Value>, ConfigError> {
+    let contents = match read_private_credential_file(path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(provider_cache_inspection_error()),
+    };
+    serde_json::from_str(&contents)
+        .map(Some)
+        .map_err(|_| provider_cache_inspection_error())
+}
+
+fn inspect_provider_cache(
+    path: &Path,
+    is_directory: bool,
+) -> Result<ProviderCacheInspection, ConfigError> {
     if !is_directory {
-        return read_json_file(path)
-            .and_then(|value| find_expires_at(&value))
-            .into_iter()
-            .collect();
+        let Some(value) = read_json_file(path)? else {
+            return Ok(ProviderCacheInspection::default());
+        };
+        return Ok(ProviderCacheInspection {
+            exists: true,
+            expiries: find_expires_at(&value).into_iter().collect(),
+        });
     }
 
-    let mut expiries = Vec::new();
-    let mut stack = vec![path.to_path_buf()];
+    let root_metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ProviderCacheInspection::default())
+        }
+        Err(_) => return Err(provider_cache_inspection_error()),
+    };
+    if root_metadata.file_type().is_symlink() || !root_metadata.is_dir() {
+        return Err(provider_cache_inspection_error());
+    }
 
-    while let Some(current) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(current) else {
-            continue;
-        };
+    let mut inspection = ProviderCacheInspection::default();
+    let mut stack: Vec<(PathBuf, usize)> = vec![(path.to_path_buf(), 0)];
+    let mut entry_count = 0;
 
-        for entry in entries.flatten() {
+    while let Some((current, depth)) = stack.pop() {
+        let entries = std::fs::read_dir(current).map_err(|_| provider_cache_inspection_error())?;
+
+        for entry in entries {
+            let entry = entry.map_err(|_| provider_cache_inspection_error())?;
+            entry_count += 1;
+            if entry_count > MAX_PROVIDER_CACHE_ENTRIES {
+                return Err(provider_cache_inspection_error());
+            }
             let path = entry.path();
-            if path.is_dir() {
-                stack.push(path);
+            let file_type = entry
+                .file_type()
+                .map_err(|_| provider_cache_inspection_error())?;
+            if file_type.is_symlink() {
+                return Err(provider_cache_inspection_error());
+            }
+            if file_type.is_dir() {
+                if depth >= MAX_PROVIDER_CACHE_DEPTH {
+                    return Err(provider_cache_inspection_error());
+                }
+                stack.push((path, depth + 1));
                 continue;
             }
-            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
-                continue;
-            }
-            if let Some(expires_at) =
-                read_json_file(&path).and_then(|value| find_expires_at(&value))
+            if !file_type.is_file()
+                || path.extension().and_then(|extension| extension.to_str()) != Some("json")
             {
-                expiries.push(expires_at);
+                continue;
+            }
+            let value = read_json_file(&path)?.ok_or_else(provider_cache_inspection_error)?;
+            inspection.exists = true;
+            if let Some(expires_at) = find_expires_at(&value) {
+                inspection.expiries.push(expires_at);
             }
         }
     }
 
-    expiries
-}
-
-fn provider_cache_exists(path: &Path, is_directory: bool) -> bool {
-    if !is_directory {
-        return path.is_file();
-    }
-
-    let Ok(entries) = std::fs::read_dir(path) else {
-        return false;
-    };
-
-    entries.flatten().any(|entry| {
-        let path = entry.path();
-        path.is_file() || provider_cache_exists(&path, true)
-    })
-}
-
-fn provider_cache_expiry(definition: ProviderCacheSecretDefinition) -> Option<DateTime<Utc>> {
-    let path = Paths::in_config_dir(definition.path);
-    collect_json_expiries(&path, definition.is_directory)
-        .into_iter()
-        .min()
+    Ok(inspection)
 }
 
 fn build_provider_cache_secret(
     definition: ProviderCacheSecretDefinition,
     display_names: &HashMap<String, String>,
-) -> Option<ProviderSecret> {
+) -> Result<Option<ProviderSecret>, ConfigError> {
     let path = Paths::in_config_dir(definition.path);
-    if !provider_cache_exists(&path, definition.is_directory) {
-        return None;
+    let inspection = inspect_provider_cache(&path, definition.is_directory)?;
+    if !inspection.exists {
+        return Ok(None);
     }
 
-    let expires_at = provider_cache_expiry(definition);
-    Some(ProviderSecret {
+    let expires_at = inspection.expiries.into_iter().min();
+    Ok(Some(ProviderSecret {
         id: format!("{}{}", PROVIDER_CACHE_ID_PREFIX, definition.provider),
         provider: definition.provider.to_string(),
         provider_display_name: display_names
@@ -269,7 +293,7 @@ fn build_provider_cache_secret(
         can_delete: true,
         can_configure: false,
         configure_provider: None,
-    })
+    }))
 }
 
 fn build_huggingface_oauth_secret(
@@ -345,15 +369,11 @@ fn is_known_provider_secret(
 }
 
 fn unconfigure_provider(config: &Config, provider_name: &str) -> Result<(), ConfigError> {
-    if let Some(mut entry) = crate::config::get_provider_entry(config, provider_name) {
+    if let Some(mut entry) = crate::config::get_provider_entry(config, provider_name)? {
         entry.configured = false;
-        crate::config::set_provider_entry(config, provider_name, &entry)?;
-    }
-
-    let configured_marker = format!("{}_configured", provider_name);
-    match config.delete(&configured_marker) {
-        Ok(()) | Err(ConfigError::NotFound(_)) => Ok(()),
-        Err(e) => Err(e),
+        crate::config::set_provider_entry(config, provider_name, &entry)
+    } else {
+        Ok(())
     }
 }
 
@@ -395,14 +415,17 @@ pub async fn list_provider_secrets() -> Result<Vec<ProviderSecret>, ConfigError>
     let mut secrets = build_secret_store_secrets(&stored_secrets, &providers);
 
     for definition in provider_cache_definitions_for_display() {
-        if let Some(secret) = build_provider_cache_secret(definition, &display_names) {
+        if let Some(secret) = build_provider_cache_secret(definition, &display_names)? {
             if !secrets.iter().any(|existing| existing.id == secret.id) {
                 secrets.push(secret);
             }
         }
     }
 
-    let huggingface_secret = build_huggingface_oauth_secret(huggingface_auth::load_oauth_token());
+    let huggingface_secret =
+        build_huggingface_oauth_secret(huggingface_auth::load_oauth_token().map_err(|_| {
+            ConfigError::DeserializeError("Hugging Face OAuth token cache is invalid".to_string())
+        })?);
     if let Some(existing) = secrets
         .iter_mut()
         .find(|existing| existing.id == huggingface_secret.id)
@@ -432,7 +455,7 @@ pub async fn delete_provider_secret(id: &str) -> Result<(), DeleteProviderSecret
 
         config.delete_secret(key)?;
         if should_unconfigure_after_secret_delete(provider, key, || {
-            huggingface_auth::has_configured_token().unwrap_or(false)
+            huggingface_auth::has_configured_token().unwrap_or(true)
         }) {
             unconfigure_provider(config, provider)?;
         }
@@ -464,6 +487,7 @@ mod tests {
     use super::*;
     use crate::config::ProviderEntry;
     use crate::providers::base::ConfigKey;
+    use crate::providers::private_file::write_private_file;
     use serde_json::json;
 
     fn new_test_config() -> Config {
@@ -608,6 +632,47 @@ mod tests {
     }
 
     #[test]
+    fn provider_cache_inspection_requires_private_valid_json() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("token.json");
+        let expires_at = Utc::now() + chrono::Duration::hours(1);
+        write_private_file(
+            &path,
+            &serde_json::to_string(&json!({
+                "token": {
+                    "access_token": "secret",
+                    "expires_at": expires_at.to_rfc3339(),
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let inspection = inspect_provider_cache(&path, false).unwrap();
+
+        assert!(inspection.exists);
+        assert_eq!(inspection.expiries.len(), 1);
+
+        write_private_file(&path, "not-json").unwrap();
+        assert!(inspect_provider_cache(&path, false).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn provider_cache_directory_rejects_symlink_entries() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("target.json");
+        let cache = directory.path().join("cache");
+        std::fs::create_dir(&cache).unwrap();
+        write_private_file(&target, "{}").unwrap();
+        symlink(&target, cache.join("token.json")).unwrap();
+
+        assert!(inspect_provider_cache(&cache, true).is_err());
+    }
+
+    #[test]
     fn unconfigure_provider_clears_structured_entry() {
         let config = new_test_config();
         crate::config::set_provider_entry(
@@ -623,20 +688,12 @@ mod tests {
 
         unconfigure_provider(&config, "huggingface").unwrap();
 
-        let entry = crate::config::get_provider_entry(&config, "huggingface").unwrap();
+        let entry = crate::config::get_provider_entry(&config, "huggingface")
+            .unwrap()
+            .unwrap();
         assert!(entry.enabled);
         assert_eq!(entry.model, "Qwen/Qwen3-Coder-480B-A35B-Instruct");
         assert!(!entry.configured);
-    }
-
-    #[test]
-    fn unconfigure_provider_deletes_legacy_configured_marker() {
-        let config = new_test_config();
-        config.set_param("huggingface_configured", true).unwrap();
-
-        unconfigure_provider(&config, "huggingface").unwrap();
-
-        assert!(config.get_param::<bool>("huggingface_configured").is_err());
     }
 
     #[test]

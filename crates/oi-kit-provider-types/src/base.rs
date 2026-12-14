@@ -750,7 +750,7 @@ pub trait Provider: MaybeSend + MaybeSync {
 
     /// Forward a thinking-effort selection to the provider. Returns `Ok(true)`
     /// when the provider applied the value itself (no provider recreation
-    /// needed); `Ok(false)` when the caller should use the legacy path.
+    /// needed); `Ok(false)` when the caller should recreate the provider.
     async fn set_thinking_effort(
         &self,
         _session_id: &str,

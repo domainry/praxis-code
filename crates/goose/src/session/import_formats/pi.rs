@@ -20,14 +20,13 @@ use crate::utils::sanitize_unicode_tags;
 use oi_kit_providers::conversation::token_usage::Usage;
 
 pub fn convert(content: &str) -> Result<String> {
-    let mut lines = content.lines().filter(|l| !l.trim().is_empty());
-
-    let header: Value = match lines.next() {
-        Some(l) => serde_json::from_str(l)
-            .map_err(|e| anyhow!("Pi import: header is not valid JSON: {e}"))?,
-        None => return Err(anyhow!("Pi import: empty file")),
-    };
-    if header.get("type").and_then(|v| v.as_str()) != Some("session") {
+    let mut lines = super::parse_json_lines(content)?.into_iter();
+    let header = lines
+        .next()
+        .ok_or_else(|| anyhow!("Pi import is missing the session header"))?;
+    if header.get("type").and_then(Value::as_str) != Some("session")
+        || header.get("version").and_then(Value::as_u64) != Some(3)
+    {
         return Err(anyhow!("Pi import: missing session header"));
     }
 
@@ -38,8 +37,9 @@ pub fn convert(content: &str) -> Result<String> {
         .to_string();
     let session_id = header
         .get("id")
-        .and_then(|v| v.as_str())
-        .unwrap_or("imported")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| anyhow!("Pi import is missing a session identifier"))?
         .to_string();
     let header_ts = header
         .get("timestamp")
@@ -57,9 +57,13 @@ pub fn convert(content: &str) -> Result<String> {
     let mut last_ts: Option<DateTime<Utc>> = header_ts;
     let mut first_user_text: Option<String> = None;
 
-    let entries: Vec<Value> = lines
-        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-        .collect();
+    let entries: Vec<Value> = lines.collect();
+    if entries
+        .iter()
+        .any(|entry| entry.get("type").and_then(Value::as_str).is_none())
+    {
+        return Err(anyhow!("Pi import contains an untyped record"));
+    }
 
     // Pi entries form a tree, but in practice the file is written in
     // chronological order and the linear view is what users expect on import.

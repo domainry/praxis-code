@@ -2,7 +2,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 
 use super::api_client::{ApiClient, AuthMethod, AuthProvider};
-use super::azureauth::{AuthError, AzureAuth};
+use super::azureauth::{AuthError, AzureAuth, DefaultCredentialPolicy};
 use super::base::{ConfigKey, ProviderDef, ProviderMetadata};
 use super::openai_compatible::OpenAiCompatibleProvider;
 use futures::future::BoxFuture;
@@ -92,8 +92,7 @@ impl ProviderDef for AzureProvider {
             let endpoint: String = config.get_param("AZURE_OPENAI_ENDPOINT")?;
             let deployment_name: String = config.get_param("AZURE_OPENAI_DEPLOYMENT_NAME")?;
             let api_version: Option<String> = config
-                .get_param("AZURE_OPENAI_API_VERSION")
-                .ok()
+                .get_optional_param("AZURE_OPENAI_API_VERSION")?
                 .or_else(|| {
                     if is_v1_endpoint(&endpoint) {
                         None
@@ -103,17 +102,24 @@ impl ProviderDef for AzureProvider {
                 });
 
             let api_key = config
-                .get_secret("AZURE_OPENAI_API_KEY")
-                .ok()
+                .get_optional_secret("AZURE_OPENAI_API_KEY")?
                 .filter(|key: &String| !key.is_empty());
             let ad_token = config
-                .get_secret("AZURE_OPENAI_AD_TOKEN")
-                .ok()
+                .get_optional_secret("AZURE_OPENAI_AD_TOKEN")?
                 .filter(|token: &String| !token.is_empty());
-            let auth = AzureAuth::new(api_key, ad_token).map_err(|e| match e {
-                AuthError::Credentials(msg) => anyhow::anyhow!("Credentials error: {}", msg),
-                AuthError::TokenExchange(msg) => anyhow::anyhow!("Token exchange error: {}", msg),
-            })?;
+            let default_credential_policy = if config.has_runtime_overrides() {
+                DefaultCredentialPolicy::RequireExplicitCredential
+            } else {
+                DefaultCredentialPolicy::AllowAzureCli
+            };
+            let auth = AzureAuth::new(api_key, ad_token, default_credential_policy).map_err(
+                |e| match e {
+                    AuthError::Credentials(msg) => anyhow::anyhow!("Credentials error: {}", msg),
+                    AuthError::TokenExchange(msg) => {
+                        anyhow::anyhow!("Token exchange error: {}", msg)
+                    }
+                },
+            )?;
 
             let auth_provider = AzureAuthProvider { auth };
             let host = format!("{}/openai", endpoint.trim_end_matches('/'));
@@ -161,7 +167,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_auth_header_bearer_token() {
-        let auth = AzureAuth::new(None, Some("my-token".to_string())).unwrap();
+        let auth = AzureAuth::new(
+            None,
+            Some("my-token".to_string()),
+            DefaultCredentialPolicy::AllowAzureCli,
+        )
+        .unwrap();
         let provider = AzureAuthProvider { auth };
         let (header, value) = provider.get_auth_header().await.unwrap();
         assert_eq!(header, "Authorization");
@@ -170,7 +181,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_auth_header_api_key() {
-        let auth = AzureAuth::new(Some("my-key".to_string()), None).unwrap();
+        let auth = AzureAuth::new(
+            Some("my-key".to_string()),
+            None,
+            DefaultCredentialPolicy::AllowAzureCli,
+        )
+        .unwrap();
         let provider = AzureAuthProvider { auth };
         let (header, value) = provider.get_auth_header().await.unwrap();
         assert_eq!(header, "api-key");

@@ -75,11 +75,11 @@ async fn effective_trigger_and_agent_execution_follow_the_current_model() -> Res
         ("GOOSE_DISABLE_SESSION_NAMING", Some("true")),
     ]);
     let config = Config::global();
-    assert_eq!(auto_compact_threshold(1_000_000), 0.225);
-    assert_eq!(auto_compact_threshold(200_000), 0.8);
-    assert_eq!(auto_compact_threshold(0), 0.8);
+    assert_eq!(auto_compact_threshold(1_000_000)?, 0.225);
+    assert_eq!(auto_compact_threshold(200_000)?, 0.8);
+    assert_eq!(auto_compact_threshold(0)?, 0.8);
 
-    let services = StateMachineServices::with_config(StateMachineServicesConfig::cli());
+    let services = StateMachineServices::with_config(StateMachineServicesConfig::cli().unwrap());
     let session = services
         .session_manager
         .create_session(
@@ -100,7 +100,7 @@ async fn effective_trigger_and_agent_execution_follow_the_current_model() -> Res
         config.set_param("GOOSE_AUTO_COMPACT_THRESHOLD", percentage)?;
         config.set_param("GOOSE_AUTO_COMPACT_TOKEN_LIMIT", cap)?;
         assert_eq!(
-            auto_compact_threshold(context),
+            auto_compact_threshold(context)?,
             percentage.min(cap as f64 / context as f64)
         );
         for (tokens, expected) in [(trigger - 1, false), (trigger, false), (trigger + 1, true)] {
@@ -108,11 +108,11 @@ async fn effective_trigger_and_agent_execution_follow_the_current_model() -> Res
         }
     }
 
-    for disabled in [0.0, -0.1, 1.0] {
+    for disabled in [0.0, 1.0] {
         config.set_param("GOOSE_AUTO_COMPACT_THRESHOLD", disabled)?;
         config.set_param("GOOSE_AUTO_COMPACT_TOKEN_LIMIT", 225_000)?;
         for context in [1_000_000, 200_000] {
-            assert_eq!(auto_compact_threshold(context), disabled);
+            assert_eq!(auto_compact_threshold(context)?, disabled);
             verify_reply(&services, &session.id, context, 900_000, false).await?;
         }
     }

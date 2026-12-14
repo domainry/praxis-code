@@ -3,10 +3,9 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, Result};
 use oi_kit_providers::model::ModelConfig;
-use tracing::warn;
 
 use crate::config::Config;
-use crate::providers::base::Provider;
+use crate::providers::base::{Provider, ProviderCreationContext};
 use crate::providers::provider_registry::ProviderEntry;
 use crate::session::extension_data::EnabledExtensionsState;
 use crate::session::Session;
@@ -19,12 +18,20 @@ pub struct ProviderManager {
     shared: tokio::sync::Mutex<SharedProviders>,
     sessions: Mutex<HashMap<String, SessionSlot>>,
     disabled_extension_keys: Arc<HashSet<String>>,
+    creation_context: ProviderCreationContext,
 }
 
 impl ProviderManager {
     pub(super) fn with_disabled_extensions(disabled_extension_keys: Arc<HashSet<String>>) -> Self {
         Self {
             disabled_extension_keys,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn with_creation_context(creation_context: ProviderCreationContext) -> Self {
+        Self {
+            creation_context,
             ..Self::default()
         }
     }
@@ -47,19 +54,24 @@ impl ProviderManager {
         let mut extensions = EnabledExtensionsState::extensions_or_default(
             Some(&session.extension_data),
             Config::global(),
-        );
+        )?;
         extensions.retain(|config| !self.disabled_extension_keys.contains(&config.key()));
         let provider = entry
-            .create_with_working_dir(extensions, session.working_dir.clone())
+            .create_with_working_dir_and_context(
+                extensions,
+                session.working_dir.clone(),
+                self.creation_context.clone(),
+            )
             .await?;
         let model_config = entry.normalize_model_config(model_config_for(session)?)?;
-        if let Err(e) = provider.apply_model_selection(&model_config).await {
-            warn!("Failed to apply model selection to provider: {e}");
-        }
+        provider
+            .apply_model_selection(&model_config)
+            .await
+            .map_err(|_| anyhow!("Provider rejected model selection"))?;
         provider
             .update_mode(&session.id, session.goose_mode)
             .await
-            .map_err(|e| anyhow!("Failed to propagate mode to provider: {e}"))?;
+            .map_err(|_| anyhow!("Failed to propagate mode to provider"))?;
         *slot = Some(provider.clone());
         Ok(provider)
     }

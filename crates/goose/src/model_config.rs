@@ -70,34 +70,42 @@ pub fn model_config_from_user_config_with_session_settings(
     let model = base_model_config_from_user_config(provider_name, model_name.as_ref())?;
     let model = materialize_model_config_inner(model, provider_name, false)?
         .with_inherited_session_settings_from(previous, request_params)
-        .with_default_thinking_effort(config.get_goose_thinking_effort());
+        .with_default_thinking_effort(config.get_goose_thinking_effort()?);
 
-    Ok(apply_canonical_limits(provider_name, model))
+    apply_canonical_limits(provider_name, model)
 }
 
 pub fn materialize_model_config(provider_name: &str, model: ModelConfig) -> Result<ModelConfig> {
     let model = materialize_model_config_inner(model, provider_name, true)?;
-    Ok(apply_canonical_limits(provider_name, model))
+    apply_canonical_limits(provider_name, model)
 }
 
-fn apply_canonical_limits(provider_name: &str, model: ModelConfig) -> ModelConfig {
+fn apply_canonical_limits(provider_name: &str, model: ModelConfig) -> Result<ModelConfig> {
     if provider_name == oi_kit_providers::azure_foundry::AZURE_FOUNDRY_PROVIDER_NAME {
-        model
+        Ok(model)
     } else {
         // The provider name may have no catalog row of its own, or a different
         // service's row under the same model name, so the declared catalog
         // identity sets the output limit first.
         let catalog_provider_id =
-            crate::config::declarative_providers::load_provider(provider_name)
-                .ok()
-                .and_then(|provider| provider.config.catalog_provider_id);
+            match crate::config::declarative_providers::load_provider(provider_name) {
+                Ok(provider) => provider.config.catalog_provider_id,
+                Err(error)
+                    if error
+                        .downcast_ref::<crate::config::declarative_providers::ProviderNotFound>()
+                        .is_some() =>
+                {
+                    None
+                }
+                Err(error) => return Err(error),
+            };
         let model = match catalog_provider_id.as_deref() {
             Some(catalog_provider_id) => model.with_canonical_output_limit(catalog_provider_id),
             None => model,
         };
-        model
+        Ok(model
             .with_canonical_limits(provider_name)
-            .with_canonical_vision_support(provider_name)
+            .with_canonical_vision_support(provider_name))
     }
 }
 
@@ -119,7 +127,7 @@ fn materialize_model_config_inner(
     model = model.with_default_max_tokens(config.get_goose_max_tokens()?);
 
     if include_default_thinking_effort {
-        model = model.with_default_thinking_effort(config.get_goose_thinking_effort());
+        model = model.with_default_thinking_effort(config.get_goose_thinking_effort()?);
     }
 
     if model.cache_ttl().is_none() {
@@ -129,7 +137,7 @@ fn materialize_model_config_inner(
     }
 
     if provider_name == oi_kit_providers::openai::OPEN_AI_PROVIDER_NAME {
-        model = apply_openai_request_params(config, model);
+        model = apply_openai_request_params(config, model)?;
     }
 
     Ok(model)
@@ -140,6 +148,8 @@ fn one_shot_model_config(model_config: ModelConfig) -> ModelConfig {
         .with_thinking_effort(ThinkingEffort::Off)
         .with_prompt_cache_disabled()
 }
+
+const MAX_ONE_SHOT_SYSTEM_PROMPT_BYTES: usize = 512 * 1024;
 
 /// Run a completion for a one-shot auxiliary task on the main session model.
 /// Thinking is disabled and prompt-cache writes are skipped because this prompt
@@ -152,6 +162,13 @@ pub async fn complete_one_shot(
     messages: &[Message],
     tools: &[Tool],
 ) -> Result<(Message, ProviderUsage), ProviderError> {
+    if system.len() > MAX_ONE_SHOT_SYSTEM_PROMPT_BYTES
+        || crate::security::prompt_source::PromptSourcePolicy::inspect(None, system).is_err()
+    {
+        return Err(ProviderError::ExecutionError(
+            "Auxiliary system prompt is invalid".to_string(),
+        ));
+    }
     let one_shot_model_config = one_shot_model_config(model_config.clone());
 
     crate::session_context::with_session_id(
@@ -161,14 +178,15 @@ pub async fn complete_one_shot(
     .await
 }
 
-fn apply_openai_request_params(config: &Config, mut model: ModelConfig) -> ModelConfig {
-    if let Some(store) = config.get_openai_store() {
+fn apply_openai_request_params(config: &Config, mut model: ModelConfig) -> Result<ModelConfig> {
+    if let Some(store) = config.get_openai_store()? {
         model = model.with_merged_request_params(HashMap::from([(
             "store".to_string(),
             serde_json::json!(store),
         )]));
     }
-    match daybreak_access_program(&model.model_name).filter(|_| config.get_openai_daybreak()) {
+    let daybreak_enabled = config.get_openai_daybreak()?;
+    match daybreak_access_program(&model.model_name).filter(|_| daybreak_enabled) {
         Some(cyber) => {
             model = model.with_merged_request_params(HashMap::from([(
                 "access_programs".to_string(),
@@ -184,7 +202,7 @@ fn apply_openai_request_params(config: &Config, mut model: ModelConfig) -> Model
             }
         }
     }
-    model
+    Ok(model)
 }
 
 /// The `access_programs.cyber` value each model accepts, from the model table in
@@ -270,11 +288,8 @@ fn get_goose_toolshim(config: &Config) -> Result<Option<bool>> {
 }
 
 /// Resolve the global toolshim setting, defaulting to false when unset.
-pub fn global_toolshim() -> bool {
-    get_goose_toolshim(Config::global())
-        .ok()
-        .flatten()
-        .unwrap_or(false)
+pub fn global_toolshim() -> Result<bool> {
+    Ok(get_goose_toolshim(Config::global())?.unwrap_or(false))
 }
 
 fn get_goose_toolshim_model(config: &Config) -> Result<Option<String>> {
@@ -428,14 +443,15 @@ mod openrouter_tests {
     #[test_case::test_case("deepseek/deepseek-v4-flash:free"; "free")]
     #[test_case::test_case("deepseek/deepseek-v4-flash:batch"; "batch")]
     fn openrouter_variant_does_not_inherit_base_output_limit(model: &str) {
-        let config = apply_canonical_limits("openrouter", ModelConfig::new(model));
+        let config = apply_canonical_limits("openrouter", ModelConfig::new(model)).unwrap();
         assert_eq!(config.max_tokens, None);
     }
 
     #[test]
     fn openrouter_base_keeps_catalog_output_limit() {
         let config =
-            apply_canonical_limits("openrouter", ModelConfig::new("deepseek/deepseek-v4-flash"));
+            apply_canonical_limits("openrouter", ModelConfig::new("deepseek/deepseek-v4-flash"))
+                .unwrap();
         assert!(config.max_tokens.is_some());
     }
 }
@@ -446,14 +462,16 @@ mod canonical_vision_tests {
 
     #[test]
     fn apply_canonical_limits_resolves_vision_support() {
-        let model = apply_canonical_limits("alibaba-token-plan", ModelConfig::new("qwen3.8-flash"));
+        let model = apply_canonical_limits("alibaba-token-plan", ModelConfig::new("qwen3.8-flash"))
+            .unwrap();
 
         assert_eq!(model.supports_vision, Some(true));
     }
 
     #[test]
     fn apply_canonical_limits_leaves_unknown_providers_untouched() {
-        let model = apply_canonical_limits("my-custom-provider", ModelConfig::new("some-model"));
+        let model =
+            apply_canonical_limits("my-custom-provider", ModelConfig::new("some-model")).unwrap();
 
         assert_eq!(model.supports_vision, None);
     }
@@ -480,6 +498,11 @@ mod daybreak_tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.yaml");
         std::fs::write(&path, yaml).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
         let config = Config::new(&path, "goose-daybreak-test").unwrap();
         (dir, config)
     }
@@ -487,7 +510,7 @@ mod daybreak_tests {
     fn apply(yaml: &str, model: ModelConfig) -> ModelConfig {
         let _guard = env_lock::lock_env([("OPENAI_DAYBREAK", None::<&str>)]);
         let (_dir, config) = isolated_config(yaml);
-        apply_openai_request_params(&config, model)
+        apply_openai_request_params(&config, model).unwrap()
     }
 
     #[test]
@@ -508,6 +531,18 @@ mod daybreak_tests {
                 "{model_name}"
             );
         }
+    }
+
+    #[test]
+    fn invalid_openai_data_handling_config_is_rejected() {
+        let _guard = env_lock::lock_env([
+            ("OPENAI_STORE", None::<&str>),
+            ("OPENAI_DAYBREAK", None::<&str>),
+        ]);
+        let (_dir, config) = isolated_config("OPENAI_STORE: invalid\n");
+        let model = ModelConfig::new("gpt-6-sol");
+
+        assert!(apply_openai_request_params(&config, model).is_err());
     }
 
     #[test]
@@ -599,13 +634,18 @@ mod catalog_output_limit_tests {
         max_tokens: Option<i32>,
     ) {
         let temp_dir = tempfile::tempdir().unwrap();
-        let temp_root = temp_dir.path().display().to_string();
+        let temp_root = temp_dir
+            .path()
+            .canonicalize()
+            .unwrap()
+            .display()
+            .to_string();
         let _guard = env_lock::lock_env([("GOOSE_PATH_ROOT", Some(temp_root.as_str()))]);
         let reasoning_without_catalog = ModelConfig::new(model)
             .with_canonical_limits("perplexity")
             .reasoning;
 
-        let config = apply_canonical_limits("perplexity", ModelConfig::new(model));
+        let config = apply_canonical_limits("perplexity", ModelConfig::new(model)).unwrap();
 
         assert_eq!(config.max_tokens, max_tokens);
         assert_eq!(config.reasoning, reasoning_without_catalog);

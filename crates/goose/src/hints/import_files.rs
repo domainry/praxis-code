@@ -14,6 +14,7 @@ static FILE_REFERENCE_REGEX: Lazy<regex::Regex> = Lazy::new(|| {
 const MAX_DEPTH: usize = 3;
 const MAX_REFERENCE_OPERATIONS: usize = 64;
 const MAX_EXPANDED_OUTPUT_BYTES: usize = 1024 * 1024;
+const MAX_HINT_FILE_BYTES: usize = 128 * 1024;
 const MAX_GIT_POINTER_BYTES: u64 = 4096;
 
 struct FileReference {
@@ -243,21 +244,51 @@ fn canonical_import_boundary(import_boundary: &Path) -> Result<PathBuf, std::io:
 fn validate_canonical_parent(
     path: &Path,
     import_boundary: &ImportBoundary,
-) -> Result<(), std::io::Error> {
+) -> Result<PathBuf, std::io::Error> {
     let Some(parent) = path.parent() else {
-        return Ok(());
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "prompt source path has no parent",
+        ));
     };
     let canonical_parent = parent.canonicalize()?;
-    validate_canonical_path(canonical_parent, import_boundary, parent).map(|_| ())
+    validate_canonical_path(canonical_parent, import_boundary, parent)
 }
 
 fn sanitize_existing_path(
     path: &Path,
     import_boundary: &ImportBoundary,
 ) -> Result<PathBuf, std::io::Error> {
-    validate_canonical_parent(path, import_boundary)?;
-    let canonical = path.canonicalize()?;
-    validate_canonical_path(canonical, import_boundary, path)
+    let file_name = path.file_name().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "prompt source path has no file name",
+        )
+    })?;
+    let canonical_parent = validate_canonical_parent(path, import_boundary)?;
+    let relative_parent = canonical_parent
+        .strip_prefix(&import_boundary.canonical)
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::PermissionDenied))?;
+    let relative = relative_parent.join(file_name);
+    if contains_git_metadata_component(&relative) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "git metadata path is not a prompt source",
+        ));
+    }
+    let confined = import_boundary.canonical.join(&relative);
+    if import_boundary
+        .git_metadata_directories
+        .iter()
+        .any(|directory| confined.starts_with(directory))
+        || has_structural_git_ancestor(&confined, &import_boundary.canonical)
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "git metadata path is not a prompt source",
+        ));
+    }
+    Ok(confined)
 }
 
 fn sanitize_reference_path(
@@ -277,18 +308,27 @@ fn sanitize_reference_path(
             format!("Git metadata path not allowed: '{}'", reference.display()),
         ));
     }
-    let resolved = including_file_path.join(reference);
-    match validate_canonical_parent(&resolved, import_boundary) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(resolved),
-        Err(error) => return Err(error),
-    }
+    sanitize_existing_path(&including_file_path.join(reference), import_boundary)
+}
 
-    match resolved.canonicalize() {
-        Ok(canonical) => validate_canonical_path(canonical, import_boundary, &resolved),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(resolved),
-        Err(error) => Err(error),
-    }
+fn read_prompt_source(
+    path: &Path,
+    import_boundary: &ImportBoundary,
+    max_bytes: usize,
+) -> Result<String, std::io::Error> {
+    let relative = path
+        .strip_prefix(&import_boundary.canonical)
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::PermissionDenied))?;
+    crate::security::prompt_source::PromptSourcePolicy::inspect(Some(relative), "")
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::PermissionDenied, error))?;
+    let content = crate::skills::read_source_file_with_limit(
+        &import_boundary.canonical,
+        relative,
+        max_bytes,
+    )?;
+    crate::security::prompt_source::PromptSourcePolicy::inspect(Some(relative), &content)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::PermissionDenied, error))?;
+    Ok(content)
 }
 
 fn find_file_references(content: &str) -> Vec<FileReference> {
@@ -354,17 +394,13 @@ fn should_process_reference(
     let safe_path = match sanitize_reference_path(reference, including_file_path, import_boundary) {
         Ok(path) => path,
         Err(_) => {
-            tracing::warn!("Skipping unsafe file reference: {:?}", reference);
+            tracing::warn!("Skipping unsafe file reference");
             return None;
         }
     };
 
     if ignore_patterns.matched(&safe_path, false).is_ignore() {
-        tracing::debug!("Skipping ignored file reference: {:?}", safe_path);
-        return None;
-    }
-
-    if !safe_path.is_file() {
+        tracing::debug!("Skipping ignored file reference");
         return None;
     }
 
@@ -385,24 +421,21 @@ fn process_file_reference(
         return None;
     }
 
-    let file_size = usize::try_from(std::fs::metadata(safe_path).ok()?.len()).ok()?;
-    let estimated_output = expanded_output_cost(reference, file_size)?;
-    if !budget.can_fit_output(estimated_output) {
-        return None;
-    }
-
-    let max_content_bytes = budget.remaining_output_bytes - wrapper_bytes;
-    let read_limit = u64::try_from(max_content_bytes).ok()?.saturating_add(1);
-    let mut content = String::new();
-    let read_result = std::fs::File::open(safe_path)
-        .and_then(|file| file.take(read_limit).read_to_string(&mut content));
-    match read_result {
-        Ok(_) => {}
-        Err(e) => {
-            tracing::warn!("Could not read file {:?}: {}", safe_path, e);
+    let remaining_content_bytes = budget.remaining_output_bytes - wrapper_bytes;
+    let max_content_bytes = remaining_content_bytes.min(MAX_HINT_FILE_BYTES);
+    let content = match read_prompt_source(safe_path, import_boundary, max_content_bytes) {
+        Ok(content) => content,
+        Err(error) => {
+            if error.kind() == std::io::ErrorKind::InvalidData
+                && remaining_content_bytes <= MAX_HINT_FILE_BYTES
+                && error.to_string().contains("maximum encoded size")
+            {
+                budget.exhausted = true;
+            }
+            tracing::warn!("Could not read referenced file");
             return None;
         }
-    }
+    };
 
     let output_bytes = expanded_output_cost(reference, content.len())?;
     if !budget.reserve_output(output_bytes) {
@@ -499,22 +532,22 @@ fn read_referenced_files_with_budget(
 ) -> String {
     let import_boundary = match ImportBoundary::new(import_boundary) {
         Ok(import_boundary) => import_boundary,
-        Err(e) => {
-            tracing::warn!("Skipping unsafe hint file {:?}: {}", file_path, e);
+        Err(_) => {
+            tracing::warn!("Skipping unsafe hint file");
             return String::new();
         }
     };
     let safe_file_path = match sanitize_existing_path(file_path, &import_boundary) {
         Ok(path) => path,
-        Err(e) => {
-            tracing::warn!("Skipping unsafe hint file {:?}: {}", file_path, e);
+        Err(_) => {
+            tracing::warn!("Skipping unsafe hint file");
             return String::new();
         }
     };
-    let content = match std::fs::read_to_string(&safe_file_path) {
+    let content = match read_prompt_source(&safe_file_path, &import_boundary, MAX_HINT_FILE_BYTES) {
         Ok(content) => content,
-        Err(e) => {
-            tracing::warn!("Could not read file {:?}: {}", safe_file_path, e);
+        Err(_) => {
+            tracing::warn!("Could not read hint file");
             return String::new();
         }
     };
@@ -914,7 +947,7 @@ mod tests {
 
         #[cfg(unix)]
         #[test]
-        fn test_symlinked_hint_resolves_references_from_symlink_directory() {
+        fn test_symlinked_hint_is_rejected() {
             use std::os::unix::fs::symlink;
 
             let temp_dir = tempfile::tempdir().unwrap();
@@ -939,8 +972,7 @@ mod tests {
                 &ignore_patterns,
             );
 
-            assert!(expanded.contains("ROOT_RELATIVE_CONTENT"));
-            assert!(!expanded.contains("TARGET_RELATIVE_CONTENT"));
+            assert!(expanded.is_empty());
         }
 
         #[cfg(unix)]
@@ -1096,6 +1128,98 @@ mod tests {
 
             assert_eq!(expanded, "@metadata.md");
             assert!(aliased_root.is_empty());
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn test_hard_linked_hint_and_reference_are_rejected() {
+            let temp_dir = tempfile::tempdir().unwrap();
+            let import_boundary = temp_dir.path();
+            let sensitive = create_file(
+                import_boundary,
+                "workspace-private.txt",
+                "HARD_LINK_SECRET_SENTINEL",
+            );
+            std::fs::hard_link(&sensitive, import_boundary.join("AGENTS.md")).unwrap();
+            std::fs::hard_link(&sensitive, import_boundary.join("linked.md")).unwrap();
+            let main_file = create_file(import_boundary, "main.md", "@linked.md");
+            let ignore_patterns = create_ignore_patterns(import_boundary);
+            let mut visited = HashSet::new();
+
+            let root = read_referenced_files(
+                &import_boundary.join("AGENTS.md"),
+                import_boundary,
+                &mut visited,
+                0,
+                &ignore_patterns,
+            );
+            let expanded = read_referenced_files(
+                &main_file,
+                import_boundary,
+                &mut HashSet::new(),
+                0,
+                &ignore_patterns,
+            );
+
+            assert!(root.is_empty());
+            assert_eq!(expanded, "@linked.md");
+            assert!(!expanded.contains("HARD_LINK_SECRET_SENTINEL"));
+        }
+
+        #[test]
+        fn test_sensitive_and_credential_bearing_references_are_rejected() {
+            let temp_dir = tempfile::tempdir().unwrap();
+            let import_boundary = temp_dir.path();
+            create_file(
+                import_boundary,
+                ".env.production",
+                "DATABASE_PASSWORD=production-password-value",
+            );
+            create_file(
+                import_boundary,
+                "notes.md",
+                "OPENAI_API_KEY=sk-abcdefghijklmnopqrstuvwxyz012345",
+            );
+            let main_file = create_file(
+                import_boundary,
+                "main.md",
+                "@.env.production\n@notes.md\n@missing.md",
+            );
+            let ignore_patterns = create_ignore_patterns(import_boundary);
+
+            let expanded = read_referenced_files(
+                &main_file,
+                import_boundary,
+                &mut HashSet::new(),
+                0,
+                &ignore_patterns,
+            );
+
+            assert_eq!(expanded, "@.env.production\n@notes.md\n@missing.md");
+            assert!(!expanded.contains("production-password-value"));
+            assert!(!expanded.contains("abcdefghijklmnopqrstuvwxyz012345"));
+        }
+
+        #[test]
+        fn test_oversized_root_hint_is_rejected_before_expansion() {
+            let temp_dir = tempfile::tempdir().unwrap();
+            let import_boundary = temp_dir.path();
+            let main_file = create_file(
+                import_boundary,
+                "AGENTS.md",
+                &"x".repeat(MAX_HINT_FILE_BYTES + 1),
+            );
+            let ignore_patterns = create_ignore_patterns(import_boundary);
+
+            let expanded = read_referenced_files(
+                &main_file,
+                import_boundary,
+                &mut HashSet::new(),
+                0,
+                &ignore_patterns,
+            );
+
+            assert!(expanded.is_empty());
         }
 
         #[test]

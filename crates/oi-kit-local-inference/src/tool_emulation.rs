@@ -17,8 +17,6 @@ pub(crate) const SHELL_TOOL: &str = "developer__shell";
 pub(crate) const CODE_EXECUTION_TOOL: &str = "execute_javascript";
 
 pub(crate) fn load_tiny_model_prompt() -> String {
-    use std::env;
-
     let os = if cfg!(target_os = "macos") {
         "macos"
     } else if cfg!(target_os = "linux") {
@@ -29,17 +27,7 @@ pub(crate) fn load_tiny_model_prompt() -> String {
         "unknown"
     };
 
-    let working_directory = env::current_dir()
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|_| "unknown".to_string());
-
-    let shell = env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
-
-    let context = json!({
-        "os": os,
-        "working_directory": working_directory,
-        "shell": shell,
-    });
+    let context = json!({ "os": os });
 
     crate::prompt_template::render_template("tiny_model_system.md", &context).unwrap_or_else(|e| {
         tracing::warn!("Failed to load tiny_model_system.md: {:?}", e);

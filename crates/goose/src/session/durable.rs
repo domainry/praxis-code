@@ -1,13 +1,16 @@
+use super::runtime_fact_outbox::append_runtime_fact_in_transaction;
 use super::session_manager::SessionStorage;
+use super::tool_request_fact::{effective_tool_risk, minimum_risk_floor};
 use anyhow::{anyhow, ensure, Result};
 use praxis_protocol::{
-    AgentPayload, AgentSessionUpdate, ApprovalConflict, ApprovalDecision, ApprovalId,
-    ApprovalRequest, ApprovalResolution, ApprovalStatus, CommandId, EventId, EventSequence,
-    ResolveApprovalCommand, ResolveApprovalResult, Run as ProtocolRun, RunError, RunId, RunStatus,
-    RunStatusChanged, SessionId, UnixMillis, WorkspaceEvent, WorkspaceEventData, WorkspaceId,
+    validate_tool_request_fact, AgentPayload, AgentSessionUpdate, ApprovalConflict,
+    ApprovalDecision, ApprovalDecisionAuthority, ApprovalId, ApprovalRequest, ApprovalResolution,
+    ApprovalStatus, CommandId, EventId, EventSequence, ResolveApprovalCommand,
+    ResolveApprovalResult, Run as ProtocolRun, RunError, RunId, RunStatus, RunStatusChanged,
+    SessionId, ToolRiskLevel, UnixMillis, WorkspaceEvent, WorkspaceEventData, WorkspaceId,
 };
 use sha2::Digest;
-use sqlx::{Row, Sqlite, Transaction};
+use sqlx::{Postgres, Row, Transaction};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tokio::sync::broadcast;
@@ -88,7 +91,7 @@ impl SessionStorage {
     pub async fn conversation_revision(&self, session_id: &SessionId) -> Result<u64> {
         let pool = self.pool().await?;
         let session_workspace =
-            sqlx::query_scalar::<_, String>("SELECT workspace_id FROM sessions WHERE id = ?")
+            sqlx::query_scalar::<_, String>("SELECT workspace_id FROM sessions WHERE id = $1")
                 .bind(&session_id.0)
                 .fetch_optional(pool)
                 .await?
@@ -101,7 +104,7 @@ impl SessionStorage {
             r#"
             SELECT COALESCE(MAX(event_seq), 0)
             FROM workspace_events
-            WHERE workspace_id = ? AND session_id = ?
+            WHERE workspace_id = $1 AND session_id = $2
             "#,
         )
         .bind(&self.workspace_id.0)
@@ -123,7 +126,7 @@ impl SessionStorage {
         );
         let pool = self.pool().await?;
         let created_at = now();
-        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = crate::database::begin_storage_write(pool).await?;
         ensure!(
             !self.quiescing.load(Ordering::SeqCst),
             "Praxis Runtime Workspace is preparing a safe checkpoint"
@@ -132,7 +135,8 @@ impl SessionStorage {
             r#"
             INSERT INTO runs (
                 run_id, workspace_id, session_id, status, created_at, updated_at
-            ) VALUES (?, ?, ?, 'queued', ?, ?)
+            ) VALUES ($1, $2, $3, 'queued', $4, $5)
+            ON CONFLICT DO NOTHING
             "#,
         )
         .bind(&run_id.0)
@@ -141,10 +145,10 @@ impl SessionStorage {
         .bind(created_at.0)
         .bind(created_at.0)
         .execute(&mut *tx)
-        .await;
+        .await?;
 
-        let event = match result {
-            Ok(_) => {
+        let event = match result.rows_affected() {
+            1 => {
                 append_event_in_transaction(
                     &mut tx,
                     workspace_id.clone(),
@@ -161,13 +165,13 @@ impl SessionStorage {
                 )
                 .await?
             }
-            Err(sqlx::Error::Database(error)) if error.is_unique_violation() => {
+            _ => {
                 let existing = sqlx::query(
                     r#"
                     SELECT run_id, workspace_id, session_id, status, created_at,
                            started_at, finished_at, error_json
                     FROM runs
-                    WHERE run_id = ?
+                    WHERE run_id = $1
                     "#,
                 )
                 .bind(&run_id.0)
@@ -187,7 +191,6 @@ impl SessionStorage {
                 }
                 return Err(anyhow!("session already has an active run"));
             }
-            Err(error) => return Err(error.into()),
         };
         tx.commit().await?;
         self.event_hub.publish(event);
@@ -220,7 +223,7 @@ impl SessionStorage {
         );
         let pool = self.pool().await?;
         let committed_at = now();
-        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = crate::database::begin_storage_write(pool).await?;
         ensure!(
             !self.quiescing.load(Ordering::SeqCst),
             "Praxis Runtime Workspace is preparing a safe checkpoint"
@@ -230,7 +233,7 @@ impl SessionStorage {
             r#"
             SELECT session_id, run_id, use_kind, content_digest
             FROM message_commands
-            WHERE message_id = ?
+            WHERE message_id = $1
             "#,
         )
         .bind(message_id)
@@ -249,7 +252,7 @@ impl SessionStorage {
                 SELECT run_id, workspace_id, session_id, status, created_at,
                        started_at, finished_at, error_json
                 FROM runs
-                WHERE run_id = ?
+                WHERE run_id = $1
                 "#,
             )
             .bind(&run_id.0)
@@ -266,7 +269,7 @@ impl SessionStorage {
         }
 
         let session_workspace =
-            sqlx::query_scalar::<_, String>("SELECT workspace_id FROM sessions WHERE id = ?")
+            sqlx::query_scalar::<_, String>("SELECT workspace_id FROM sessions WHERE id = $1")
                 .bind(&session_id.0)
                 .fetch_optional(&mut *tx)
                 .await?
@@ -282,7 +285,7 @@ impl SessionStorage {
             r#"
             INSERT INTO runs (
                 run_id, workspace_id, session_id, status, created_at, updated_at
-            ) VALUES (?, ?, ?, 'queued', ?, ?)
+            ) VALUES ($1, $2, $3, 'queued', $4, $5)
             "#,
         )
         .bind(&run_id.0)
@@ -296,7 +299,7 @@ impl SessionStorage {
             r#"
             INSERT INTO message_commands (
                 message_id, session_id, run_id, use_kind, content_digest, committed_at
-            ) VALUES (?, ?, ?, 'prompt', ?, ?)
+            ) VALUES ($1, $2, $3, 'prompt', $4, $5)
             "#,
         )
         .bind(message_id)
@@ -364,12 +367,12 @@ impl SessionStorage {
         );
         let pool = self.pool().await?;
         let committed_at = now();
-        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = crate::database::begin_storage_write(pool).await?;
         if let Some(command) = sqlx::query(
             r#"
             SELECT session_id, run_id, use_kind, content_digest
             FROM message_commands
-            WHERE message_id = ?
+            WHERE message_id = $1
             "#,
         )
         .bind(message_id)
@@ -388,7 +391,7 @@ impl SessionStorage {
         }
 
         let run_status = sqlx::query_scalar::<_, String>(
-            "SELECT status FROM runs WHERE run_id = ? AND session_id = ? AND workspace_id = ?",
+            "SELECT status FROM runs WHERE run_id = $1 AND session_id = $2 AND workspace_id = $3",
         )
         .bind(&run_id.0)
         .bind(&session_id.0)
@@ -406,7 +409,7 @@ impl SessionStorage {
             r#"
             INSERT INTO message_commands (
                 message_id, session_id, run_id, use_kind, content_digest, committed_at
-            ) VALUES (?, ?, ?, 'steer', ?, ?)
+            ) VALUES ($1, $2, $3, 'steer', $4, $5)
             "#,
         )
         .bind(message_id)
@@ -446,9 +449,9 @@ impl SessionStorage {
         let now = now();
         let started_at = (next == RunStatus::Running).then_some(now.0);
         let finished_at = is_terminal(next).then_some(now.0);
-        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = crate::database::begin_storage_write(pool).await?;
         let identity = sqlx::query(
-            "SELECT workspace_id, session_id FROM runs WHERE run_id = ? AND status = ?",
+            "SELECT workspace_id, session_id FROM runs WHERE run_id = $1 AND status = $2",
         )
         .bind(&run_id.0)
         .bind(status_text(expected))
@@ -460,12 +463,12 @@ impl SessionStorage {
         let result = sqlx::query(
             r#"
             UPDATE runs
-            SET status = ?,
-                started_at = COALESCE(started_at, ?),
-                finished_at = ?,
-                error_json = ?,
-                updated_at = ?
-            WHERE run_id = ? AND status = ?
+            SET status = $1,
+                started_at = COALESCE(started_at, $2),
+                finished_at = $3,
+                error_json = $4,
+                updated_at = $5
+            WHERE run_id = $6 AND status = $7
             "#,
         )
         .bind(status_text(next))
@@ -546,7 +549,7 @@ impl SessionStorage {
         );
         let pool = self.pool().await?;
         let committed_at = now();
-        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = crate::database::begin_storage_write(pool).await?;
 
         if let Some(row) = sqlx::query(
             r#"
@@ -555,7 +558,7 @@ impl SessionStorage {
                    r.started_at, r.finished_at, r.error_json
             FROM run_stop_commands c
             JOIN runs r ON r.run_id = c.run_id
-            WHERE c.command_id = ? OR c.run_id = ?
+            WHERE c.command_id = $1 OR c.run_id = $2
             "#,
         )
         .bind(&command_id.0)
@@ -584,7 +587,7 @@ impl SessionStorage {
             SELECT run_id, workspace_id, session_id, status, created_at,
                    started_at, finished_at, error_json
             FROM runs
-            WHERE run_id = ? AND session_id = ? AND workspace_id = ?
+            WHERE run_id = $1 AND session_id = $2 AND workspace_id = $3
             "#,
         )
         .bind(&run_id.0)
@@ -605,8 +608,8 @@ impl SessionStorage {
         let updated = sqlx::query(
             r#"
             UPDATE runs
-            SET status = 'cancelled', finished_at = ?, error_json = NULL, updated_at = ?
-            WHERE run_id = ? AND session_id = ? AND workspace_id = ? AND status = ?
+            SET status = 'cancelled', finished_at = $1, error_json = NULL, updated_at = $2
+            WHERE run_id = $3 AND session_id = $4 AND workspace_id = $5 AND status = $6
             "#,
         )
         .bind(committed_at.0)
@@ -624,7 +627,7 @@ impl SessionStorage {
         sqlx::query(
             r#"
             INSERT INTO run_stop_commands (command_id, run_id, session_id, reason, committed_at)
-            VALUES (?, ?, ?, ?, ?)
+            VALUES ($1, $2, $3, $4, $5)
             "#,
         )
         .bind(&command_id.0)
@@ -670,7 +673,7 @@ impl SessionStorage {
             SELECT run_id, workspace_id, session_id, status, created_at,
                    started_at, finished_at, error_json
             FROM runs
-            WHERE run_id = ?
+            WHERE run_id = $1
             "#,
         )
         .bind(&run_id.0)
@@ -689,7 +692,7 @@ impl SessionStorage {
             SELECT run_id, workspace_id, session_id, status, created_at,
                    started_at, finished_at, error_json
             FROM runs
-            WHERE session_id = ?
+            WHERE session_id = $1
             ORDER BY created_at DESC, run_id DESC
             LIMIT 1
             "#,
@@ -726,15 +729,15 @@ impl SessionStorage {
             FROM (
                 SELECT MAX(occurred_at) AS activity_at
                 FROM workspace_events
-                WHERE workspace_id = ?
+                WHERE workspace_id = $1
                 UNION ALL
                 SELECT MAX(updated_at) AS activity_at
                 FROM runs
-                WHERE workspace_id = ?
+                WHERE workspace_id = $2
                 UNION ALL
-                SELECT MAX(unixepoch(updated_at) * 1000) AS activity_at
+                SELECT MAX(FLOOR(EXTRACT(EPOCH FROM updated_at) * 1000)::bigint) AS activity_at
                 FROM sessions
-                WHERE workspace_id = ?
+                WHERE workspace_id = $3
             )
             "#,
         )
@@ -744,6 +747,36 @@ impl SessionStorage {
         .fetch_one(pool)
         .await?;
         Ok(occurred_at.filter(|value| *value > 0).map(UnixMillis))
+    }
+
+    pub(crate) async fn monitoring_counts(
+        &self,
+    ) -> Result<crate::runtime_monitoring::WorkspaceMonitoringCounts> {
+        let pool = self.pool().await?;
+        let row = sqlx::query(
+            r#"
+            SELECT
+                (SELECT COUNT(*)::bigint FROM runs WHERE workspace_id = $1 AND status IN ('queued', 'running', 'awaiting_input')) AS active_runs,
+                (SELECT COUNT(*)::bigint FROM approvals WHERE workspace_id = $1 AND status = 'pending') AS pending_approvals,
+                (SELECT COUNT(*)::bigint FROM external_agent_sessions) AS provider_sessions,
+                (SELECT COUNT(*)::bigint FROM workspace_events WHERE workspace_id = $1) AS workspace_events,
+                (SELECT COUNT(*)::bigint FROM runtime_fact_outbox WHERE workspace_id = $1) AS fact_outbox_entries,
+                (SELECT COUNT(*)::bigint FROM external_agent_usage_outbox WHERE workspace_id = $1) AS usage_outbox_entries
+            "#,
+        )
+        .bind(&self.workspace_id.0)
+        .fetch_one(pool)
+        .await?;
+        Ok(crate::runtime_monitoring::WorkspaceMonitoringCounts {
+            active_runs: u64::try_from(row.get::<i64, _>("active_runs")).unwrap_or(0),
+            pending_approvals: u64::try_from(row.get::<i64, _>("pending_approvals")).unwrap_or(0),
+            provider_sessions: u64::try_from(row.get::<i64, _>("provider_sessions")).unwrap_or(0),
+            workspace_events: u64::try_from(row.get::<i64, _>("workspace_events")).unwrap_or(0),
+            fact_outbox_entries: u64::try_from(row.get::<i64, _>("fact_outbox_entries"))
+                .unwrap_or(0),
+            usage_outbox_entries: u64::try_from(row.get::<i64, _>("usage_outbox_entries"))
+                .unwrap_or(0),
+        })
     }
 
     pub async fn begin_quiesce(&self) -> Result<praxis_protocol::SafeCheckpoint> {
@@ -761,7 +794,7 @@ impl SessionStorage {
 
     async fn safe_checkpoint(&self) -> Result<praxis_protocol::SafeCheckpoint> {
         let pool = self.pool().await?;
-        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = crate::database::begin_storage_write(pool).await?;
         let active_runs: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM runs WHERE status IN ('queued', 'running', 'awaiting_input')",
         )
@@ -769,7 +802,7 @@ impl SessionStorage {
         .await?;
         ensure!(active_runs == 0, "Workspace has an active Run");
         let event_sequence: i64 = sqlx::query_scalar(
-            "SELECT COALESCE(MAX(event_seq), 0) FROM workspace_events WHERE workspace_id = ?",
+            "SELECT COALESCE(MAX(event_seq), 0) FROM workspace_events WHERE workspace_id = $1",
         )
         .bind(&self.workspace_id.0)
         .fetch_one(&mut *tx)
@@ -815,7 +848,7 @@ impl SessionStorage {
             r#"
             SELECT COUNT(*)
             FROM message_commands
-            WHERE run_id = ? AND session_id = ? AND use_kind = 'prompt'
+            WHERE run_id = $1 AND session_id = $2 AND use_kind = 'prompt'
             "#,
         )
         .bind(&run.run_id.0)
@@ -832,7 +865,7 @@ impl SessionStorage {
         data: WorkspaceEventData,
     ) -> Result<WorkspaceEvent> {
         let pool = self.pool().await?;
-        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = crate::database::begin_storage_write(pool).await?;
         let event = append_event_in_transaction(&mut tx, workspace_id, session_id, data).await?;
         tx.commit().await?;
         self.event_hub.publish(event.clone());
@@ -840,17 +873,27 @@ impl SessionStorage {
     }
 
     pub async fn create_approval(&self, request: &ApprovalRequest, action_id: &str) -> Result<()> {
+        validate_tool_request_fact(&request.tool_request)?;
+        ensure!(
+            request.tool_request.minimum_risk
+                >= minimum_risk_floor(request.tool_request.origin, request.tool_request.capability,),
+            "tool request minimum risk violated Runtime floor"
+        );
         let pool = self.pool().await?;
-        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = crate::database::begin_storage_write(pool).await?;
         let run = sqlx::query(
-            "SELECT session_id, status FROM runs WHERE run_id = ? AND workspace_id = ?",
+            "SELECT session_id, status FROM runs WHERE run_id = $1 AND workspace_id = $2",
         )
-        .bind(&request.run_id.0)
-        .bind(&request.workspace_id.0)
+        .bind(&request.tool_request.run_id.0)
+        .bind(&request.tool_request.workspace_id.0)
         .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(|| anyhow!("approval run does not exist in the workspace"))?;
         let session_id = SessionId(run.try_get("session_id")?);
+        ensure!(
+            session_id == request.tool_request.session_id,
+            "approval tool request session does not match run session"
+        );
         ensure!(
             parse_status(run.try_get("status")?)? == RunStatus::Running,
             "approval run is not running"
@@ -861,25 +904,25 @@ impl SessionStorage {
             INSERT INTO approvals (
                 approval_id, workspace_id, run_id, action_id, status, version,
                 request_json, created_at
-            ) VALUES (?, ?, ?, ?, 'pending', ?, ?, ?)
+            ) VALUES ($1, $2, $3, $4, 'pending', $5, $6, $7)
             "#,
         )
         .bind(&request.approval_id.0)
-        .bind(&request.workspace_id.0)
-        .bind(&request.run_id.0)
+        .bind(&request.tool_request.workspace_id.0)
+        .bind(&request.tool_request.run_id.0)
         .bind(action_id)
         .bind(i64::try_from(request.version)?)
         .bind(serde_json::to_string(request)?)
-        .bind(request.requested_at.0)
+        .bind(request.tool_request.requested_at.0)
         .execute(&mut *tx)
         .await?;
 
         let now = now();
         let updated = sqlx::query(
-            "UPDATE runs SET status = 'awaiting_input', updated_at = ? WHERE run_id = ? AND status = 'running'",
+            "UPDATE runs SET status = 'awaiting_input', updated_at = $1 WHERE run_id = $2 AND status = 'running'",
         )
         .bind(now.0)
-        .bind(&request.run_id.0)
+        .bind(&request.tool_request.run_id.0)
         .execute(&mut *tx)
         .await?;
         ensure!(
@@ -889,10 +932,10 @@ impl SessionStorage {
 
         let status_event = append_event_in_transaction(
             &mut tx,
-            request.workspace_id.clone(),
+            request.tool_request.workspace_id.clone(),
             Some(session_id.clone()),
             WorkspaceEventData::RunStatusChanged(RunStatusChanged {
-                run_id: request.run_id.clone(),
+                run_id: request.tool_request.run_id.clone(),
                 previous: RunStatus::Running,
                 current: RunStatus::AwaitingInput,
                 error: None,
@@ -901,7 +944,7 @@ impl SessionStorage {
         .await?;
         let approval_event = append_event_in_transaction(
             &mut tx,
-            request.workspace_id.clone(),
+            request.tool_request.workspace_id.clone(),
             Some(session_id),
             WorkspaceEventData::ApprovalRequested(request.clone()),
         )
@@ -922,7 +965,7 @@ impl SessionStorage {
             SELECT a.workspace_id, a.run_id, a.action_id, r.session_id
             FROM approvals a
             JOIN runs r ON r.run_id = a.run_id
-            WHERE a.approval_id = ?
+            WHERE a.approval_id = $1
             "#,
         )
         .bind(&approval_id.0)
@@ -941,7 +984,7 @@ impl SessionStorage {
 
     async fn cancel_pending_approvals_for_run(&self, run: &DurableRunRecord) -> Result<()> {
         let pool = self.pool().await?;
-        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = crate::database::begin_storage_write(pool).await?;
         let events = cancel_pending_approvals_in_transaction(&mut tx, run, now()).await?;
         tx.commit().await?;
         for event in events {
@@ -954,15 +997,22 @@ impl SessionStorage {
         &self,
         command: &ResolveApprovalCommand,
     ) -> Result<ResolveApprovalResult> {
+        ensure!(
+            !command.command_id.0.trim().is_empty()
+                && command.responded_at.0 > 0
+                && command.expires_at.0 > command.responded_at.0,
+            "approval resolution command metadata is invalid"
+        );
         let pool = self.pool().await?;
-        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = crate::database::begin_storage_write(pool).await?;
         let row = sqlx::query(
             r#"
             SELECT a.workspace_id, a.run_id, a.status, a.version, a.request_json,
                    a.resolution_json, a.resolution_command_json, r.session_id
             FROM approvals a
             JOIN runs r ON r.run_id = a.run_id
-            WHERE a.approval_id = ?
+            WHERE a.approval_id = $1
+            FOR UPDATE OF a
             "#,
         )
         .bind(&command.approval_id.0)
@@ -974,6 +1024,25 @@ impl SessionStorage {
 
         let request: ApprovalRequest =
             serde_json::from_str(&row.try_get::<String, _>("request_json")?)?;
+        validate_tool_request_fact(&request.tool_request)?;
+        ensure!(
+            command.workspace_id == request.tool_request.workspace_id
+                && command.run_id == request.tool_request.run_id
+                && command.tool_request_digest == request.tool_request.request_digest,
+            "approval resolution command bindings do not match the stored tool request"
+        );
+        if effective_tool_risk(&request.tool_request) >= ToolRiskLevel::High
+            && command.decision == ApprovalDecision::Approve
+        {
+            ensure!(
+                matches!(
+                    command.authority,
+                    ApprovalDecisionAuthority::TrustedDevice { .. }
+                ),
+                "high-risk tool approval requires trusted device authority"
+            );
+        }
+
         let current_status = parse_approval_status(row.try_get("status")?)?;
         let current_version = u64::try_from(row.try_get::<i64, _>("version")?)?;
 
@@ -1009,9 +1078,8 @@ impl SessionStorage {
             }));
         }
         let resolved_at = now();
-        let expired = request
-            .expires_at
-            .is_some_and(|expires_at| expires_at.0 <= resolved_at.0);
+        let expired = request.tool_request.expires_at.0 <= resolved_at.0
+            || command.expires_at.0 <= resolved_at.0;
         let status = if expired {
             ApprovalStatus::Expired
         } else {
@@ -1026,15 +1094,15 @@ impl SessionStorage {
         let resolution = ApprovalResolution {
             approval_id: command.approval_id.clone(),
             status,
-            resolved_by_device_id: (!expired).then(|| command.device_id.clone()),
+            authority: (!expired).then(|| command.authority.clone()),
             resolved_at,
             version,
         };
         let updated = sqlx::query(
             r#"
             UPDATE approvals
-            SET status = ?, version = ?, resolution_json = ?, resolution_command_json = ?, resolved_at = ?
-            WHERE approval_id = ? AND status = 'pending' AND version = ?
+            SET status = $1, version = $2, resolution_json = $3, resolution_command_json = $4, resolved_at = $5
+            WHERE approval_id = $6 AND status = 'pending' AND version = $7
             "#,
         )
         .bind(approval_status_text(status))
@@ -1052,7 +1120,7 @@ impl SessionStorage {
         );
 
         let resumed = sqlx::query(
-            "UPDATE runs SET status = 'running', updated_at = ? WHERE run_id = ? AND status = 'awaiting_input'",
+            "UPDATE runs SET status = 'running', updated_at = $1 WHERE run_id = $2 AND status = 'awaiting_input'",
         )
         .bind(resolved_at.0)
         .bind(row.try_get::<String, _>("run_id")?)
@@ -1077,7 +1145,7 @@ impl SessionStorage {
             workspace_id,
             Some(session_id),
             WorkspaceEventData::RunStatusChanged(RunStatusChanged {
-                run_id: request.run_id,
+                run_id: request.tool_request.run_id,
                 previous: RunStatus::AwaitingInput,
                 current: RunStatus::Running,
                 error: None,
@@ -1107,9 +1175,9 @@ impl SessionStorage {
             r#"
             SELECT event_id, workspace_id, event_seq, session_id, occurred_at, event_json
             FROM workspace_events
-            WHERE workspace_id = ? AND event_seq > ?
+            WHERE workspace_id = $1 AND event_seq > $2
             ORDER BY event_seq
-            LIMIT ?
+            LIMIT $3
             "#,
         )
         .bind(&workspace_id.0)
@@ -1123,7 +1191,7 @@ impl SessionStorage {
 }
 
 async fn ensure_conversation_revision(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut Transaction<'_, Postgres>,
     workspace_id: &WorkspaceId,
     session_id: &SessionId,
     expected_revision: u64,
@@ -1132,7 +1200,7 @@ async fn ensure_conversation_revision(
         r#"
         SELECT COALESCE(MAX(event_seq), 0)
         FROM workspace_events
-        WHERE workspace_id = ? AND session_id = ?
+        WHERE workspace_id = $1 AND session_id = $2
         "#,
     )
     .bind(&workspace_id.0)
@@ -1146,12 +1214,12 @@ async fn ensure_conversation_revision(
 }
 
 async fn cancel_pending_approvals_in_transaction(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut Transaction<'_, Postgres>,
     run: &DurableRunRecord,
     resolved_at: UnixMillis,
 ) -> Result<Vec<WorkspaceEvent>> {
     let pending = sqlx::query(
-        "SELECT approval_id, version FROM approvals WHERE run_id = ? AND status = 'pending'",
+        "SELECT approval_id, version FROM approvals WHERE run_id = $1 AND status = 'pending'",
     )
     .bind(&run.run_id.0)
     .fetch_all(&mut **tx)
@@ -1166,15 +1234,15 @@ async fn cancel_pending_approvals_in_transaction(
         let resolution = ApprovalResolution {
             approval_id: approval_id.clone(),
             status: ApprovalStatus::Cancelled,
-            resolved_by_device_id: None,
+            authority: None,
             resolved_at,
             version,
         };
         let updated = sqlx::query(
             r#"
             UPDATE approvals
-            SET status = 'cancelled', version = ?, resolution_json = ?, resolved_at = ?
-            WHERE approval_id = ? AND status = 'pending' AND version = ?
+            SET status = 'cancelled', version = $1, resolution_json = $2, resolved_at = $3
+            WHERE approval_id = $4 AND status = 'pending' AND version = $5
             "#,
         )
         .bind(i64::try_from(version)?)
@@ -1202,13 +1270,13 @@ async fn cancel_pending_approvals_in_transaction(
 }
 
 async fn append_event_in_transaction(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut Transaction<'_, Postgres>,
     workspace_id: WorkspaceId,
     session_id: Option<SessionId>,
     data: WorkspaceEventData,
 ) -> Result<WorkspaceEvent> {
     let sequence: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(MAX(event_seq), 0) + 1 FROM workspace_events WHERE workspace_id = ?",
+        "SELECT COALESCE(MAX(event_seq), 0) + 1 FROM workspace_events WHERE workspace_id = $1",
     )
     .bind(&workspace_id.0)
     .fetch_one(&mut **tx)
@@ -1226,7 +1294,7 @@ async fn append_event_in_transaction(
         r#"
         INSERT INTO workspace_events (
             event_id, workspace_id, event_seq, session_id, occurred_at, event_json
-        ) VALUES (?, ?, ?, ?, ?, ?)
+        ) VALUES ($1, $2, $3, $4, $5, $6)
         "#,
     )
     .bind(&event.event_id.0)
@@ -1237,10 +1305,11 @@ async fn append_event_in_transaction(
     .bind(serde_json::to_string(&event.data)?)
     .execute(&mut **tx)
     .await?;
+    append_runtime_fact_in_transaction(tx, &event).await?;
     Ok(event)
 }
 
-fn run_from_row(row: sqlx::sqlite::SqliteRow) -> Result<DurableRunRecord> {
+fn run_from_row(row: sqlx::postgres::PgRow) -> Result<DurableRunRecord> {
     let error = row
         .try_get::<Option<String>, _>("error_json")?
         .map(|json| serde_json::from_str(&json))
@@ -1259,7 +1328,7 @@ fn run_from_row(row: sqlx::sqlite::SqliteRow) -> Result<DurableRunRecord> {
     })
 }
 
-fn event_from_row(row: sqlx::sqlite::SqliteRow) -> Result<WorkspaceEvent> {
+fn event_from_row(row: sqlx::postgres::PgRow) -> Result<WorkspaceEvent> {
     let sequence = u64::try_from(row.try_get::<i64, _>("event_seq")?)?;
     Ok(WorkspaceEvent {
         event_id: EventId(row.try_get("event_id")?),
@@ -1345,4 +1414,363 @@ fn is_terminal(status: RunStatus) -> bool {
 
 fn now() -> UnixMillis {
     UnixMillis(chrono::Utc::now().timestamp_millis())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::schema;
+    use praxis_protocol::{WorkspaceStatus, WorkspaceStatusChanged};
+
+    async fn local_pool() -> sqlx::Pool<Postgres> {
+        let directory = tempfile::tempdir().unwrap();
+        let pool = crate::database::open(directory.path(), "durable-test", false)
+            .await
+            .unwrap();
+        schema::create(&pool).await.unwrap();
+        pool
+    }
+
+    fn lifecycle_event() -> WorkspaceEventData {
+        WorkspaceEventData::WorkspaceStatusChanged(WorkspaceStatusChanged {
+            previous: WorkspaceStatus::Starting,
+            current: WorkspaceStatus::Ready,
+            reason: Some("must-not-enter-the-fact-outbox".to_owned()),
+        })
+    }
+
+    #[tokio::test]
+    async fn workspace_event_and_runtime_fact_commit_atomically() {
+        let pool = local_pool().await;
+        let workspace_id = WorkspaceId("workspace-1".to_owned());
+        let mut tx = crate::database::begin_storage_write(&pool).await.unwrap();
+        append_event_in_transaction(&mut tx, workspace_id.clone(), None, lifecycle_event())
+            .await
+            .unwrap();
+
+        let event_count = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM workspace_events")
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        let fact_count = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM runtime_fact_outbox")
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        assert_eq!((event_count, fact_count), (1, 1));
+        tx.rollback().await.unwrap();
+
+        let event_count = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM workspace_events")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let fact_count = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM runtime_fact_outbox")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!((event_count, fact_count), (0, 0));
+
+        let mut tx = crate::database::begin_storage_write(&pool).await.unwrap();
+        let event = append_event_in_transaction(&mut tx, workspace_id, None, lifecycle_event())
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+
+        let stored = sqlx::query(
+            "SELECT source_event_seq, fact_json FROM runtime_fact_outbox WHERE fact_id = $1",
+        )
+        .bind(&event.event_id.0)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(stored.try_get::<i64, _>("source_event_seq").unwrap(), 1);
+        assert!(!stored
+            .try_get::<String, _>("fact_json")
+            .unwrap()
+            .contains("must-not-enter-the-fact-outbox"));
+    }
+
+    #[tokio::test]
+    async fn outbox_failure_rolls_back_the_source_event() {
+        let pool = local_pool().await;
+        sqlx::query("DROP TABLE runtime_fact_outbox")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut tx = crate::database::begin_storage_write(&pool).await.unwrap();
+        let result = append_event_in_transaction(
+            &mut tx,
+            WorkspaceId("workspace-1".to_owned()),
+            None,
+            lifecycle_event(),
+        )
+        .await;
+        assert!(result.is_err());
+        tx.rollback().await.unwrap();
+
+        let event_count = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM workspace_events")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(event_count, 0);
+    }
+
+    async fn setup_running_run(
+        tool_name: &str,
+        origin: praxis_protocol::ToolRequestOrigin,
+        ttl_millis: i64,
+    ) -> (
+        tempfile::TempDir,
+        Arc<SessionStorage>,
+        WorkspaceId,
+        SessionId,
+        RunId,
+        ApprovalId,
+        praxis_protocol::ToolRequestFact,
+    ) {
+        use crate::config::GooseMode;
+        use crate::session::tool_request_fact::{build_tool_request_fact, ToolRequestFactInput};
+        use crate::session::{SessionManager, SessionType};
+
+        let root = tempfile::tempdir().unwrap();
+        let manager = SessionManager::new(root.path().to_path_buf());
+        let session = manager
+            .create_session(
+                root.path().to_path_buf(),
+                "Approval test".to_owned(),
+                SessionType::User,
+                GooseMode::Auto,
+            )
+            .await
+            .unwrap();
+        let storage = manager.storage();
+        let session_id = SessionId(session.id);
+        let run_id = RunId(format!("run-{}", uuid::Uuid::now_v7()));
+        storage
+            .create_run(&session.workspace_id, &session_id, &run_id)
+            .await
+            .unwrap();
+        storage
+            .transition_run(&run_id, RunStatus::Queued, RunStatus::Running, None)
+            .await
+            .unwrap();
+        let requested_at = now();
+        let expires_at = UnixMillis(requested_at.0 + ttl_millis);
+        let mut arguments = serde_json::Map::new();
+        arguments.insert(
+            "command".to_owned(),
+            serde_json::json!("echo super-secret-value"),
+        );
+        let tool_request = build_tool_request_fact(ToolRequestFactInput {
+            workspace_id: &session.workspace_id,
+            session_id: &session_id,
+            run_id: &run_id,
+            origin,
+            provider: "codex-acp",
+            tool_name,
+            arguments: &arguments,
+            requested_at,
+            expires_at,
+        })
+        .unwrap();
+        let approval_id = ApprovalId(format!("approval-{}", uuid::Uuid::now_v7()));
+        storage
+            .create_approval(
+                &ApprovalRequest {
+                    approval_id: approval_id.clone(),
+                    tool_request: tool_request.clone(),
+                    version: 0,
+                },
+                "action-1",
+            )
+            .await
+            .unwrap();
+        (
+            root,
+            storage.clone(),
+            session.workspace_id,
+            session_id,
+            run_id,
+            approval_id,
+            tool_request,
+        )
+    }
+
+    #[tokio::test]
+    async fn high_risk_approval_rejects_enterprise_policy_approve_and_accepts_deny_or_trusted_device(
+    ) {
+        use praxis_protocol::{DeviceId, ToolRequestOrigin};
+
+        let (_root, storage, workspace_id, _session_id, run_id, approval_id, tool_request) =
+            setup_running_run("shell", ToolRequestOrigin::ExternalCodingAgent, 60_000).await;
+        let responded_at = now();
+
+        let policy_approve = ResolveApprovalCommand {
+            command_id: CommandId("cmd-policy-approve".to_owned()),
+            approval_id: approval_id.clone(),
+            expected_version: 0,
+            workspace_id: workspace_id.clone(),
+            run_id: run_id.clone(),
+            tool_request_digest: tool_request.request_digest.clone(),
+            authority: ApprovalDecisionAuthority::EnterprisePolicy {
+                tenant_id: "tenant-1".to_owned(),
+                policy_revision: "policy-1".to_owned(),
+            },
+            decision: ApprovalDecision::Approve,
+            responded_at,
+            expires_at: UnixMillis(responded_at.0 + 60_000),
+        };
+        assert!(storage.resolve_approval(&policy_approve).await.is_err());
+
+        let tampered_digest = ResolveApprovalCommand {
+            command_id: CommandId("cmd-tampered".to_owned()),
+            tool_request_digest: "0".repeat(64),
+            authority: ApprovalDecisionAuthority::TrustedDevice {
+                tenant_id: "tenant-1".to_owned(),
+                user_id: "user-1".to_owned(),
+                device_id: DeviceId("device-a".to_owned()),
+                authorization_revision: "auth-1".to_owned(),
+                device_key_fingerprint: "a".repeat(64),
+                policy_revision: "policy-1".to_owned(),
+            },
+            ..policy_approve.clone()
+        };
+        assert!(storage.resolve_approval(&tampered_digest).await.is_err());
+
+        let policy_deny = ResolveApprovalCommand {
+            command_id: CommandId("cmd-policy-deny".to_owned()),
+            decision: ApprovalDecision::Deny,
+            ..policy_approve
+        };
+        let denied = storage.resolve_approval(&policy_deny).await.unwrap();
+        assert!(matches!(
+            denied,
+            ResolveApprovalResult::Accepted(ApprovalResolution {
+                status: ApprovalStatus::Denied,
+                ..
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn multi_device_race_accepts_only_first_valid_approval_and_conflicts_second() {
+        use praxis_protocol::{DeviceId, ToolRequestOrigin};
+
+        let (_root, storage, workspace_id, _session_id, run_id, approval_id, tool_request) =
+            setup_running_run("shell", ToolRequestOrigin::ExternalCodingAgent, 60_000).await;
+        let responded_at = now();
+
+        let make_command =
+            |device: &str, cmd: &str, decision: ApprovalDecision| ResolveApprovalCommand {
+                command_id: CommandId(cmd.to_owned()),
+                approval_id: approval_id.clone(),
+                expected_version: 0,
+                workspace_id: workspace_id.clone(),
+                run_id: run_id.clone(),
+                tool_request_digest: tool_request.request_digest.clone(),
+                authority: ApprovalDecisionAuthority::TrustedDevice {
+                    tenant_id: "tenant-1".to_owned(),
+                    user_id: "user-1".to_owned(),
+                    device_id: DeviceId(device.to_owned()),
+                    authorization_revision: "auth-1".to_owned(),
+                    device_key_fingerprint: "c".repeat(64),
+                    policy_revision: "policy-1".to_owned(),
+                },
+                decision,
+                responded_at,
+                expires_at: UnixMillis(responded_at.0 + 60_000),
+            };
+
+        let device_a = make_command("device-a", "cmd-device-a", ApprovalDecision::Approve);
+        let device_b = make_command("device-b", "cmd-device-b", ApprovalDecision::Deny);
+        let device_c = make_command("device-c", "cmd-device-c", ApprovalDecision::Approve);
+
+        let (res_a, res_b, res_c) = tokio::join!(
+            storage.resolve_approval(&device_a),
+            storage.resolve_approval(&device_b),
+            storage.resolve_approval(&device_c),
+        );
+        let results = [res_a.unwrap(), res_b.unwrap(), res_c.unwrap()];
+        let accepted_count = results
+            .iter()
+            .filter(|result| matches!(result, ResolveApprovalResult::Accepted(_)))
+            .count();
+        let conflict_count = results
+            .iter()
+            .filter(|result| matches!(result, ResolveApprovalResult::Conflict(_)))
+            .count();
+        assert_eq!(accepted_count, 1, "exactly one device must win the race");
+        assert_eq!(conflict_count, 2, "all losing devices must get Conflict");
+
+        let facts = storage
+            .get_runtime_facts(&workspace_id, None, 100)
+            .await
+            .unwrap();
+        let resolved_facts = facts
+            .iter()
+            .filter(|fact| {
+                matches!(
+                    fact.data,
+                    praxis_protocol::RuntimeFactData::ApprovalResolved(_)
+                )
+            })
+            .count();
+        assert_eq!(
+            resolved_facts, 1,
+            "fact outbox must emit exactly one approval_resolved fact"
+        );
+        for fact in &facts {
+            let encoded = serde_json::to_string(fact).unwrap();
+            assert!(!encoded.contains("super-secret-value"));
+            assert!(!encoded.contains("device-a"));
+            assert!(!encoded.contains("device-b"));
+            assert!(!encoded.contains("device-c"));
+        }
+        // Verify strictly monotonic sequence cursor pagination
+        let mut prev = 0;
+        for fact in &facts {
+            assert!(fact.source_sequence.0 > prev);
+            prev = fact.source_sequence.0;
+        }
+        let after_second = storage
+            .get_runtime_facts(&workspace_id, Some(EventSequence(2)), 100)
+            .await
+            .unwrap();
+        assert!(after_second.iter().all(|fact| fact.source_sequence.0 > 2));
+    }
+
+    #[tokio::test]
+    async fn expired_approval_command_resolves_as_expired() {
+        use praxis_protocol::{DeviceId, ToolRequestOrigin};
+
+        let (_root, storage, workspace_id, _session_id, run_id, approval_id, tool_request) =
+            setup_running_run("shell", ToolRequestOrigin::ExternalCodingAgent, 60_000).await;
+        let past_command = ResolveApprovalCommand {
+            command_id: CommandId("cmd-expired".to_owned()),
+            approval_id,
+            expected_version: 0,
+            workspace_id,
+            run_id,
+            tool_request_digest: tool_request.request_digest,
+            authority: ApprovalDecisionAuthority::TrustedDevice {
+                tenant_id: "tenant-1".to_owned(),
+                user_id: "user-1".to_owned(),
+                device_id: DeviceId("device-a".to_owned()),
+                authorization_revision: "auth-1".to_owned(),
+                device_key_fingerprint: "d".repeat(64),
+                policy_revision: "policy-1".to_owned(),
+            },
+            decision: ApprovalDecision::Approve,
+            responded_at: UnixMillis(100),
+            expires_at: UnixMillis(200),
+        };
+        let outcome = storage.resolve_approval(&past_command).await.unwrap();
+        assert!(matches!(
+            outcome,
+            ResolveApprovalResult::Expired(ApprovalResolution {
+                status: ApprovalStatus::Expired,
+                authority: None,
+                ..
+            })
+        ));
+    }
 }

@@ -369,13 +369,30 @@ fn configured_live_voice_enabled() -> bool {
 }
 
 #[cfg(feature = "live-voice")]
-#[derive(Debug, PartialEq)]
+#[derive(PartialEq)]
 struct LiveVoiceSettings {
     api_key: String,
     endpoint: Option<String>,
     model: Option<String>,
     voice: String,
     instructions: Option<String>,
+}
+
+#[cfg(feature = "live-voice")]
+impl std::fmt::Debug for LiveVoiceSettings {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("LiveVoiceSettings")
+            .field("api_key", &"[REDACTED]")
+            .field("endpoint", &self.endpoint.as_ref().map(|_| "[REDACTED]"))
+            .field("model", &self.model)
+            .field("voice", &self.voice)
+            .field(
+                "instructions",
+                &self.instructions.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
 }
 
 #[cfg(feature = "live-voice")]

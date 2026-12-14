@@ -22,6 +22,7 @@ use crate::errors::ProviderError;
 use crate::formats::databricks::create_request_for_provider;
 pub use crate::formats::databricks::DATABRICKS_PROVIDER_NAME;
 use crate::formats::openai_responses::create_responses_request;
+use crate::http_status::read_json_response;
 use crate::model::ModelConfig;
 use crate::openai_compatible::{handle_status, stream_openai_compat, stream_responses_compat};
 use crate::request_log::{start_log, LoggerHandleExt};
@@ -77,25 +78,15 @@ pub const DATABRICKS_DEFAULT_MODEL: &str = "databricks-claude-sonnet-4";
 pub const DATABRICKS_DOC_URL: &str =
     "https://docs.databricks.com/en/generative-ai/external-models/index.html";
 
-#[derive(serde::Serialize)]
 pub struct DatabricksProvider {
-    #[serde(skip)]
     api_client: ApiClient,
-    #[serde(skip)]
     host: String,
-    auth: DatabricksAuth,
     image_format: ImageFormat,
-    #[serde(skip)]
     retry_config: RetryConfig,
-    #[serde(skip)]
     name: String,
-    #[serde(skip)]
     token_cache: Arc<Mutex<Option<String>>>,
-    #[serde(skip)]
     instance_id: Option<String>,
-    #[serde(skip)]
     refresh_hook: Option<DatabricksRefreshHook>,
-    #[serde(skip)]
     session_id_provider: Option<DatabricksSessionIdProvider>,
 }
 
@@ -142,7 +133,6 @@ impl DatabricksProvider {
         Ok(Self {
             api_client,
             host,
-            auth,
             image_format: ImageFormat::OpenAi,
             retry_config,
             name: DATABRICKS_PROVIDER_NAME.to_string(),
@@ -153,29 +143,39 @@ impl DatabricksProvider {
         })
     }
 
-    pub fn load_retry_config(get_param: impl Fn(&str) -> Option<String>) -> RetryConfig {
-        let max_retries = get_param("DATABRICKS_MAX_RETRIES")
-            .and_then(|v| v.parse::<usize>().ok())
+    pub fn load_retry_config(
+        get_param: impl Fn(&str) -> Result<Option<String>>,
+    ) -> Result<RetryConfig> {
+        let max_retries = get_param("DATABRICKS_MAX_RETRIES")?
+            .map(|value| value.parse::<usize>())
+            .transpose()?
             .unwrap_or(DEFAULT_MAX_RETRIES);
 
-        let initial_interval_ms = get_param("DATABRICKS_INITIAL_RETRY_INTERVAL_MS")
-            .and_then(|v| v.parse::<u64>().ok())
+        let initial_interval_ms = get_param("DATABRICKS_INITIAL_RETRY_INTERVAL_MS")?
+            .map(|value| value.parse::<u64>())
+            .transpose()?
             .unwrap_or(DEFAULT_INITIAL_RETRY_INTERVAL_MS);
 
-        let backoff_multiplier = get_param("DATABRICKS_BACKOFF_MULTIPLIER")
-            .and_then(|v| v.parse::<f64>().ok())
+        let backoff_multiplier = get_param("DATABRICKS_BACKOFF_MULTIPLIER")?
+            .map(|value| value.parse::<f64>())
+            .transpose()?
             .unwrap_or(DEFAULT_BACKOFF_MULTIPLIER);
+        anyhow::ensure!(
+            backoff_multiplier.is_finite() && backoff_multiplier > 0.0,
+            "DATABRICKS_BACKOFF_MULTIPLIER must be a positive finite number"
+        );
 
-        let max_interval_ms = get_param("DATABRICKS_MAX_RETRY_INTERVAL_MS")
-            .and_then(|v| v.parse::<u64>().ok())
+        let max_interval_ms = get_param("DATABRICKS_MAX_RETRY_INTERVAL_MS")?
+            .map(|value| value.parse::<u64>())
+            .transpose()?
             .unwrap_or(DEFAULT_MAX_RETRY_INTERVAL_MS);
 
-        RetryConfig::new(
+        Ok(RetryConfig::new(
             max_retries,
             initial_interval_ms,
             backoff_multiplier,
             max_interval_ms,
-        )
+        ))
     }
 
     fn is_claude_model(model_name: &str) -> bool {
@@ -358,20 +358,11 @@ impl DatabricksProvider {
                 ))
             })?;
 
-        if !response.status().is_success() {
-            let status = response.status();
-            let detail = response.text().await.unwrap_or_default();
-            return Err(ProviderError::RequestFailed(format!(
-                "Failed to fetch Databricks endpoint metadata: {} {}",
-                status, detail
-            )));
-        }
-
-        let json: Value = response.json().await.map_err(|e| {
-            ProviderError::RequestFailed(format!(
-                "Failed to parse Databricks endpoint metadata: {}",
-                e
-            ))
+        let response = handle_status(response).await?;
+        let json: Value = read_json_response(response).await.map_err(|_| {
+            ProviderError::RequestFailed(
+                "Databricks endpoint metadata response is invalid".to_string(),
+            )
         })?;
 
         Self::endpoint_info_from_value(&json).ok_or_else(|| {
@@ -668,8 +659,8 @@ impl Provider for DatabricksProvider {
                     handle_status(resp).await
                 })
                 .await
-                .inspect_err(|e| {
-                    let _ = log.error(e);
+                .inspect_err(|_| {
+                    let _ = log.request_failed();
                 })?;
 
             stream_responses_compat(response, log)
@@ -749,12 +740,12 @@ impl Provider for DatabricksProvider {
                         handle_status(resp).await
                     })
                     .await
-                    .inspect_err(|e| {
-                        let _ = log.error(e);
+                    .inspect_err(|_| {
+                        let _ = log.request_failed();
                     })?
                 }
                 Err(e) => {
-                    let _ = log.error(&e);
+                    let _ = log.request_failed();
                     return Err(e);
                 }
                 Ok(resp) => resp,
@@ -783,17 +774,9 @@ impl Provider for DatabricksProvider {
                 ProviderError::RequestFailed(format!("Failed to fetch Databricks models: {}", e))
             })?;
 
-        if !response.status().is_success() {
-            let status = response.status();
-            let detail = response.text().await.unwrap_or_default();
-            return Err(ProviderError::RequestFailed(format!(
-                "Failed to fetch Databricks models: {} {}",
-                status, detail
-            )));
-        }
-
-        let json: Value = response.json().await.map_err(|e| {
-            ProviderError::RequestFailed(format!("Failed to parse Databricks API response: {}", e))
+        let response = handle_status(response).await?;
+        let json: Value = read_json_response(response).await.map_err(|_| {
+            ProviderError::RequestFailed("Databricks models response is invalid".to_string())
         })?;
 
         let endpoints = json
@@ -835,6 +818,46 @@ impl Provider for DatabricksProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_config_defaults_only_when_values_are_absent() {
+        let config = DatabricksProvider::load_retry_config(|_| Ok(None)).unwrap();
+
+        assert_eq!(config.max_retries, DEFAULT_MAX_RETRIES);
+        assert_eq!(
+            config.initial_interval_ms,
+            DEFAULT_INITIAL_RETRY_INTERVAL_MS
+        );
+        assert_eq!(config.backoff_multiplier, DEFAULT_BACKOFF_MULTIPLIER);
+        assert_eq!(config.max_interval_ms, DEFAULT_MAX_RETRY_INTERVAL_MS);
+    }
+
+    #[test]
+    fn retry_config_propagates_reader_and_parse_failures() {
+        assert!(DatabricksProvider::load_retry_config(|_| {
+            Err(anyhow::anyhow!("sealed configuration is unavailable"))
+        })
+        .is_err());
+
+        assert!(DatabricksProvider::load_retry_config(|key| {
+            Ok((key == "DATABRICKS_MAX_RETRIES").then(|| "three".to_string()))
+        })
+        .is_err());
+    }
+
+    #[test]
+    fn retry_config_rejects_non_finite_or_non_positive_backoff() {
+        for value in ["NaN", "inf", "-1", "0"] {
+            let result = DatabricksProvider::load_retry_config(|key| {
+                Ok((key == "DATABRICKS_BACKOFF_MULTIPLIER").then(|| value.to_string()))
+            });
+
+            assert!(
+                result.is_err(),
+                "accepted invalid backoff multiplier {value}"
+            );
+        }
+    }
 
     #[test]
     fn routing_retries_cached_metadata_failures() {

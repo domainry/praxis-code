@@ -72,8 +72,6 @@ The following settings can be configured at the root level of your config.yaml f
 | `SECURITY_PROMPT_CLASSIFIER_ENABLED` | Enable ML-based prompt injection detection for advanced threat identification | true/false | false | No |
 | `SECURITY_PROMPT_CLASSIFIER_ENDPOINT` | Classification endpoint URL for ML-based prompt injection detection | URL (e.g., "https://api.example.com/classify") | None | No |
 | `SECURITY_PROMPT_CLASSIFIER_TOKEN` | Authentication token for `SECURITY_PROMPT_CLASSIFIER_ENDPOINT` | String | None | No |
-| `GOOSE_TELEMETRY_ENABLED` | Enable [anonymous usage data](/docs/guides/usage-data) collection | true/false | false | No |
-
 Additional [environment variables](/docs/guides/environment-variables) may also be supported in config.yaml.
 
 With `GOOSE_TOOL_DEFERRAL: lookup`, the model calls `enable_tools` to load MCP tool schemas on demand; platform tools remain available immediately. `GOOSE_TOOL_DEFERRAL_ALWAYS_LOAD` keeps selected tools eager using their exact model-visible names, including extension prefixes. Whitespace around comma-separated entries is ignored. This list has no effect unless deferral is enabled and does not override availability, visibility, or permissions.
@@ -158,13 +156,6 @@ extensions:
     bundled: true
     timeout: 300
 
-  computercontroller:
-    type: platform
-    name: computercontroller
-    display_name: Computer Controller
-    enabled: true
-    bundled: true
-
   filesystem:
     type: stdio
     name: filesystem
@@ -185,6 +176,16 @@ extensions:
     envs: {}
     timeout: 300
 ```
+
+Extension configuration stores references, never credential values. `envs`
+may be empty or map a process variable to one exact key declared by
+`env_keys` (for example `API_TOKEN: ${REMOTE_API_TOKEN}`). Every custom HTTP
+header and every non-empty remote URI query value must also be one exact
+declared reference; the referenced header secret contains the complete wire
+value such as `Bearer …`. Remote URIs require HTTPS except for literal
+loopback HTTP. Credential-bearing stdio arguments such as `--token` or
+`--password` are rejected because process arguments are visible outside the
+child process; use secret-backed environment variables instead.
 
 ### Tool Filtering
 
@@ -225,7 +226,7 @@ slash_commands:
   - command: "run-tests"
     recipe_path: "/path/to/recipe.yaml"
   - command: "daily-standup"
-    recipe_path: "/Users/me/.local/share/goose/recipes/standup.yaml"
+    recipe_path: "/Users/me/.local/share/praxis-code/recipes/standup.yaml"
 ```
 
 ## Configuration Priority

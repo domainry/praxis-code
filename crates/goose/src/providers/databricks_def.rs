@@ -53,11 +53,12 @@ impl ProviderDef for DatabricksProviderDef {
 pub async fn from_env(tls_config: Option<TlsConfig>) -> Result<DatabricksProvider> {
     let config = Config::global();
     let host = load_host(config)?;
-    let retry_config = DatabricksProvider::load_retry_config(|key| config.get_param(key).ok());
-    let auth = if let Ok(api_key) = config.get_secret("DATABRICKS_TOKEN") {
-        DatabricksAuth::token(api_key)
-    } else {
-        DatabricksAuth::oauth(host.clone())
+    let retry_config =
+        DatabricksProvider::load_retry_config(|key| Ok(config.get_optional_param::<String>(key)?))?;
+    let auth = match config.get_secret("DATABRICKS_TOKEN") {
+        Ok(api_key) => DatabricksAuth::token(api_key),
+        Err(ConfigError::NotFound(_)) => DatabricksAuth::oauth(host.clone()),
+        Err(error) => return Err(error.into()),
     };
 
     DatabricksProvider::new(
@@ -68,7 +69,7 @@ pub async fn from_env(tls_config: Option<TlsConfig>) -> Result<DatabricksProvide
         Some(oauth_token_provider()),
         Some(token_resolver()),
         Some(crate::session_context::session_id_request_builder()),
-        resolve_instance_id(),
+        resolve_instance_id()?,
         Some(refresh_hook()),
         Some(session_id_provider()),
     )
@@ -79,32 +80,26 @@ pub async fn cleanup() -> Result<()> {
 }
 
 fn load_host(config: &Config) -> Result<String> {
-    let mut host: Result<String, ConfigError> = config.get_param("DATABRICKS_HOST");
-    if host.is_err() {
-        host = config.get_secret("DATABRICKS_HOST")
-    }
-
-    host.map_err(|_| {
-        ConfigError::NotFound(
-            "Did not find DATABRICKS_HOST in either config file or keyring".to_string(),
-        )
-        .into()
+    config.get_param("DATABRICKS_HOST").map_err(|_| {
+        ConfigError::NotFound("DATABRICKS_HOST is unavailable or invalid".to_string()).into()
     })
 }
 
-fn resolve_instance_id() -> Option<String> {
+fn resolve_instance_id() -> Result<Option<String>> {
     let enabled = Config::global()
-        .get_param::<bool>("GOOSE_DATABRICKS_CLIENT_REQUEST_ID")
+        .get_optional_param::<bool>("GOOSE_DATABRICKS_CLIENT_REQUEST_ID")?
         .unwrap_or(false);
-    enabled.then(|| crate::instance_id::get_instance_id().to_string())
+    Ok(enabled.then(|| crate::instance_id::get_instance_id().to_string()))
 }
 
 fn token_resolver() -> DatabricksTokenResolver {
-    Arc::new(|| {
-        Config::global()
-            .get_secret::<String>("DATABRICKS_TOKEN")
-            .ok()
-    })
+    Arc::new(
+        || match Config::global().get_secret::<String>("DATABRICKS_TOKEN") {
+            Ok(token) => Ok(Some(token)),
+            Err(ConfigError::NotFound(_)) => Ok(None),
+            Err(error) => Err(error.into()),
+        },
+    )
 }
 
 fn refresh_hook() -> DatabricksRefreshHook {

@@ -135,10 +135,10 @@ where
                 if should_retry(&error, config) && attempts < config.max_retries {
                     attempts += 1;
                     tracing::warn!(
-                        "Request failed, retrying ({}/{}): {:?}",
-                        attempts,
-                        config.max_retries,
-                        error
+                        attempt = attempts,
+                        maximum_attempts = config.max_retries,
+                        error_type = error.telemetry_type(),
+                        "Provider request failed; retrying"
                     );
 
                     let delay = match &error {
@@ -219,15 +219,15 @@ impl<P: Provider> ProviderRetry for P {
                         match self.refresh_credentials().await {
                             Ok(()) => {
                                 tracing::warn!(
-                                    "Credentials refreshed after auth error, retrying: {:?}",
-                                    error
+                                    error_type = error.telemetry_type(),
+                                    "Provider credentials refreshed after authentication failure; retrying"
                                 );
                                 continue;
                             }
                             Err(refresh_err) => {
                                 tracing::warn!(
-                                    "Credential refresh failed, returning original auth error: {:?}",
-                                    refresh_err
+                                    error_type = refresh_err.telemetry_type(),
+                                    "Provider credential refresh failed"
                                 );
                             }
                         }
@@ -236,10 +236,10 @@ impl<P: Provider> ProviderRetry for P {
                     if should_retry(&error, &config) && attempts < config.max_retries {
                         attempts += 1;
                         tracing::warn!(
-                            "Request failed, retrying ({}/{}): {:?}",
-                            attempts,
-                            config.max_retries,
-                            error
+                            attempt = attempts,
+                            maximum_attempts = config.max_retries,
+                            error_type = error.telemetry_type(),
+                            "Provider request failed; retrying"
                         );
 
                         let delay = match &error {
@@ -250,17 +250,8 @@ impl<P: Provider> ProviderRetry for P {
                             _ => config.delay_for_attempt(attempts),
                         };
 
-                        let skip_backoff = std::env::var("GOOSE_PROVIDER_SKIP_BACKOFF")
-                            .unwrap_or_default()
-                            .parse::<bool>()
-                            .unwrap_or(false);
-
-                        if skip_backoff {
-                            tracing::info!("Skipping backoff due to GOOSE_PROVIDER_SKIP_BACKOFF");
-                        } else {
-                            tracing::info!("Backing off for {:?} before retry", delay);
-                            sleep(delay).await;
-                        }
+                        tracing::info!("Backing off for {:?} before retry", delay);
+                        sleep(delay).await;
                         continue;
                     }
 

@@ -1,5 +1,5 @@
 use chrono::Utc;
-use serde_json::{json, Value};
+use serde_json::{json, Number, Value};
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
@@ -31,33 +31,9 @@ pub fn map_level(level: &Level) -> &'static str {
     }
 }
 
-pub fn flatten_metadata(
-    metadata: serde_json::Map<String, Value>,
-) -> serde_json::Map<String, Value> {
-    let mut flattened = serde_json::Map::new();
-    for (key, value) in metadata {
-        match value {
-            Value::String(s) => {
-                flattened.insert(key, json!(s));
-            }
-            Value::Object(mut obj) => {
-                if let Some(text) = obj.remove("text") {
-                    flattened.insert(key, text);
-                } else {
-                    flattened.insert(key, json!(obj));
-                }
-            }
-            _ => {
-                flattened.insert(key, value);
-            }
-        }
-    }
-    flattened
-}
-
 pub trait BatchManager: Send + Sync + 'static {
     fn add_event(&mut self, event_type: &str, body: Value);
-    fn send(&mut self) -> Result<(), Box<dyn std::error::Error + Send + Sync>>;
+    fn send(&mut self) -> anyhow::Result<()>;
     fn is_empty(&self) -> bool;
 }
 
@@ -103,6 +79,7 @@ pub struct ObservationLayer {
 impl ObservationLayer {
     pub async fn handle_span(&self, span_id: u64, span_data: SpanData) {
         let observation_id = span_data.observation_id.clone();
+        let metadata = low_sensitivity_metadata(span_data.metadata);
 
         {
             let mut spans = self.span_tracker.lock().await;
@@ -130,7 +107,7 @@ impl ObservationLayer {
                 "name": span_data.name,
                 "startTime": span_data.start_time,
                 "parentObservationId": parent_id,
-                "metadata": span_data.metadata,
+                "metadata": metadata,
                 "level": span_data.level
             }),
         );
@@ -173,7 +150,6 @@ impl ObservationLayer {
                 "id": trace_id,
                 "name": Utc::now().timestamp().to_string(),
                 "timestamp": Utc::now().to_rfc3339(),
-                "input": {},
                 "metadata": {},
                 "tags": [],
                 "public": false
@@ -183,41 +159,9 @@ impl ObservationLayer {
         trace_id
     }
 
-    pub async fn update_trace(&self, updates: serde_json::Map<String, Value>) {
-        let trace_id = self.ensure_trace_id().await;
-        let mut body = json!({ "id": trace_id });
-        for (k, v) in updates {
-            body[k] = v;
-        }
-        let mut batch = self.batch_manager.lock().await;
-        batch.add_event("trace-create", body);
-    }
-
     pub async fn handle_record(&self, span_id: u64, metadata: serde_json::Map<String, Value>) {
-        // Handle trace-level fields by updating the trace itself
-        let trace_fields: Vec<&str> = vec!["trace_input", "trace_output"];
-        let has_trace_fields = trace_fields.iter().any(|f| metadata.contains_key(*f));
-
-        if has_trace_fields {
-            let mut trace_updates = serde_json::Map::new();
-            if let Some(val) = metadata.get("trace_input") {
-                trace_updates.insert("input".to_string(), val.clone());
-            }
-            if let Some(val) = metadata.get("trace_output") {
-                trace_updates.insert("output".to_string(), val.clone());
-            }
-            if !trace_updates.is_empty() {
-                self.update_trace(trace_updates).await;
-            }
-        }
-
-        // Filter out trace-level fields from span metadata
-        let span_metadata: serde_json::Map<String, Value> = metadata
-            .into_iter()
-            .filter(|(k, _)| !trace_fields.contains(&k.as_str()))
-            .collect();
-
-        if span_metadata.is_empty() {
+        let metadata = low_sensitivity_metadata(metadata);
+        if metadata.is_empty() {
             return;
         }
 
@@ -235,43 +179,46 @@ impl ObservationLayer {
                 "type": "SPAN"
             });
 
-            // Handle special fields
-            if let Some(val) = span_metadata.get("input") {
-                update["input"] = val.clone();
-            }
-
-            if let Some(val) = span_metadata.get("output") {
-                update["output"] = val.clone();
-            }
-
-            if let Some(val) = span_metadata.get("model_config") {
-                update["metadata"] = json!({ "model_config": val });
-            }
-
-            // Handle any remaining metadata
-            let remaining_metadata: serde_json::Map<String, Value> = span_metadata
-                .iter()
-                .filter(|(k, _)| !["input", "output", "model_config"].contains(&k.as_str()))
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect();
-
-            if !remaining_metadata.is_empty() {
-                let flattened = flatten_metadata(remaining_metadata);
-                if update.get("metadata").is_some() {
-                    if let Some(obj) = update["metadata"].as_object_mut() {
-                        for (k, v) in flattened {
-                            obj.insert(k, v);
-                        }
-                    }
-                } else {
-                    update["metadata"] = json!(flattened);
-                }
-            }
+            update["metadata"] = Value::Object(metadata);
 
             let mut batch = self.batch_manager.lock().await;
             batch.add_event("span-update", update);
         }
     }
+}
+
+fn low_sensitivity_metadata(
+    metadata: serde_json::Map<String, Value>,
+) -> serde_json::Map<String, Value> {
+    metadata
+        .into_iter()
+        .filter(|(key, value)| low_sensitivity_field(key, value))
+        .collect()
+}
+
+fn low_sensitivity_field(key: &str, value: &Value) -> bool {
+    match key {
+        "gen_ai.operation.name" => value.as_str().is_some_and(safe_code_label),
+        "gen_ai.agent.name" => value.as_str() == Some("goose"),
+        "gen_ai.request.stream" => value.is_boolean(),
+        "gen_ai.request.temperature" => value
+            .as_f64()
+            .is_some_and(|number| number.is_finite() && (-100.0..=100.0).contains(&number)),
+        "gen_ai.request.max_tokens"
+        | "gen_ai.usage.input_tokens"
+        | "gen_ai.usage.output_tokens"
+        | "gen_ai.usage.cache_read.input_tokens"
+        | "gen_ai.usage.cache_creation.input_tokens" => value.as_u64().is_some(),
+        _ => false,
+    }
+}
+
+fn safe_code_label(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
 impl<S> Layer<S> for ObservationLayer
@@ -349,7 +296,9 @@ impl JsonVisitor {
     }
 
     fn insert_value(&mut self, field: &Field, value: Value) {
-        self.recorded_fields.insert(field.name().to_string(), value);
+        if low_sensitivity_field(field.name(), &value) {
+            self.recorded_fields.insert(field.name().to_string(), value);
+        }
     }
 }
 
@@ -367,9 +316,13 @@ impl Visit for JsonVisitor {
     record_field!(record_bool, bool);
     record_field!(record_str, &str);
 
-    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
-        self.insert_value(field, Value::String(format!("{:?}", value)));
+    fn record_f64(&mut self, field: &Field, value: f64) {
+        if let Some(value) = Number::from_f64(value) {
+            self.insert_value(field, Value::Number(value));
+        }
     }
+
+    fn record_debug(&mut self, _field: &Field, _value: &dyn fmt::Debug) {}
 }
 
 #[cfg(test)]
@@ -451,7 +404,7 @@ mod tests {
                 .expect("Failed to send event");
         }
 
-        fn send(&mut self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        fn send(&mut self) -> anyhow::Result<()> {
             Ok(())
         }
 
@@ -512,7 +465,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_record_handling() {
+    async fn sensitive_record_fields_are_dropped() {
         let (fixture, layer) = TestFixture::new().with_test_layer();
         let span_id = 1u64;
         let span_data = create_test_span_data();
@@ -522,23 +475,31 @@ mod tests {
         let mut metadata = serde_json::Map::new();
         metadata.insert("input".to_string(), json!("test input"));
         metadata.insert("output".to_string(), json!("test output"));
-        metadata.insert("custom_field".to_string(), json!("custom value"));
+        metadata.insert("trace_input".to_string(), json!("user prompt"));
+        metadata.insert("trace_output".to_string(), json!("assistant response"));
+        metadata.insert("model_config".to_string(), json!({"api_key": "secret"}));
 
         layer.handle_record(span_id, metadata).await;
         tokio::time::sleep(TEST_WAIT_DURATION).await;
 
         let events = fixture.get_events().await;
-        assert_eq!(events.len(), 3); // trace-create, observation-create, span-update
-
-        let (event_type, body) = &events[2];
-        assert_eq!(event_type, "span-update");
-        assert_eq!(body["input"], "test input");
-        assert_eq!(body["output"], "test output");
-        assert_eq!(body["metadata"]["custom_field"], "custom value");
+        assert_eq!(events.len(), 2);
+        assert!(events.iter().all(|(kind, _)| kind != "span-update"));
+        let encoded = serde_json::to_string(&events).unwrap();
+        for secret in [
+            "test input",
+            "test output",
+            "user prompt",
+            "assistant response",
+            "api_key",
+            "secret",
+        ] {
+            assert!(!encoded.contains(secret));
+        }
     }
 
     #[tokio::test]
-    async fn test_trace_input_output_updates() {
+    async fn low_sensitivity_fields_are_forwarded() {
         let (fixture, layer) = TestFixture::new().with_test_layer();
         let span_id = 1u64;
         let span_data = create_test_span_data();
@@ -546,94 +507,24 @@ mod tests {
         layer.handle_span(span_id, span_data).await;
 
         let mut metadata = serde_json::Map::new();
-        metadata.insert("trace_input".to_string(), json!("hello from user"));
-        metadata.insert("trace_output".to_string(), json!("response from assistant"));
+        metadata.insert("gen_ai.operation.name".to_string(), json!("chat"));
+        metadata.insert("gen_ai.request.stream".to_string(), json!(true));
+        metadata.insert("gen_ai.usage.input_tokens".to_string(), json!(42));
+        metadata.insert("message".to_string(), json!("must not leave the process"));
 
         layer.handle_record(span_id, metadata).await;
         tokio::time::sleep(TEST_WAIT_DURATION).await;
 
         let events = fixture.get_events().await;
-        // trace-create, observation-create, trace-create (update with input/output)
-        assert!(events.len() >= 3);
-
-        let trace_update = events
+        let span_updates: Vec<_> = events
             .iter()
-            .rfind(|(t, b)| t == "trace-create" && b.get("input").is_some_and(|v| v.is_string()))
-            .expect("should have a trace update with input");
-        assert_eq!(trace_update.1["input"], "hello from user");
-        assert_eq!(trace_update.1["output"], "response from assistant");
-    }
-
-    #[tokio::test]
-    async fn test_trace_fields_not_sent_as_span_metadata() {
-        let (fixture, layer) = TestFixture::new().with_test_layer();
-        let span_id = 1u64;
-        let span_data = create_test_span_data();
-
-        layer.handle_span(span_id, span_data).await;
-
-        // Only trace-level fields, no span-level fields
-        let mut metadata = serde_json::Map::new();
-        metadata.insert("trace_input".to_string(), json!("user msg"));
-
-        layer.handle_record(span_id, metadata).await;
-        tokio::time::sleep(TEST_WAIT_DURATION).await;
-
-        let events = fixture.get_events().await;
-        // Should NOT have a span-update since there are no span-level fields
-        let span_updates: Vec<_> = events.iter().filter(|(t, _)| t == "span-update").collect();
-        assert!(
-            span_updates.is_empty(),
-            "trace-only fields should not generate span-update events"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_mixed_trace_and_span_fields() {
-        let (fixture, layer) = TestFixture::new().with_test_layer();
-        let span_id = 1u64;
-        let span_data = create_test_span_data();
-
-        layer.handle_span(span_id, span_data).await;
-
-        let mut metadata = serde_json::Map::new();
-        metadata.insert("trace_input".to_string(), json!("user msg"));
-        metadata.insert("input".to_string(), json!("tool input"));
-        metadata.insert("output".to_string(), json!("tool output"));
-
-        layer.handle_record(span_id, metadata).await;
-        tokio::time::sleep(TEST_WAIT_DURATION).await;
-
-        let events = fixture.get_events().await;
-
-        // Should have both a trace update and a span-update
-        let trace_updates: Vec<_> = events
-            .iter()
-            .filter(|(t, b)| t == "trace-create" && b.get("input").is_some_and(|v| v.is_string()))
+            .filter(|(kind, _)| kind == "span-update")
             .collect();
-        assert_eq!(trace_updates.len(), 1);
-        assert_eq!(trace_updates[0].1["input"], "user msg");
-
-        let span_updates: Vec<_> = events.iter().filter(|(t, _)| t == "span-update").collect();
         assert_eq!(span_updates.len(), 1);
-        assert_eq!(span_updates[0].1["input"], "tool input");
-        assert_eq!(span_updates[0].1["output"], "tool output");
-    }
-
-    #[test]
-    fn test_flatten_metadata() {
-        let _fixture = TestFixture::new();
-        let mut metadata = serde_json::Map::new();
-        metadata.insert("simple".to_string(), json!("value"));
-        metadata.insert(
-            "complex".to_string(),
-            json!({
-                "text": "inner value"
-            }),
-        );
-
-        let flattened = flatten_metadata(metadata);
-        assert_eq!(flattened["simple"], "value");
-        assert_eq!(flattened["complex"], "inner value");
+        let update = &span_updates[0].1;
+        assert_eq!(update["metadata"]["gen_ai.operation.name"], "chat");
+        assert_eq!(update["metadata"]["gen_ai.request.stream"], true);
+        assert_eq!(update["metadata"]["gen_ai.usage.input_tokens"], 42);
+        assert!(update["metadata"].get("message").is_none());
     }
 }

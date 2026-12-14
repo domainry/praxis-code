@@ -215,8 +215,8 @@ impl<C: ExtensionSpec> ExtensionSlot<C> {
                 {
                     Ok(extension) => Runtime::Running(Arc::new(extension)),
                     Err(error) => {
-                        warn!(extension = %self.key, %error, "failed to start extension");
-                        Runtime::Failed(error.to_string())
+                        warn!("Failed to start extension");
+                        Runtime::Failed(error.safe_user_message().to_string())
                     }
                 }
             })
@@ -301,8 +301,8 @@ impl<C: ExtensionSpec> Extension<C> {
                 .await
             {
                 Ok(page) => page,
-                Err(e) => {
-                    warn!(extension = %self.key, error = %e, "Failed to list tools");
+                Err(_) => {
+                    warn!("Failed to list extension tools");
                     break;
                 }
             };
@@ -371,7 +371,14 @@ impl ClientContext {
     }
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GooseMcpAppToolAttachmentError {
+    ResourceReadFailed,
+    ResourceRejected,
+}
+
+#[derive(Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GooseMcpAppToolAttachment {
     pub tool_name: String,
@@ -383,7 +390,109 @@ pub struct GooseMcpAppToolAttachment {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resource_result: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub read_error: Option<String>,
+    pub read_error: Option<GooseMcpAppToolAttachmentError>,
+}
+
+impl std::fmt::Debug for GooseMcpAppToolAttachment {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("GooseMcpAppToolAttachment")
+            .field("tool_name", &"[REDACTED]")
+            .field("tool_name_is_actual", &self.tool_name_is_actual)
+            .field("extension_name", &"[REDACTED]")
+            .field("resource_uri", &"[REDACTED]")
+            .field("tool_meta", &self.tool_meta.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "resource_result",
+                &self.resource_result.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("read_error", &self.read_error)
+            .finish()
+    }
+}
+
+#[cfg(test)]
+mod mcp_app_tool_attachment_tests {
+    use super::{
+        get_tool_meta_value, get_tool_resource_uri, GooseMcpAppToolAttachment,
+        GooseMcpAppToolAttachmentError,
+    };
+    use rmcp::model::{MetaObject, Tool};
+
+    fn app_tool(resource_uri: &str, ui_extra: Option<(&str, serde_json::Value)>) -> Tool {
+        let mut ui = serde_json::Map::new();
+        ui.insert(
+            "resourceUri".to_string(),
+            serde_json::Value::String(resource_uri.to_string()),
+        );
+        if let Some((key, value)) = ui_extra {
+            ui.insert(key.to_string(), value);
+        }
+        let mut meta = serde_json::Map::new();
+        meta.insert("ui".to_string(), serde_json::Value::Object(ui));
+        meta.insert(
+            "authorization".to_string(),
+            serde_json::Value::String("metadata-secret-sentinel".to_string()),
+        );
+        Tool::new("app", "app", serde_json::Map::new()).with_meta(MetaObject(meta))
+    }
+
+    #[test]
+    fn attachment_debug_redacts_untrusted_content_and_error_code_is_stable() {
+        let sentinel = "mcp-resource-secret-sentinel";
+        let attachment = GooseMcpAppToolAttachment {
+            tool_name: sentinel.to_string(),
+            tool_name_is_actual: true,
+            extension_name: sentinel.to_string(),
+            resource_uri: format!("https://{sentinel}:credential@example.test/resource"),
+            tool_meta: Some(serde_json::json!({ "authorization": sentinel })),
+            resource_result: Some(serde_json::json!({ "content": sentinel })),
+            read_error: Some(GooseMcpAppToolAttachmentError::ResourceReadFailed),
+        };
+
+        let rendered = format!("{attachment:?}");
+        assert!(!rendered.contains(sentinel));
+        assert!(rendered.contains("ResourceReadFailed"));
+        assert_eq!(
+            serde_json::to_value(GooseMcpAppToolAttachmentError::ResourceReadFailed).unwrap(),
+            serde_json::json!("resource_read_failed")
+        );
+        assert_eq!(
+            serde_json::to_value(GooseMcpAppToolAttachmentError::ResourceRejected).unwrap(),
+            serde_json::json!("resource_rejected")
+        );
+    }
+
+    #[test]
+    fn app_tool_metadata_keeps_only_bounded_ui_data_and_requires_a_strict_ui_uri() {
+        let tool = app_tool("ui://example/app", None);
+        assert_eq!(
+            get_tool_resource_uri(&tool).as_deref(),
+            Some("ui://example/app")
+        );
+        let meta = get_tool_meta_value(&tool).unwrap();
+        assert!(meta.get("ui").is_some());
+        assert!(meta.get("authorization").is_none());
+        assert!(!meta.to_string().contains("metadata-secret-sentinel"));
+
+        for uri in [
+            "https://example.test/app",
+            "ui://user@example/app",
+            "ui://example/app?token=value",
+            "ui://example/app#fragment",
+        ] {
+            assert!(get_tool_resource_uri(&app_tool(uri, None)).is_none());
+        }
+
+        let oversized = app_tool(
+            "ui://example/app",
+            Some((
+                "description",
+                serde_json::Value::String("x".repeat(65 * 1024)),
+            )),
+        );
+        assert!(get_tool_meta_value(&oversized).is_none());
+    }
 }
 
 pub const TRUSTED_TOOL_UPDATE_META_KEY: &str = "__goose_tool_update_meta";
@@ -464,18 +573,65 @@ pub fn recover_mangled_tool_name<'a>(
     matched.map(|s| s.to_string())
 }
 
+const MAX_MCP_APP_METADATA_BYTES: usize = 64 * 1024;
+const MAX_MCP_APP_RESOURCE_URI_BYTES: usize = 2048;
+
+fn json_value_within_budget(value: &Value, remaining: &mut usize) -> bool {
+    fn consume(remaining: &mut usize, amount: usize) -> bool {
+        let Some(next) = remaining.checked_sub(amount) else {
+            return false;
+        };
+        *remaining = next;
+        true
+    }
+
+    match value {
+        Value::Null | Value::Bool(_) => consume(remaining, 1),
+        Value::Number(number) => consume(remaining, number.to_string().len()),
+        Value::String(value) => consume(remaining, value.len()),
+        Value::Array(values) => values
+            .iter()
+            .all(|value| json_value_within_budget(value, remaining)),
+        Value::Object(values) => values.iter().all(|(key, value)| {
+            consume(remaining, key.len()) && json_value_within_budget(value, remaining)
+        }),
+    }
+}
+
 fn get_tool_meta_value(tool: &Tool) -> Option<Value> {
-    tool.meta.as_ref().map(|meta| Value::Object(meta.0.clone()))
+    let ui = tool.meta.as_ref()?.0.get("ui")?;
+    let mut remaining = MAX_MCP_APP_METADATA_BYTES;
+    if !json_value_within_budget(ui, &mut remaining) {
+        return None;
+    }
+    Some(serde_json::json!({ "ui": ui }))
 }
 
 pub fn get_tool_resource_uri(tool: &Tool) -> Option<String> {
-    tool.meta
+    let uri = tool
+        .meta
         .as_ref()
         .and_then(|meta| meta.0.get("ui"))
         .and_then(Value::as_object)
         .and_then(|ui| ui.get("resourceUri"))
-        .and_then(Value::as_str)
-        .map(ToString::to_string)
+        .and_then(Value::as_str)?;
+    if uri.is_empty()
+        || uri.len() > MAX_MCP_APP_RESOURCE_URI_BYTES
+        || uri.chars().any(char::is_control)
+    {
+        return None;
+    }
+    let parsed = url::Url::parse(uri).ok()?;
+    if parsed.scheme() != "ui"
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return None;
+    }
+    Some(uri.to_string())
 }
 
 fn remove_untrusted_mcp_app_meta(result: &mut CallToolResult) {

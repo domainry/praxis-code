@@ -1,8 +1,7 @@
 use super::api_client::{ApiClient, AuthMethod};
 use super::base::{ConfigKey, MessageStream, Provider, ProviderDef, ProviderMetadata};
 use super::openai_compatible::{
-    handle_response_openai_compat, handle_status, map_http_error_to_provider_error,
-    stream_openai_compat,
+    handle_response, handle_status, map_http_error_to_provider_error, stream_openai_compat,
 };
 use super::retry::ProviderRetry;
 use crate::conversation::message::Message;
@@ -10,6 +9,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use futures::future::BoxFuture;
 use oi_kit_providers::errors::ProviderError;
+use oi_kit_providers::http_status::read_json_response;
 use oi_kit_providers::images::ImageFormat;
 
 use oi_kit_providers::formats::openai::create_request;
@@ -47,9 +47,8 @@ impl TetrateProvider {
     ) -> Result<Self> {
         let config = crate::config::Config::global();
         let api_key: String = config.get_secret("TETRATE_API_KEY")?;
-        let host: String = config
-            .get_param("TETRATE_HOST")
-            .unwrap_or_else(|_| "https://api.router.tetrate.ai".to_string());
+        let host: String =
+            config.get_param_or("TETRATE_HOST", "https://api.router.tetrate.ai".to_string())?;
 
         let auth = AuthMethod::BearerToken(api_key);
         let api_client = ApiClient::new_with_tls(host, auth, tls_config)?
@@ -165,28 +164,25 @@ impl Provider for TetrateProvider {
                     .is_some_and(|v| v.contains("json"));
 
                 if is_json {
-                    let body = oi_kit_providers::http_status::read_error_body(resp)
-                        .await
-                        .unwrap_or_default();
-                    if let Ok(payload) = serde_json::from_str::<serde_json::Value>(&body) {
-                        if payload.get("error").is_some() {
-                            return Err(Self::error_from_tetrate_error_payload(
-                                payload,
-                                "v1/chat/completions",
-                            ));
-                        }
+                    let payload: serde_json::Value = read_json_response(resp).await?;
+                    if payload.get("error").is_some() {
+                        return Err(Self::error_from_tetrate_error_payload(
+                            payload,
+                            "v1/chat/completions",
+                        ));
                     }
 
-                    return Err(ProviderError::ExecutionError(format!(
-                        "Expected streaming response but received non-streaming payload: {body}"
-                    )));
+                    return Err(ProviderError::ExecutionError(
+                        "Expected streaming response but received a non-streaming payload"
+                            .to_string(),
+                    ));
                 }
 
                 Ok(resp)
             })
             .await
-            .inspect_err(|e| {
-                let _ = log.error(e);
+            .inspect_err(|_| {
+                let _ = log.request_failed();
             })?;
 
         stream_openai_compat(response, log)
@@ -199,7 +195,7 @@ impl Provider for TetrateProvider {
             .response_get("v1/models")
             .await
             .map_err(|e| ProviderError::RequestFailed(e.to_string()))?;
-        let json = handle_response_openai_compat(response).await?;
+        let json = handle_response(response).await?;
 
         // Tetrate can return errors in 200 OK responses, so check explicitly
         if json.get("error").is_some() {
@@ -262,7 +258,7 @@ mod tests {
                 details,
                 top_up_url,
             } => {
-                assert!(details.contains("Insufficient credits"));
+                assert!(details.contains("Payment required (402)"));
                 assert_eq!(top_up_url.as_deref(), Some(TETRATE_BILLING_URL));
             }
             other => panic!("Expected CreditsExhausted, got {other:?}"),
@@ -279,7 +275,8 @@ mod tests {
         });
         match TetrateProvider::error_from_tetrate_error_payload(payload, "test") {
             ProviderError::Authentication(msg) => {
-                assert!(msg.contains("Invalid API key"));
+                assert!(msg.contains("Authentication failed"));
+                assert!(msg.contains("401"));
             }
             other => panic!("Expected Authentication, got {other:?}"),
         }

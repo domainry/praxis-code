@@ -31,13 +31,13 @@ async fn capture_state_machine_trace_fields(
     use tokio_util::sync::CancellationToken;
     use tracing_futures::Instrument;
 
-    use crate::agents::gen_ai_telemetry::{
-        test_support::SpanFieldCapture, CAPTURE_MESSAGE_CONTENT_ENV,
-    };
+    use crate::agents::gen_ai_telemetry::test_support::SpanFieldCapture;
     use crate::conversation::message::Message;
 
     let _env = match capture_setting {
-        Some(value) => clear_otel_env(&[(CAPTURE_MESSAGE_CONTENT_ENV, value)]),
+        Some(value) => {
+            clear_otel_env(&[("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", value)])
+        }
         None => clear_otel_env(&[]),
     };
     let capture = SpanFieldCapture::new("state_machine_security_trace");
@@ -93,27 +93,26 @@ async fn state_machine_trace_omits_content_without_capture() -> Result<()> {
 }
 
 #[tokio::test]
-async fn state_machine_trace_retains_content_with_capture() -> Result<()> {
+async fn state_machine_trace_ignores_content_capture_environment_override() -> Result<()> {
     let fields = capture_state_machine_trace_fields(Some("true")).await?;
-    assert_eq!(fields["trace_input"], "input-super-secret-token");
-    assert_eq!(fields["trace_output"], "output-super-secret-token");
-    assert!(fields["gen_ai.output.messages"]
-        .as_str()
-        .unwrap()
-        .contains("output-super-secret-token"));
+    let recorded = serde_json::to_string(&fields)?;
+    assert!(!recorded.contains("super-secret-token"));
+    assert!(!fields.contains_key("trace_input"));
+    assert!(!fields.contains_key("trace_output"));
+    assert!(!fields.contains_key("gen_ai.output.messages"));
     Ok(())
 }
 
 async fn capture_tool_span_fields(
     capture_setting: Option<&'static str>,
-) -> Result<(serde_json::Map<String, serde_json::Value>, String)> {
-    use crate::agents::gen_ai_telemetry::{
-        test_support::SpanFieldCapture, CAPTURE_MESSAGE_CONTENT_ENV,
-    };
+) -> Result<serde_json::Map<String, serde_json::Value>> {
+    use crate::agents::gen_ai_telemetry::test_support::SpanFieldCapture;
     use goose_test_support::otel::clear_otel_env;
 
     let _env = match capture_setting {
-        Some(value) => clear_otel_env(&[(CAPTURE_MESSAGE_CONTENT_ENV, value)]),
+        Some(value) => {
+            clear_otel_env(&[("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", value)])
+        }
         None => clear_otel_env(&[]),
     };
     let capture = SpanFieldCapture::new("execute_tool");
@@ -127,24 +126,23 @@ async fn capture_tool_span_fields(
     api.on("result: 1").reply("done");
 
     pipeline.run(["add the secret"]).await?;
-    Ok((capture.fields(), pipeline.session_id.clone()))
+    Ok(capture.fields())
 }
 
 #[tokio::test]
-async fn tool_span_records_gen_ai_attributes_and_gates_arguments() -> Result<()> {
-    for capture_setting in [None, Some("false")] {
-        let (fields, session_id) = capture_tool_span_fields(capture_setting).await?;
+async fn tool_span_records_low_sensitivity_attributes_without_arguments() -> Result<()> {
+    for capture_setting in [None, Some("false"), Some("true")] {
+        let fields = capture_tool_span_fields(capture_setting).await?;
         assert!(!serde_json::to_string(&fields)?.contains("tool-input-super-secret-token"));
         assert_eq!(fields["gen_ai.operation.name"], "execute_tool");
-        assert_eq!(fields["gen_ai.tool.name"], ADD);
-        assert_eq!(fields["gen_ai.tool.call.id"], "call-secret");
-        assert_eq!(fields["gen_ai.conversation.id"], session_id.as_str());
+        assert!(!fields.contains_key("gen_ai.tool.name"));
+        assert!(!fields.contains_key("session.id"));
+        assert!(!fields.contains_key("gen_ai.tool.call.id"));
+        assert!(!fields.contains_key("gen_ai.conversation.id"));
+        assert!(!fields.contains_key("gen_ai.tool.call.arguments"));
+        assert!(!fields.contains_key("gen_ai.tool.call.result"));
     }
 
-    let (fields, _) = capture_tool_span_fields(Some("true")).await?;
-    let arguments: serde_json::Value =
-        serde_json::from_str(fields["gen_ai.tool.call.arguments"].as_str().unwrap())?;
-    assert_eq!(arguments["note"], "tool-input-super-secret-token");
     Ok(())
 }
 

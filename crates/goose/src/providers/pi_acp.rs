@@ -9,8 +9,7 @@ use crate::acp::{
 };
 use crate::config::Config;
 use crate::providers::base::{
-    current_working_dir, ExternalAgentAuthentication, ManagedRuntimeProvider, ProviderDef,
-    ProviderDescriptor, ProviderExecutionRoute, ProviderMetadata,
+    current_working_dir, ProviderDef, ProviderDescriptor, ProviderExecutionRoute, ProviderMetadata,
 };
 use crate::providers::catalog::ProviderSetupMetadata;
 
@@ -52,12 +51,13 @@ impl PiAcpProvider {
     ) -> BoxFuture<'static, Result<AcpProvider>> {
         Box::pin(async move {
             let config = Config::global();
+            let managed_runtime = config.has_runtime_overrides();
             let resolved_command = resolve_acp_command(PI_ACP_BINARY)?;
             let goose_mode = config.resolve_goose_mode()?;
             let model = if use_default_model {
                 ACP_CURRENT_MODEL.to_string()
             } else {
-                configured_model_for_provider(config, PI_ACP_PROVIDER_NAME)
+                configured_model_for_provider(config, PI_ACP_PROVIDER_NAME)?
             };
 
             let session_config_options = if model == ACP_CURRENT_MODEL {
@@ -71,8 +71,9 @@ impl PiAcpProvider {
                 args: vec![],
                 env: vec![],
                 env_remove: vec![],
-                clear_env: config.has_runtime_overrides(),
-                suppress_diagnostic_content: config.has_runtime_overrides(),
+                clear_env: managed_runtime,
+                suppress_diagnostic_content: managed_runtime,
+                require_permission_confirmation: managed_runtime,
                 authentication: None,
                 authentication_manager: None,
                 work_dir: working_dir,
@@ -94,10 +95,6 @@ impl ProviderDef for PiAcpProvider {
     type Provider = AcpProvider;
     const SESSION_BOUND: bool = true;
     const EXECUTION_ROUTE: ProviderExecutionRoute = ProviderExecutionRoute::ExternalAgent;
-    const MANAGED_RUNTIME: Option<ManagedRuntimeProvider> = Some(ManagedRuntimeProvider::new(
-        PI_ACP_BINARY,
-        ExternalAgentAuthentication::AgentManaged,
-    ));
 
     fn from_env(
         extensions: Vec<crate::config::ExtensionConfig>,

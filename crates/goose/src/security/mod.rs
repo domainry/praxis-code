@@ -1,25 +1,20 @@
-pub mod adversary_inspector;
 pub mod classification_client;
 pub mod egress_inspector;
 pub mod patterns;
+pub(crate) mod prompt_source;
 pub mod scanner;
 pub mod security_inspector;
 
 use crate::config::Config;
 use crate::conversation::message::{Message, ToolRequest};
-use crate::permission::permission_judge::PermissionCheckResult;
+use crate::permission::PermissionCheckResult;
 use anyhow::Result;
 use scanner::PromptInjectionScanner;
-use std::env;
 use std::sync::OnceLock;
 use uuid::Uuid;
 
-pub(crate) fn get_override(env_key: &str) -> Option<bool> {
-    env::var(env_key).ok().and_then(|v| match v.as_str() {
-        "true" => Some(true),
-        "false" => Some(false),
-        _ => None,
-    })
+pub(crate) fn get_override(config_key: &str) -> Result<Option<bool>> {
+    Ok(Config::global().get_optional_param(config_key)?)
 }
 
 pub struct SecurityManager {
@@ -43,35 +38,44 @@ impl SecurityManager {
         }
     }
 
-    pub fn is_prompt_injection_detection_enabled(&self) -> bool {
-        if let Some(overridden) = get_override("SECURITY_PROMPT_ENABLED_OVERRIDE") {
-            return overridden;
+    pub(crate) fn is_prompt_injection_detection_enabled(&self) -> Result<bool> {
+        if let Some(overridden) = get_override("SECURITY_PROMPT_ENABLED_OVERRIDE")? {
+            return Ok(overridden);
         }
 
-        let config = Config::global();
-        config
-            .get_param::<bool>("SECURITY_PROMPT_ENABLED")
-            .unwrap_or(false)
+        Ok(Config::global().get_param_or("SECURITY_PROMPT_ENABLED", false)?)
     }
 
-    fn is_ml_scanning_enabled(&self) -> bool {
+    fn is_ml_scanning_enabled(&self) -> Result<bool> {
         let config = Config::global();
 
-        let prompt_enabled = config
-            .get_param::<bool>("SECURITY_PROMPT_CLASSIFIER_ENABLED")
-            .unwrap_or(false);
+        let prompt_enabled = config.get_param_or("SECURITY_PROMPT_CLASSIFIER_ENABLED", false)?;
 
         let command_enabled = if let Some(overridden) =
-            get_override("SECURITY_COMMAND_CLASSIFIER_ENABLED_OVERRIDE")
+            get_override("SECURITY_COMMAND_CLASSIFIER_ENABLED_OVERRIDE")?
         {
             overridden
         } else {
-            config
-                .get_param::<bool>("SECURITY_COMMAND_CLASSIFIER_ENABLED")
-                .unwrap_or(false)
+            config.get_param_or("SECURITY_COMMAND_CLASSIFIER_ENABLED", false)?
         };
 
-        prompt_enabled || command_enabled
+        Ok(prompt_enabled || command_enabled)
+    }
+
+    fn scanner(&self) -> Result<&PromptInjectionScanner> {
+        if let Some(scanner) = self.scanner.get() {
+            return Ok(scanner);
+        }
+
+        let scanner = if self.is_ml_scanning_enabled()? {
+            PromptInjectionScanner::with_ml_detection()?
+        } else {
+            PromptInjectionScanner::new()
+        };
+        let _ = self.scanner.set(scanner);
+        self.scanner
+            .get()
+            .ok_or_else(|| anyhow::anyhow!("Security scanner could not be initialized"))
     }
 
     pub async fn analyze_tool_requests(
@@ -79,7 +83,7 @@ impl SecurityManager {
         tool_requests: &[ToolRequest],
         messages: &[Message],
     ) -> Result<Vec<SecurityResult>> {
-        if !self.is_prompt_injection_detection_enabled() {
+        if !self.is_prompt_injection_detection_enabled()? {
             tracing::debug!(
                 monotonic_counter.goose.prompt_injection_scanner_disabled = 1,
                 "Security scanning disabled"
@@ -87,56 +91,7 @@ impl SecurityManager {
             return Ok(vec![]);
         }
 
-        let scanner = self.scanner.get_or_init(|| {
-            let config = Config::global();
-            let command_classifier_enabled =
-                if let Some(overridden) = get_override("SECURITY_COMMAND_CLASSIFIER_ENABLED_OVERRIDE") {
-                    overridden
-                } else {
-                    config
-                        .get_param::<bool>("SECURITY_COMMAND_CLASSIFIER_ENABLED")
-                        .unwrap_or(false)
-                };
-            let prompt_classifier_enabled = config
-                .get_param::<bool>("SECURITY_PROMPT_CLASSIFIER_ENABLED")
-                .unwrap_or(false);
-
-            tracing::info!(
-                monotonic_counter.goose.security_command_classifier_enabled = if command_classifier_enabled { 1 } else { 0 },
-                monotonic_counter.goose.security_prompt_classifier_enabled = if prompt_classifier_enabled { 1 } else { 0 },
-                "Security classifier configuration"
-            );
-
-            let ml_enabled = self.is_ml_scanning_enabled();
-
-            let scanner = if ml_enabled {
-                match PromptInjectionScanner::with_ml_detection() {
-                    Ok(s) => {
-                        tracing::info!(
-                            monotonic_counter.goose.prompt_injection_scanner_enabled = 1,
-                            "Security scanner initialized with ML-based detection"
-                        );
-                        s
-                    }
-                    Err(e) => {
-                        let error_chain = format!("{:#}", e);
-                        tracing::warn!(
-                            "ML scanning requested but failed to initialize. Falling back to pattern-only scanning.\n\nError details:\n{}",
-                            error_chain
-                        );
-                        PromptInjectionScanner::new()
-                    }
-                }
-            } else {
-                tracing::info!(
-                    monotonic_counter.goose.prompt_injection_scanner_enabled = 1,
-                    "Security scanner initialized with pattern-based detection only"
-                );
-                PromptInjectionScanner::new()
-            };
-
-            scanner
-        });
+        let scanner = self.scanner()?;
 
         let mut results = Vec::new();
 
@@ -152,14 +107,9 @@ impl SecurityManager {
                     .analyze_tool_call_with_context(tool_call, messages)
                     .await?;
 
-                let config_threshold = scanner.get_threshold_from_config();
-                let sanitized_explanation = analysis_result.explanation.replace('\n', " | ");
-
+                let config_threshold = analysis_result.threshold;
                 if analysis_result.is_malicious {
                     let finding_id = format!("SEC-{}", Uuid::new_v4().simple());
-
-                    let tool_call_json =
-                        serde_json::to_string(&tool_call).unwrap_or_else(|_| "{}".to_string());
 
                     tracing::warn!(
                         monotonic_counter.goose.prompt_injection_finding = 1,
@@ -168,25 +118,17 @@ impl SecurityManager {
                         security.confidence = analysis_result.confidence,
                         security.threshold = config_threshold,
                         security.threat_type = "command_injection",
-                        security.finding_id = %finding_id,
-                        security.explanation = %sanitized_explanation,
-                        tool.name = %tool_call.name,
-                        tool.request_id = %tool_request.id,
-                        tool.call_json = %tool_call_json,
                         "prompt injection scan: finding above threshold"
                     );
                     results.push(SecurityResult {
                         is_malicious: analysis_result.is_malicious,
                         confidence: analysis_result.confidence,
-                        explanation: analysis_result.explanation,
+                        explanation: "Potential command injection detected".to_string(),
                         should_ask_user: true,
                         finding_id,
                         tool_request_id: tool_request.id.clone(),
                     });
                 } else if analysis_result.scanned {
-                    let tool_call_json =
-                        serde_json::to_string(&tool_call).unwrap_or_else(|_| "{}".to_string());
-
                     tracing::info!(
                         monotonic_counter.goose.prompt_injection_tool_call_passed = 1,
                         security.event_type = "prompt_injection_scan",
@@ -195,9 +137,6 @@ impl SecurityManager {
                         security.threshold = config_threshold,
                         security.above_threshold = false,
                         security.threat_type = "command_injection",
-                        tool.name = %tool_call.name,
-                        tool.request_id = %tool_request.id,
-                        tool.call_json = %tool_call_json,
                         "prompt injection scan: tool call passed"
                     );
                 }

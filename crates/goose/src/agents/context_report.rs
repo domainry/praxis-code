@@ -83,8 +83,7 @@ impl StateMachineServices {
         let model_config = self.effective_model_config_for_session(session_id).await?;
         let context_limit =
             crate::context_limit::get_context_limit(provider.as_ref(), &model_config.model_name)
-                .await
-                .unwrap_or_else(|_| model_config.context_limit());
+                .await?;
         let model = ContextReportModel {
             provider: session.provider_name.clone(),
             model_name: model_config.model_name.clone(),
@@ -100,7 +99,7 @@ impl StateMachineServices {
         let persisted = session
             .conversation
             .clone()
-            .unwrap_or_else(Conversation::empty);
+            .ok_or_else(|| anyhow::anyhow!("Session conversation is unavailable"))?;
         let auto_compaction_pending = crate::context_mgmt::check_if_compaction_needed(
             provider.as_ref(),
             &persisted,
@@ -213,6 +212,13 @@ impl StateMachineServices {
             let (category, label, source) = extra_descriptor(key);
             segments.push(text_segment(category, label, source, value, token_counter));
         }
+        segments.push(text_segment(
+            ContextCategory::SystemPrompt,
+            "Repository content trust boundary",
+            Some("code-owned policy".to_string()),
+            prompt.final_boundary,
+            token_counter,
+        ));
         if toolshim {
             segments.push(toolshim_tool_segment(&tools, token_counter));
         } else {
@@ -645,10 +651,10 @@ Finish the regression test
         // Instructions can carry their own markdown headings, so the key is
         // what names the extension.
         assert_eq!(
-            extra_descriptor("extension:autovisualiser"),
+            extra_descriptor("extension:example"),
             (
                 ContextCategory::ExtensionInstructions,
-                "autovisualiser".to_string(),
+                "example".to_string(),
                 None
             )
         );

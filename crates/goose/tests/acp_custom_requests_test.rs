@@ -26,8 +26,7 @@ use std::time::Duration;
 
 use common_tests::fixtures::OpenAiFixture;
 
-const DEFAULT_ACP_TEST_CONFIG: &str =
-    "GOOSE_MODEL: gpt-4o\nGOOSE_PROVIDER: openai\nGOOSE_DISABLE_KEYRING: true\n";
+const DEFAULT_ACP_TEST_CONFIG: &str = "active_provider: openai\nproviders:\n  openai:\n    enabled: true\n    model: gpt-4o\n    configured: true\nGOOSE_DISABLE_KEYRING: true\n";
 
 static ACP_CONFIG_ROOT: LazyLock<tempfile::TempDir> =
     LazyLock::new(|| tempfile::tempdir().unwrap());
@@ -596,8 +595,7 @@ fn test_custom_session_extensions_add_list_remove() {
         .await;
         assert_eq!(
             unknown_remove_result.unwrap_err(),
-            agent_client_protocol::Error::invalid_params()
-                .data("Extension 'missing-extension' not found")
+            agent_client_protocol::Error::invalid_params().data("Extension was not found")
         );
         assert!(
             list_extension().await.is_some(),
@@ -672,7 +670,7 @@ fn test_custom_prompt_methods() {
         )
         .await
         .expect("save prompt should succeed");
-        assert_eq!(save_response["message"], "Saved prompt: system.md");
+        assert_eq!(save_response["message"], "Prompt was saved");
 
         let get_response = send_custom(
             conn.cx(),
@@ -691,10 +689,7 @@ fn test_custom_prompt_methods() {
         )
         .await
         .expect("reset prompt should succeed");
-        assert_eq!(
-            reset_response["message"],
-            "Reset prompt to default: system.md"
-        );
+        assert_eq!(reset_response["message"], "Prompt was reset to its default");
 
         let get_response = send_custom(
             conn.cx(),
@@ -1117,7 +1112,7 @@ fn test_custom_provider_inventory_includes_metadata() {
 #[serial]
 fn test_custom_preferences_read_save() {
     let config_dir = write_acp_global_config(
-        "GOOSE_MODEL: gpt-4o\nGOOSE_PROVIDER: openai\nGOOSE_AUTO_COMPACT_THRESHOLD: 0.7\nGOOSE_THINKING_EFFORT: high\nVOICE_AUTO_SUBMIT_PHRASES: send it\n",
+        "active_provider: openai\nproviders:\n  openai:\n    enabled: true\n    model: gpt-4o\n    configured: true\nGOOSE_AUTO_COMPACT_THRESHOLD: 0.7\nGOOSE_THINKING_EFFORT: high\nVOICE_AUTO_SUBMIT_PHRASES: send it\n",
     );
 
     run_test(async move {
@@ -1258,7 +1253,7 @@ fn test_custom_preferences_save_rejects_invalid_values() {
 #[serial]
 fn test_custom_defaults_read() {
     let config_dir = write_acp_global_config(
-        "GOOSE_MODEL: claude-3-5-haiku-latest\nGOOSE_PROVIDER: anthropic\n",
+        "active_provider: anthropic\nproviders:\n  anthropic:\n    enabled: true\n    model: claude-3-5-haiku-latest\n    configured: true\n",
     );
 
     run_test(async move {
@@ -1295,7 +1290,7 @@ fn test_custom_defaults_read() {
 fn test_custom_defaults_save_allows_unlisted_model() {
     let _env = env_lock::lock_env([("ANTHROPIC_API_KEY", Some("test-key"))]);
     let config_dir = write_acp_global_config(
-        "GOOSE_MODEL: claude-3-5-haiku-latest\nGOOSE_PROVIDER: anthropic\n",
+        "active_provider: anthropic\nproviders:\n  anthropic:\n    enabled: true\n    model: claude-3-5-haiku-latest\n    configured: true\n",
     );
 
     run_test(async move {
@@ -1547,37 +1542,53 @@ async fn call_app_tool(
     .await
 }
 
+async fn set_app_tool_permission(conn: &AcpServerConnection, tool_name: &str, permission: &str) {
+    send_custom(
+        conn.cx(),
+        "_goose/unstable/tools/permissions/set",
+        serde_json::json!({
+            "toolPermissions": [{
+                "toolName": tool_name,
+                "permission": permission
+            }]
+        }),
+    )
+    .await
+    .expect("tool permission should be stored");
+}
+
 #[test]
 #[serial]
-fn test_app_tool_call_requires_auto_mode() {
+fn test_app_tool_call_requires_explicit_always_allow_permission() {
     write_acp_global_config(DEFAULT_ACP_TEST_CONFIG);
     run_test(async move {
         let mcp = McpFixture::new().await;
 
-        for mode in ["approve", "smart_approve"] {
+        for mode in ["approve", "smart_approve", "auto"] {
             let (conn, session_id) = connect_with_mcp_fixture(&mcp.url, mode).await;
             let error = call_app_tool(&conn, &session_id)
                 .await
-                .expect_err("app tool call should be rejected outside auto mode");
+                .expect_err("app tool call should be rejected without an explicit grant");
             assert_eq!(error.code, agent_client_protocol::ErrorCode::InvalidParams);
             assert!(error
                 .to_string()
-                .contains("app tool calls require auto mode"));
+                .contains("app tool calls require explicit always-allow permission"));
         }
     });
 }
 
 #[test]
 #[serial]
-fn test_app_tool_call_dispatched_in_auto_mode() {
+fn test_app_tool_call_dispatches_only_after_explicit_always_allow_permission() {
     write_acp_global_config(DEFAULT_ACP_TEST_CONFIG);
     run_test(async move {
         let mcp = McpFixture::new().await;
-        let (conn, session_id) = connect_with_mcp_fixture(&mcp.url, "auto").await;
+        let (conn, session_id) = connect_with_mcp_fixture(&mcp.url, "approve").await;
+        set_app_tool_permission(&conn, APP_TOOL, "always_allow").await;
 
         let response = call_app_tool(&conn, &session_id)
             .await
-            .expect("app tool call should dispatch in auto mode");
+            .expect("app tool call should dispatch after an explicit grant");
         let text = response["content"]
             .as_array()
             .unwrap()
@@ -1679,7 +1690,7 @@ fn test_app_tool_call_applies_extension_mutation() {
         .await;
         let SessionData { session, .. } = conn.new_session().await.unwrap();
         let session_id = session.session_id().0.to_string();
-        conn.set_mode(&session_id, "auto").await.unwrap();
+        conn.set_mode(&session_id, "approve").await.unwrap();
 
         let response = send_custom(
             conn.cx(),
@@ -1692,6 +1703,8 @@ fn test_app_tool_call_applies_extension_mutation() {
         .await
         .expect("tools should be listed");
         assert!(!response["tools"].as_array().unwrap().is_empty());
+
+        set_app_tool_permission(&conn, "extensionmanager__manage_extensions", "always_allow").await;
 
         let response = send_custom(
             conn.cx(),

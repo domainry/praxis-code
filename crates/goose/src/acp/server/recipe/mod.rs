@@ -25,7 +25,7 @@ use crate::recipe::manifest::{
     list_recipe_file_manifests, load_recipe_from_path, short_id_from_path,
 };
 use crate::recipe::validate_recipe::validate_recipe_template_from_content;
-use crate::recipe::{strip_error_location, Recipe, RecipeParameter};
+use crate::recipe::{Recipe, RecipeParameter};
 use crate::recipe_deeplink;
 use crate::slash_commands::recipe_slash_command;
 
@@ -48,8 +48,8 @@ impl AcpConnection {
         meta: Option<&Meta>,
     ) -> Result<Option<(Recipe, PathBuf)>, agent_client_protocol::Error> {
         let resolved = if let Some(deeplink) = meta_string(meta, "recipeDeeplink")? {
-            let recipe = recipe_deeplink::decode(&deeplink).map_err(|e| {
-                agent_client_protocol::Error::invalid_params().data(format!("recipeDeeplink: {e}"))
+            let recipe = recipe_deeplink::decode(&deeplink).map_err(|_| {
+                agent_client_protocol::Error::invalid_params().data("Recipe deeplink is invalid")
             })?;
             Some((recipe, get_recipe_library_dir(true)))
         } else if let Some(id) = meta_string(meta, "recipeId")? {
@@ -85,7 +85,7 @@ impl AcpConnection {
         let resolved = map.get(id).cloned();
         *self.recipe_path_cache.lock().await = map;
         resolved.ok_or_else(|| {
-            agent_client_protocol::Error::invalid_params().data(format!("recipe not found: {id}"))
+            agent_client_protocol::Error::invalid_params().data("Recipe was not found")
         })
     }
 
@@ -96,13 +96,10 @@ impl AcpConnection {
         let recipe = recipe_from_dto(req.recipe)?;
         let deeplink = match recipe_deeplink::encode(&recipe) {
             Ok(deeplink) => deeplink,
-            Err(err) => {
-                tracing::error!("Failed to encode recipe: {}", err);
-                #[cfg(feature = "telemetry")]
-                crate::posthog::emit_error("recipe_encode_failed", &err.to_string());
-                return Err(
-                    agent_client_protocol::Error::invalid_params().data(format!("recipe: {err}"))
-                );
+            Err(_) => {
+                tracing::error!("Failed to encode recipe");
+                return Err(agent_client_protocol::Error::invalid_params()
+                    .data("Recipe could not be encoded"));
             }
         };
         Ok(EncodeRecipeResponse { deeplink })
@@ -114,13 +111,10 @@ impl AcpConnection {
     ) -> Result<DecodeRecipeResponse, agent_client_protocol::Error> {
         let recipe = match recipe_deeplink::decode(&req.deeplink) {
             Ok(recipe) => recipe,
-            Err(err) => {
-                tracing::error!("Failed to decode deeplink: {}", err);
-                #[cfg(feature = "telemetry")]
-                crate::posthog::emit_error("recipe_decode_failed", &err.to_string());
-                return Err(
-                    agent_client_protocol::Error::invalid_params().data(format!("deeplink: {err}"))
-                );
+            Err(_) => {
+                tracing::error!("Failed to decode recipe deeplink");
+                return Err(agent_client_protocol::Error::invalid_params()
+                    .data("Recipe deeplink is invalid"));
             }
         };
         validate_recipe_without_dir(&recipe)?;
@@ -156,7 +150,7 @@ impl AcpConnection {
         };
         let schedule_map: HashMap<_, _> = scheduled_jobs
             .into_iter()
-            .map(|job| (PathBuf::from(job.source), job.cron))
+            .filter_map(|job| job.origin_key.map(|origin_key| (origin_key, job.cron)))
             .collect();
 
         let slash_map: HashMap<_, _> = recipe_slash_command::list_commands()
@@ -167,7 +161,9 @@ impl AcpConnection {
         let recipes = manifests
             .into_iter()
             .map(|manifest| {
-                let schedule_cron = schedule_map.get(&manifest.file_path).cloned();
+                let origin_key = crate::scheduler::schedule_origin_key(&manifest.file_path)
+                    .internal_err_ctx("Failed to identify recipe schedule")?;
+                let schedule_cron = schedule_map.get(&origin_key).cloned();
                 let slash_command = slash_map.get(&manifest.file_path).cloned();
                 recipe_manifest_to_list_entry_dto(
                     manifest.id,
@@ -179,7 +175,10 @@ impl AcpConnection {
                 )
             })
             .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| agent_client_protocol::Error::internal_error().data(e.to_string()))?;
+            .map_err(|_| {
+                agent_client_protocol::Error::internal_error()
+                    .data("Recipe list could not be encoded")
+            })?;
 
         Ok(ListRecipesResponse { recipes })
     }
@@ -200,15 +199,15 @@ impl AcpConnection {
     ) -> Result<EmptyResponse, agent_client_protocol::Error> {
         let scheduler = self.require_scheduler()?;
         let file_path = self.resolve_recipe_path_by_id(&req.id).await?;
-        if let Err(err) = scheduler
+        if scheduler
             .schedule_recipe(file_path, req.cron_schedule)
             .await
+            .is_err()
         {
-            tracing::error!("Failed to schedule recipe: {}", err);
-            #[cfg(feature = "telemetry")]
-            crate::posthog::emit_error("recipe_schedule_failed", &err.to_string());
-            return Err(agent_client_protocol::Error::internal_error()
-                .data(format!("Failed to schedule recipe: {err}")));
+            tracing::error!("Failed to schedule recipe");
+            return Err(
+                agent_client_protocol::Error::internal_error().data("Failed to schedule recipe")
+            );
         }
         Ok(EmptyResponse {})
     }
@@ -218,12 +217,10 @@ impl AcpConnection {
         req: SetRecipeSlashCommandRequest,
     ) -> Result<EmptyResponse, agent_client_protocol::Error> {
         let file_path = self.resolve_recipe_path_by_id(&req.id).await?;
-        if let Err(err) =
-            recipe_slash_command::set_recipe_slash_command(file_path, req.slash_command)
-        {
-            tracing::error!("Failed to set slash command: {}", err);
+        if recipe_slash_command::set_recipe_slash_command(file_path, req.slash_command).is_err() {
+            tracing::error!("Failed to set recipe slash command");
             return Err(agent_client_protocol::Error::internal_error()
-                .data(format!("Failed to set recipe slash command: {err}")));
+                .data("Failed to set recipe slash command"));
         }
         Ok(EmptyResponse {})
     }
@@ -269,8 +266,8 @@ impl AcpConnection {
         &self,
         req: ParseRecipeRequest,
     ) -> Result<ParseRecipeResponse, agent_client_protocol::Error> {
-        let recipe = validate_recipe_template_from_content(&req.content, None).map_err(|e| {
-            agent_client_protocol::Error::invalid_params().data(format!("recipe: {e}"))
+        let recipe = validate_recipe_template_from_content(&req.content, None).map_err(|_| {
+            agent_client_protocol::Error::invalid_params().data("Recipe content is invalid")
         })?;
         Ok(ParseRecipeResponse {
             recipe: recipe_to_dto(recipe)?,
@@ -292,8 +289,8 @@ impl AcpConnection {
         recipe_dir: &Path,
         values: HashMap<String, String>,
     ) -> Result<Option<Recipe>, agent_client_protocol::Error> {
-        let content = recipe.to_yaml().map_err(|e| {
-            agent_client_protocol::Error::invalid_params().data(format!("recipe: {e}"))
+        let content = recipe.to_yaml().map_err(|_| {
+            agent_client_protocol::Error::invalid_params().data("Recipe is invalid")
         })?;
         let params: Vec<(String, String)> = values.into_iter().collect();
         match build_recipe_from_template(
@@ -304,8 +301,8 @@ impl AcpConnection {
         ) {
             Ok(rendered) => Ok(Some(rendered)),
             Err(RecipeError::MissingParams { .. }) => Ok(None),
-            Err(e) => {
-                Err(agent_client_protocol::Error::internal_error().data(format!("recipe: {e}")))
+            Err(_) => {
+                Err(agent_client_protocol::Error::internal_error().data("Recipe rendering failed"))
             }
         }
     }
@@ -396,47 +393,38 @@ fn recipe_params_cancelled_error() -> agent_client_protocol::Error {
 }
 
 fn save_recipe_validation_error(
-    error: serde_path_to_error::Error<serde_json::Error>,
+    _error: serde_path_to_error::Error<serde_json::Error>,
 ) -> agent_client_protocol::Error {
-    let path = error.path().to_string();
-    let inner = strip_error_location(&error.into_inner().to_string());
-    let message = if path == "." {
-        format!("Save recipe validation failed: {inner}")
-    } else {
-        format!(
-            "save recipe validation failed at {}: {inner}",
-            path.trim_start_matches('.')
-        )
-    };
-    agent_client_protocol::Error::invalid_params().data(message)
+    agent_client_protocol::Error::invalid_params().data("Save recipe request is invalid")
 }
 
 fn validate_recipe(recipe: &Recipe, recipe_dir: &Path) -> Result<(), agent_client_protocol::Error> {
     let yaml = recipe
         .to_yaml()
-        .map_err(|e| agent_client_protocol::Error::invalid_params().data(format!("recipe: {e}")))?;
+        .map_err(|_| agent_client_protocol::Error::invalid_params().data("Recipe is invalid"))?;
     validate_recipe_template_from_content(&yaml, Some(recipe_dir.to_string_lossy().to_string()))
-        .map_err(|e| agent_client_protocol::Error::invalid_params().data(format!("recipe: {e}")))?;
+        .map_err(|_| agent_client_protocol::Error::invalid_params().data("Recipe is invalid"))?;
     Ok(())
 }
 
 fn validate_recipe_without_dir(recipe: &Recipe) -> Result<(), agent_client_protocol::Error> {
     let yaml = recipe
         .to_yaml()
-        .map_err(|e| agent_client_protocol::Error::invalid_params().data(format!("recipe: {e}")))?;
+        .map_err(|_| agent_client_protocol::Error::invalid_params().data("Recipe is invalid"))?;
     validate_recipe_template_from_content(&yaml, None)
-        .map_err(|e| agent_client_protocol::Error::invalid_params().data(format!("recipe: {e}")))?;
+        .map_err(|_| agent_client_protocol::Error::invalid_params().data("Recipe is invalid"))?;
     Ok(())
 }
 
 fn recipe_from_dto(dto: RecipeDto) -> Result<Recipe, agent_client_protocol::Error> {
     Recipe::try_from(dto)
-        .map_err(|e| agent_client_protocol::Error::invalid_params().data(format!("recipe: {e}")))
+        .map_err(|_| agent_client_protocol::Error::invalid_params().data("Recipe is invalid"))
 }
 
 fn recipe_to_dto(recipe: Recipe) -> Result<RecipeDto, agent_client_protocol::Error> {
-    RecipeDto::try_from(recipe)
-        .map_err(|e| agent_client_protocol::Error::invalid_params().data(format!("recipe: {e}")))
+    RecipeDto::try_from(recipe).map_err(|_| {
+        agent_client_protocol::Error::internal_error().data("Recipe could not be encoded")
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -496,7 +484,7 @@ mod tests {
     }
 
     #[test]
-    fn deserialize_save_recipe_request_reports_nested_path() {
+    fn deserialize_save_recipe_request_hides_nested_parser_diagnostics() {
         let error = deserialize_save_recipe_request(json!({
             "recipe": {
                 "title": "Test",
@@ -515,22 +503,14 @@ mod tests {
         .unwrap_err();
 
         let message = error_data(error);
-        assert!(
-            message.starts_with(
-                "save recipe validation failed at recipe.parameters[0].input_type: unknown variant `bogus`"
-            ),
-            "{message}"
-        );
+        assert_eq!(message, "Save recipe request is invalid");
     }
 
     #[test]
-    fn deserialize_save_recipe_request_omits_root_path() {
+    fn deserialize_save_recipe_request_hides_root_parser_diagnostics() {
         let error = deserialize_save_recipe_request(json!("not an object")).unwrap_err();
 
         let message = error_data(error);
-        assert!(
-            message.starts_with("Save recipe validation failed: invalid type: string"),
-            "{message}"
-        );
+        assert_eq!(message, "Save recipe request is invalid");
     }
 }

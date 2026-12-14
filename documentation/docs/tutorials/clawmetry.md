@@ -41,10 +41,10 @@ ClawMetry auto-detects the [session store](/docs/guides/logs#session-records) by
 
 | Platform | Session store |
 | --- | --- |
-| macOS and Linux | `$XDG_DATA_HOME/goose/sessions/sessions.db`, defaulting to `~/.local/share/goose/sessions/sessions.db` |
-| Windows | `%APPDATA%\Block\goose\data\sessions\sessions.db` |
+| macOS and Linux | `$XDG_DATA_HOME/praxis-code/sessions/praxis-code.db`, defaulting to `~/.local/share/praxis-code/sessions/praxis-code.db` |
+| Windows | `%APPDATA%\Domainry\Praxis Code\data\sessions\praxis-code.db` |
 
-If [`GOOSE_PATH_ROOT`](/docs/guides/environment-variables) is set, ClawMetry reads `$GOOSE_PATH_ROOT/data/sessions/sessions.db` instead, on every platform. On macOS it also checks `~/Library/Application Support/Block/goose/` last, so an older install that still keeps its data there is picked up.
+If [`GOOSE_PATH_ROOT`](/docs/guides/environment-variables) is set for a local CLI process, the session store is `$GOOSE_PATH_ROOT/data/sessions/praxis-code.db` on every platform. Managed Praxis Runtime does not accept this override.
 
 Sessions you ran before installing ClawMetry appear as well.
 

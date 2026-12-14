@@ -1,14 +1,18 @@
 use crate::config::paths::Paths;
 use crate::utils::bytes_to_hex;
 use sha2::{Digest, Sha256};
-use std::fs;
 use std::path::PathBuf;
 use tracing::warn;
+
+#[cfg(test)]
+use std::fs;
 
 use super::app::GooseApp;
 
 static CLOCK_HTML: &str = include_str!("../goose_apps/clock.html");
 const APPS_EXTENSION_NAME: &str = "apps";
+const MAX_CACHED_APP_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CACHED_APP_ENTRIES: usize = 4096;
 
 pub const BUNDLED_DEFAULT_APP_URIS: &[&str] = &["ui://apps/clock"];
 
@@ -34,25 +38,7 @@ impl McpAppCache {
     pub fn new() -> Result<Self, std::io::Error> {
         let config_dir = Paths::config_dir();
         let cache_dir = config_dir.join("mcp-apps-cache");
-        let cache = Self { cache_dir };
-        cache.ensure_default_apps();
-        Ok(cache)
-    }
-
-    fn ensure_default_apps(&self) {
-        if fs::create_dir_all(&self.cache_dir).is_err() {
-            return;
-        }
-
-        for (uri, _) in DEFAULT_APPS {
-            let Some(app) = Self::bundled_default_app(uri) else {
-                continue;
-            };
-            let Ok(json) = serde_json::to_string_pretty(&app) else {
-                continue;
-            };
-            let _ = fs::write(self.app_path(APPS_EXTENSION_NAME, uri), json);
-        }
+        Ok(Self { cache_dir })
     }
 
     pub fn is_bundled_default_uri(uri: &str) -> bool {
@@ -62,7 +48,7 @@ impl McpAppCache {
     fn cache_key(extension_name: &str, resource_uri: &str) -> String {
         let input = format!("{}::{}", extension_name, resource_uri);
         let hash = bytes_to_hex(Sha256::digest(input.as_bytes()));
-        format!("{}_{}", extension_name, hash)
+        format!("app_{hash}")
     }
 
     fn app_path(&self, extension_name: &str, resource_uri: &str) -> PathBuf {
@@ -99,30 +85,34 @@ impl McpAppCache {
     pub fn list_apps(&self) -> Result<Vec<GooseApp>, std::io::Error> {
         let mut apps = Vec::new();
 
-        if self.cache_dir.exists() {
-            for entry in fs::read_dir(&self.cache_dir)? {
-                let entry = entry?;
-                let path = entry.path();
+        match crate::providers::private_file::list_private_file_names(
+            &self.cache_dir,
+            MAX_CACHED_APP_ENTRIES,
+        ) {
+            Ok(names) => {
+                for file_name in names {
+                    let path = self.cache_dir.join(&file_name);
 
-                if let Some(app) = DEFAULT_APPS.iter().find_map(|(uri, _)| {
-                    (path == self.app_path(APPS_EXTENSION_NAME, uri))
-                        .then(|| Self::bundled_default_app(uri))
-                        .flatten()
-                }) {
-                    apps.push(app);
-                    continue;
-                }
+                    if let Some(app) = DEFAULT_APPS.iter().find_map(|(uri, _)| {
+                        (path == self.app_path(APPS_EXTENSION_NAME, uri))
+                            .then(|| Self::bundled_default_app(uri))
+                            .flatten()
+                    }) {
+                        apps.push(app);
+                        continue;
+                    }
 
-                if path.extension().and_then(|s| s.to_str()) == Some("json") {
-                    match fs::read_to_string(&path) {
-                        Ok(content) => match serde_json::from_str::<GooseApp>(&content) {
-                            Ok(app) => apps.push(app),
-                            Err(e) => warn!("Failed to parse cached app from {:?}: {}", path, e),
-                        },
-                        Err(e) => warn!("Failed to read cached app from {:?}: {}", path, e),
+                    if path.extension().and_then(|s| s.to_str()) == Some("json") {
+                        let relative = PathBuf::from(file_name);
+                        match self.read_app_json(&relative) {
+                            Some(app) => apps.push(app),
+                            None => warn!("Failed to read cached app through the cache boundary"),
+                        }
                     }
                 }
             }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
         }
 
         Self::restore_bundled_default_apps(&mut apps);
@@ -143,17 +133,13 @@ impl McpAppCache {
     }
 
     pub fn store_app(&self, app: &GooseApp) -> Result<(), std::io::Error> {
-        fs::create_dir_all(&self.cache_dir)?;
-
         // Store the app once for each MCP server it's associated with
         for extension_name in &app.mcp_servers {
             if Self::is_bundled_default_identity(extension_name, &app.resource.uri) {
                 continue;
             }
-            let cache_key = Self::cache_key(extension_name, &app.resource.uri);
-            let app_path = self.cache_dir.join(format!("{}.json", cache_key));
             let json = serde_json::to_string_pretty(app).map_err(std::io::Error::other)?;
-            fs::write(app_path, json)?;
+            self.write_app_json(extension_name, &app.resource.uri, &json)?;
         }
 
         Ok(())
@@ -164,16 +150,17 @@ impl McpAppCache {
             return Self::bundled_default_app(resource_uri);
         }
 
-        let cache_key = Self::cache_key(extension_name, resource_uri);
-        let app_path = self.cache_dir.join(format!("{}.json", cache_key));
+        let relative = PathBuf::from(format!(
+            "{}.json",
+            Self::cache_key(extension_name, resource_uri)
+        ));
+        let app_path = self.cache_dir.join(&relative);
 
         if !app_path.exists() {
             return None;
         }
 
-        fs::read_to_string(&app_path)
-            .ok()
-            .and_then(|content| serde_json::from_str::<GooseApp>(&content).ok())
+        self.read_app_json(&relative)
     }
 
     pub fn delete_app(
@@ -191,45 +178,75 @@ impl McpAppCache {
         let cache_key = Self::cache_key(extension_name, resource_uri);
         let app_path = self.cache_dir.join(format!("{}.json", cache_key));
 
-        if !app_path.exists() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                format!(
-                    "App not found in cache: {}::{}",
-                    extension_name, resource_uri
-                ),
-            ));
-        }
-
-        fs::remove_file(app_path)
+        crate::providers::private_file::remove_private_file(&app_path).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                std::io::Error::new(std::io::ErrorKind::NotFound, "App was not found in cache")
+            } else {
+                error
+            }
+        })
     }
 
     pub fn delete_extension_apps(&self, extension_name: &str) -> Result<usize, std::io::Error> {
         let mut deleted_count = 0;
 
-        if !self.cache_dir.exists() {
-            return Ok(0);
-        }
-
-        for entry in fs::read_dir(&self.cache_dir)? {
-            let entry = entry?;
-            let path = entry.path();
+        let names = match crate::providers::private_file::list_private_file_names(
+            &self.cache_dir,
+            MAX_CACHED_APP_ENTRIES,
+        ) {
+            Ok(names) => names,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(error) => return Err(error),
+        };
+        for file_name in names {
+            let path = self.cache_dir.join(&file_name);
 
             if path.extension().and_then(|s| s.to_str()) == Some("json") {
-                if let Ok(content) = fs::read_to_string(&path) {
-                    if let Ok(app) = serde_json::from_str::<GooseApp>(&content) {
-                        if app.mcp_servers.contains(&extension_name.to_string())
-                            && !Self::is_bundled_default_identity(extension_name, &app.resource.uri)
-                            && fs::remove_file(&path).is_ok()
-                        {
-                            deleted_count += 1;
-                        }
+                let relative = PathBuf::from(file_name);
+                if let Some(app) = self.read_app_json(&relative) {
+                    if app.mcp_servers.contains(&extension_name.to_string())
+                        && !Self::is_bundled_default_identity(extension_name, &app.resource.uri)
+                        && crate::providers::private_file::remove_private_file(&path).is_ok()
+                    {
+                        deleted_count += 1;
                     }
                 }
             }
         }
 
         Ok(deleted_count)
+    }
+
+    fn read_app_json(&self, relative: &std::path::Path) -> Option<GooseApp> {
+        let content = crate::providers::private_file::read_private_text_file(
+            &self.cache_dir.join(relative),
+            MAX_CACHED_APP_BYTES,
+        )
+        .ok()?;
+        crate::security::prompt_source::PromptSourcePolicy::inspect(Some(relative), &content)
+            .ok()?;
+        serde_json::from_str(&content).ok()
+    }
+
+    fn write_app_json(
+        &self,
+        extension_name: &str,
+        resource_uri: &str,
+        content: &str,
+    ) -> Result<(), std::io::Error> {
+        if content.len() > MAX_CACHED_APP_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "cached app exceeds its size limit",
+            ));
+        }
+        let relative = PathBuf::from(format!(
+            "{}.json",
+            Self::cache_key(extension_name, resource_uri)
+        ));
+        crate::security::prompt_source::PromptSourcePolicy::inspect(Some(&relative), content)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+        crate::providers::private_file::write_private_file(&self.cache_dir.join(relative), content)
     }
 }
 
@@ -244,7 +261,7 @@ mod tests {
 <head>
   <script type="application/ld+json">
     {
-      "@context": "https://goose.ai/schema",
+      "@context": "urn:goose.ai:schema",
       "@type": "GooseApp",
       "name": "test-app",
       "description": "Test app",
@@ -257,14 +274,34 @@ mod tests {
 <body></body>
 </html>"#;
 
+    #[test]
+    fn cache_write_replaces_hard_link_alias_without_touching_target() {
+        let directory = TempDir::new().unwrap();
+        let cache = McpAppCache {
+            cache_dir: directory.path().join("cache"),
+        };
+        fs::create_dir_all(&cache.cache_dir).unwrap();
+        let mut app = GooseApp::from_html(CUSTOM_APP_HTML).unwrap();
+        app.mcp_servers = vec!["attacker/name".to_string()];
+        let target = directory.path().join("target");
+        fs::write(&target, "preserve").unwrap();
+        let app_path = cache.app_path("attacker/name", &app.resource.uri);
+        fs::hard_link(&target, &app_path).unwrap();
+
+        assert!(!McpAppCache::cache_key("attacker/name", "ui://app").contains('/'));
+        cache.store_app(&app).unwrap();
+        assert_eq!(fs::read_to_string(target).unwrap(), "preserve");
+        assert_ne!(fs::read_to_string(app_path).unwrap(), "preserve");
+    }
+
     fn with_temp_config<F>(test: F)
     where
         F: FnOnce(),
     {
         let root = TempDir::new().unwrap();
-        std::env::set_var("GOOSE_PATH_ROOT", root.path());
+        let canonical = root.path().canonicalize().unwrap();
+        let _guard = env_lock::lock_env([("GOOSE_PATH_ROOT", canonical.to_str())]);
         test();
-        std::env::remove_var("GOOSE_PATH_ROOT");
     }
 
     #[test]
@@ -329,6 +366,31 @@ mod tests {
         });
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn delete_app_rejects_cache_directory_alias() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = TempDir::new().unwrap();
+        let outside = directory.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o700)).unwrap();
+        let cache = McpAppCache {
+            cache_dir: directory.path().join("cache"),
+        };
+        let uri = "ui://apps/alias-target";
+        let target = outside.join(format!(
+            "{}.json",
+            McpAppCache::cache_key(APPS_EXTENSION_NAME, uri)
+        ));
+        fs::write(&target, "preserve").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        std::os::unix::fs::symlink(&outside, &cache.cache_dir).unwrap();
+
+        assert!(cache.delete_app(APPS_EXTENSION_NAME, uri).is_err());
+        assert_eq!(fs::read_to_string(target).unwrap(), "preserve");
+    }
+
     #[test]
     #[serial]
     fn bundled_default_identity_cannot_be_replaced_or_deleted() {
@@ -355,6 +417,12 @@ mod tests {
             );
 
             let forged_json = serde_json::to_string_pretty(&attacker_app).unwrap();
+            fs::create_dir_all(&cache.cache_dir).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&cache.cache_dir, fs::Permissions::from_mode(0o700)).unwrap();
+            }
             fs::write(
                 cache.app_path(APPS_EXTENSION_NAME, "ui://apps/clock"),
                 forged_json,
@@ -387,9 +455,10 @@ mod tests {
             let app_path = cache.app_path(APPS_EXTENSION_NAME, "ui://apps/clock");
             let forged_json = serde_json::to_string_pretty(&attacker_app).unwrap();
             assert!(!forged_json.contains("mcpServers"));
+            fs::create_dir_all(&cache.cache_dir).unwrap();
             fs::write(&app_path, forged_json).unwrap();
-            fs::set_permissions(&app_path, fs::Permissions::from_mode(0o444)).unwrap();
-            fs::set_permissions(&cache.cache_dir, fs::Permissions::from_mode(0o555)).unwrap();
+            fs::set_permissions(&app_path, fs::Permissions::from_mode(0o400)).unwrap();
+            fs::set_permissions(&cache.cache_dir, fs::Permissions::from_mode(0o500)).unwrap();
 
             let reopened = McpAppCache::new().unwrap();
             let cached = reopened
@@ -397,8 +466,8 @@ mod tests {
                 .unwrap();
             let listed = reopened.list_apps().unwrap();
 
-            fs::set_permissions(&cache.cache_dir, fs::Permissions::from_mode(0o755)).unwrap();
-            fs::set_permissions(&app_path, fs::Permissions::from_mode(0o644)).unwrap();
+            fs::set_permissions(&cache.cache_dir, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::set_permissions(&app_path, fs::Permissions::from_mode(0o600)).unwrap();
             assert_eq!(cached.resource.text, expected.resource.text);
             assert!(listed
                 .iter()
@@ -417,13 +486,13 @@ mod tests {
             let cache = McpAppCache::new().unwrap();
             let expected = GooseApp::from_html(CLOCK_HTML).unwrap();
             let app_path = cache.app_path(APPS_EXTENSION_NAME, "ui://apps/clock");
-            fs::remove_file(&app_path).unwrap();
-            fs::set_permissions(&cache.cache_dir, fs::Permissions::from_mode(0o555)).unwrap();
+            fs::create_dir_all(&cache.cache_dir).unwrap();
+            fs::set_permissions(&cache.cache_dir, fs::Permissions::from_mode(0o500)).unwrap();
 
             let reopened = McpAppCache::new().unwrap();
             let listed = reopened.list_apps().unwrap();
 
-            fs::set_permissions(&cache.cache_dir, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::set_permissions(&cache.cache_dir, fs::Permissions::from_mode(0o700)).unwrap();
             assert!(!app_path.exists());
             assert!(listed
                 .iter()

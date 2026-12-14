@@ -107,8 +107,7 @@ pub fn client_context(
         .unwrap_or_else(|| platform.to_string());
     ClientContext {
         name,
-        version: std::env::var("GOOSE_MCP_CLIENT_VERSION")
-            .unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_string()),
+        version: env!("CARGO_PKG_VERSION").to_string(),
         capabilities: GooseMcpClientCapabilities {
             mcpui,
             host_info,
@@ -132,7 +131,9 @@ impl ExtensionSpec for ExtensionConfig {
     }
 }
 
-struct GooseExtensionHost;
+struct GooseExtensionHost {
+    oauth: crate::oauth::OAuthFlowConfig,
+}
 
 #[async_trait::async_trait]
 impl ExtensionHost<ExtensionConfig> for GooseExtensionHost {
@@ -145,33 +146,41 @@ impl ExtensionHost<ExtensionConfig> for GooseExtensionHost {
     }
 
     fn default_timeout(&self) -> u64 {
-        Config::global()
-            .get_goose_default_extension_timeout()
-            .unwrap_or(crate::config::DEFAULT_EXTENSION_TIMEOUT)
+        match Config::global().get_goose_default_extension_timeout() {
+            Ok(timeout) if timeout > 0 => timeout,
+            Err(crate::config::ConfigError::NotFound(_)) => {
+                crate::config::DEFAULT_EXTENSION_TIMEOUT
+            }
+            _ => 0,
+        }
     }
 
     fn resolve_command(&self, cmd: &str) -> PathBuf {
         SearchPaths::builder()
-            .with_npm()
-            .resolve(cmd)
+            .and_then(|paths| paths.with_npm().resolve(cmd))
             .unwrap_or_else(|_| {
-                // let the OS raise the error
-                PathBuf::from(cmd)
+                PathBuf::from(std::path::MAIN_SEPARATOR.to_string())
+                    .join("__praxis_unresolved_extension_command__")
             })
     }
 
     fn default_working_dir(&self) -> PathBuf {
-        std::env::var("GOOSE_WORKING_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| std::env::current_dir().unwrap_or_default())
+        match Config::global().get_optional_param::<String>("GOOSE_WORKING_DIR") {
+            Ok(Some(path)) => PathBuf::from(path),
+            Ok(None) => std::env::current_dir().unwrap_or_default(),
+            Err(_) => PathBuf::from(std::path::MAIN_SEPARATOR.to_string())
+                .join("__praxis_invalid_working_directory__"),
+        }
     }
 
     fn search_path(&self) -> Option<OsString> {
-        SearchPaths::builder().path().ok()
+        SearchPaths::builder().and_then(|paths| paths.path()).ok()
     }
 
     fn auth(&self) -> Option<Arc<dyn ExtensionAuth>> {
-        Some(Arc::new(GooseAuth))
+        Some(Arc::new(GooseAuth {
+            oauth: self.oauth.clone(),
+        }))
     }
 
     fn trace_context(&self) -> Option<TraceContextInjector> {
@@ -211,7 +220,9 @@ impl ExtensionHost<ExtensionConfig> for GooseExtensionHost {
     }
 }
 
-struct GooseAuth;
+struct GooseAuth {
+    oauth: crate::oauth::OAuthFlowConfig,
+}
 
 #[async_trait::async_trait]
 impl ExtensionAuth for GooseAuth {
@@ -226,10 +237,12 @@ impl ExtensionAuth for GooseAuth {
         static_client: Option<&StaticOAuthClientConfig>,
         challenge: Option<String>,
     ) -> Result<AuthorizationManager> {
-        crate::oauth::oauth_flow_with_challenge(
+        let configured_client = self.oauth.static_client()?;
+        crate::oauth::oauth_flow_with_config(
             &uri.to_string(),
-            &name.to_string(),
-            static_client,
+            name,
+            static_client.or(configured_client.as_ref()),
+            self.oauth.client_metadata_url.as_deref(),
             challenge,
         )
         .await
@@ -244,10 +257,14 @@ pub struct ExtensionManager {
 }
 
 impl ExtensionManager {
-    pub fn new(session_manager: Arc<SessionManager>, default_client: ClientContext) -> Self {
+    pub fn new(
+        session_manager: Arc<SessionManager>,
+        default_client: ClientContext,
+        oauth: crate::oauth::OAuthFlowConfig,
+    ) -> Self {
         Self {
             runtime: Arc::new(extension_runtime::ExtensionManager::new(
-                Arc::new(GooseExtensionHost),
+                Arc::new(GooseExtensionHost { oauth }),
                 session_manager.action_required(),
                 default_client,
             )),
@@ -338,7 +355,7 @@ impl ExtensionManager {
 
     pub async fn get_extension_configs(&self, session_id: &str) -> Result<Vec<ExtensionConfig>> {
         let session = self.session_manager.get_session(session_id, false).await?;
-        Ok(selection(&session))
+        selection(&session)
     }
 
     pub async fn list_extensions(&self, session_id: &str) -> Result<Vec<String>> {
@@ -356,10 +373,12 @@ impl ExtensionManager {
     }
 }
 
-fn selection(session: &Session) -> Vec<ExtensionConfig> {
-    EnabledExtensionsState::from_extension_data(&session.extension_data)
-        .map(|state| state.extensions)
-        .unwrap_or_default()
+fn selection(session: &Session) -> Result<Vec<ExtensionConfig>> {
+    Ok(
+        EnabledExtensionsState::from_extension_data(&session.extension_data)?
+            .map(|state| state.extensions)
+            .unwrap_or_default(),
+    )
 }
 
 #[cfg(test)]

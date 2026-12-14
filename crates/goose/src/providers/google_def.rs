@@ -34,11 +34,9 @@ impl ProviderDef for GoogleProviderDef {
 pub async fn from_env(tls_config: Option<TlsConfig>) -> Result<GoogleProvider> {
     let config = Config::global();
     let api_key: String = config.get_secret("GOOGLE_API_KEY")?;
-    let host: String = config
-        .get_param("GOOGLE_HOST")
-        .unwrap_or_else(|_| GOOGLE_API_HOST.to_string());
+    let host: String = config.get_param_or("GOOGLE_HOST", GOOGLE_API_HOST.to_string())?;
 
-    let thinking_budget = config.get_param("GEMINI25_THINKING_BUDGET").ok();
+    let thinking_budget = config.get_optional_param("GEMINI25_THINKING_BUDGET")?;
 
     GoogleProvider::new(
         host,

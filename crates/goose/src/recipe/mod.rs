@@ -278,18 +278,20 @@ impl Recipe {
 
     /// Returns true if harmful content is detected in instructions, prompt, or activities fields
     pub fn check_for_security_warnings(&self) -> bool {
+        let has_hidden = |field: &str| {
+            contains_unicode_tags(field)
+                || crate::security::prompt_source::contains_hidden_control(field)
+        };
         if [self.instructions.as_deref(), self.prompt.as_deref()]
             .iter()
             .flatten()
-            .any(|&field| contains_unicode_tags(field))
+            .any(|&field| has_hidden(field))
         {
             return true;
         }
 
         if let Some(activities) = &self.activities {
-            return activities
-                .iter()
-                .any(|activity| contains_unicode_tags(activity));
+            return activities.iter().any(|activity| has_hidden(activity));
         }
 
         false

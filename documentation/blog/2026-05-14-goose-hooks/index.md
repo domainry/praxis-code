@@ -16,7 +16,7 @@ If you've used Claude Code's hooks or git hooks, it's the same idea. If you have
 
 ## How it works
 
-goose follows the [Open Plugins hooks specification](https://open-plugins.com/agent-builders/components/hooks). Any plugin directory under `~/.agents/plugins/<name>/` (user scope) or `<project>/.agents/plugins/<name>/` (project scope) that contains a `hooks/hooks.json` file is auto-discovered at startup.
+goose follows the [Open Plugins hooks specification](https://open-plugins.com/agent-builders/components/hooks). Hook plugins live under `~/.agents/plugins/<name>/` (user scope) or `<project>/.agents/plugins/<name>/` (project scope), but commands run only after the exact plugin directory is explicitly enabled. Repository content cannot enable itself.
 
 A minimal hook config looks like this:
 
@@ -187,6 +187,7 @@ There's a working example in the repo at [`examples/plugins/hello-hooks`](https:
 mkdir -p ~/.agents/plugins
 cp -R examples/plugins/hello-hooks ~/.agents/plugins/hello-hooks
 chmod +x ~/.agents/plugins/hello-hooks/scripts/announce.sh
+goose plugin enable ~/.agents/plugins/hello-hooks
 
 goose session
 # 🚀 [hello-hooks] SessionStart
@@ -201,7 +202,7 @@ Every event also gets appended to `~/.agents/plugins/hello-hooks/last-event.log`
 
 MCP servers give goose new tools. Hooks go the other direction: they give you a way to react to what goose is doing, in real time, with whatever language you already know. Bash, Python, a Go binary, a one-line `curl`. It's all just a command on stdin.
 
-The plugin model is small on purpose: a folder, a JSON file, a script. No registration step, no daemon, no rebuild. Drop it in, start goose, it works. Take it out and goose doesn't notice it's gone.
+The plugin model is small on purpose: a folder, a JSON file, a script, and one explicit path authorization. No daemon or rebuild is required. Disable or remove the exact path when you no longer trust it.
 
 If you build something fun, share it. The `examples/plugins/` directory is a good home for community plugins, and the [Open Plugins spec](https://open-plugins.com) means anything you build here works with other agents that adopt it.
 

@@ -45,8 +45,11 @@ impl AcpConnection {
         let mode = match req.session_id.as_deref() {
             Some(session_id) => self.load_live_voice_session(session_id).await?.goose_mode,
             None => crate::config::Config::global()
-                .get_goose_mode()
-                .unwrap_or_default(),
+                .resolve_goose_mode()
+                .map_err(|_| {
+                    agent_client_protocol::Error::internal_error()
+                        .data("Goose mode configuration is invalid")
+                })?,
         };
         Ok(
             match self
@@ -84,9 +87,10 @@ impl AcpConnection {
             .reserve_interaction(&session_id, session.goose_mode)
             .map_err(map_live_voice_error)?;
         let transcript_publisher = Self::live_transcript_publisher(cx, &req.session_id);
-        self.open_live_session(&req.session_id)
-            .await
-            .map_err(|error| agent_client_protocol::Error::internal_error().data(error))?;
+        self.open_live_session(&req.session_id).await.map_err(|_| {
+            agent_client_protocol::Error::internal_error()
+                .data("Live voice session could not be activated")
+        })?;
         let main_agent = self.live_main_agent(cx);
         let start = self.live_voice.start_interaction(
             reservation,
@@ -398,10 +402,8 @@ impl AcpConnection {
         )
     }
 
-    async fn open_live_session(&self, session_id: &str) -> Result<(), String> {
-        self.open_session(session_id)
-            .await
-            .map_err(|_| "Goose could not activate the coding agent.".to_string())
+    async fn open_live_session(&self, session_id: &str) -> Result<(), ()> {
+        self.open_session(session_id).await.map_err(|_| ())
     }
 }
 

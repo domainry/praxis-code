@@ -1,7 +1,8 @@
 use serde::{Deserialize, Serialize};
 
-/// Content Security Policy metadata for MCP Apps
-/// Specifies allowed domains for network connections and resource loading
+/// CSP capability requests declared by an MCP App resource.
+///
+/// These fields are untrusted requests. The host owns the effective policy and may reject them.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct CspMetadata {
@@ -19,9 +20,9 @@ pub struct CspMetadata {
     pub base_uri_domains: Option<Vec<String>>,
 }
 
-/// Sandbox permissions for MCP Apps
-/// Specifies which browser capabilities the UI needs access to.
-/// Maps to the iframe Permission Policy `allow` attribute.
+/// Browser capability requests declared by an MCP App resource.
+///
+/// These fields never grant authority by themselves. Praxis Code currently denies all of them.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct PermissionsMetadata {

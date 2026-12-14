@@ -1,46 +1,20 @@
 [advisories]
-
-# Deny yanked crates to catch supply chain issues early.
+# Known security vulnerabilities MUST always be zero (never ignored).
+# Unmaintained/unsound transitive crates from upstream Goose/oi-kit carry an
+# explicit Source Owner, replacement plan, and expiration date enforced by
+# praxis-deploy/verify-release-vulnerabilities.sh (S0-020).
 yanked = "deny"
-# Emulate cargo-audit which only checks vulnerabilities and yanked crates, not unmaintained/unsound.
-unmaintained = "none"
-unsound = "none"
+unmaintained = "all"
+unsound = "all"
 
-# These releases require zip 8 but only read or write individual archive entries;
-# none calls ZipArchive::extract or ZipStreamReader::extract. Goose uses zip 9.
-# Reassess if these dependencies or their zip callers change. Reviewed versions:
-# docx-rs 0.4.22, umya-spreadsheet 3.1.1.
-# Remove when releases supporting zip 9 are available:
-# https://github.com/bokuweb/docx-rs/issues/943
-# https://github.com/MathNya/umya-spreadsheet/issues/383
-[[advisories.ignore]]
-id = "RUSTSEC-2026-0367"
-reason = "The reviewed dependents do not call the extraction helpers that preserve privileged Unix permission bits."
-
-[[advisories.ignore]]
-id = "RUSTSEC-2026-0368"
-reason = "The reviewed dependents do not call the extraction helpers that create archive symlinks."
-
-[[advisories.ignore]]
-id = "RUSTSEC-2026-0369"
-reason = "The reviewed dependents do not call the extraction helpers that apply permissions through symlinks."
-
-[[advisories.ignore]]
-id = "RUSTSEC-2026-0429"
-reason = "The reviewed dependents do not call the extraction helper that sizes symlink targets from the declared entry size."
-
-[[advisories.ignore]]
-id = "RUSTSEC-2026-0545"
-reason = "The reviewed dependents build zip without the aes-crypto feature, so AES-encrypted entries are never read."
-
-[[advisories.ignore]]
-id = "RUSTSEC-2026-0546"
-reason = "The reviewed dependents do not call ZipArchive::extract."
-
-[[advisories.ignore]]
-id = "RUSTSEC-2026-0547"
-reason = "The reviewed dependents build zip without the legacy-zip feature, so the Shrink, Reduce and Implode decoders are not compiled."
-
-[[advisories.ignore]]
-id = "RUSTSEC-2026-0548"
-reason = "The reviewed dependents do not use ZipStreamReader."
+ignore = [
+    { id = "RUSTSEC-2024-0436", reason = "owner=praxis-code plan=replace-candle-gemm-paste-with-pastey expires=2027-06-30" },
+    { id = "RUSTSEC-2024-0449", reason = "owner=praxis-code plan=migrate-serde-yaml-to-serde-saphyr expires=2027-06-30" },
+    { id = "RUSTSEC-2025-0141", reason = "owner=praxis-code plan=remove-transitive-bincode-via-oi-kit-upgrade expires=2027-06-30" },
+    { id = "RUSTSEC-2026-0183", reason = "owner=praxis-code plan=replace-git2-with-gix-remote-list-unused expires=2027-06-30" },
+    { id = "RUSTSEC-2026-0184", reason = "owner=praxis-code plan=replace-git2-with-gix-blamehunk-unused expires=2027-06-30" },
+    { id = "RUSTSEC-2026-0441", reason = "owner=praxis-code plan=upgrade-aws-smithy-when-pin-utils-removed expires=2027-06-30" },
+    { id = "RUSTSEC-2026-0542", reason = "owner=praxis-code plan=upgrade-xet-runtime-when-humantime-replaced expires=2027-06-30" },
+    { id = "RUSTSEC-2026-0543", reason = "owner=praxis-code plan=migrate-goose-and-sqlx-chrono-to-jiff-or-time expires=2027-06-30" },
+    { id = "RUSTSEC-2026-0555", reason = "owner=praxis-code plan=replace-tokio-cron-scheduler-chrono-tz-with-jiff expires=2027-06-30" },
+]

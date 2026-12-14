@@ -33,15 +33,19 @@ use anyhow::{Context, Result};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tracing::{debug, info, warn};
 use tracing_futures::Instrument;
 
 use crate::plugins::discovery::{discover_enabled_plugins, DiscoveredPlugin};
+use crate::subprocess::SubprocessExt;
 
 /// Default per-hook timeout when the plugin does not specify one.
 const DEFAULT_HOOK_TIMEOUT_SECS: u64 = 30;
+const MAX_HOOK_CONFIG_BYTES: usize = 256 * 1024;
+const MAX_HOOK_OUTPUT_BYTES: usize = 64 * 1024;
+const MAX_HOOK_MESSAGE_CHARACTERS: usize = 4096;
 
 const COMMAND_FAILED_REASON: &str = "the hook command failed to run";
 const SERIALIZATION_FAILED_REASON: &str = "the hook payload could not be serialized";
@@ -139,7 +143,7 @@ enum ActionSelection {
     Ignored,
 }
 
-fn select_action(action: &Value, plugin_name: &str, path: &Path) -> Result<ActionSelection> {
+fn select_action(action: &Value, _plugin_name: &str, path: &Path) -> Result<ActionSelection> {
     let Some(obj) = action.as_object() else {
         anyhow::bail!("hook action in {} must be an object", path.display());
     };
@@ -147,12 +151,8 @@ fn select_action(action: &Value, plugin_name: &str, path: &Path) -> Result<Actio
     match obj.get("type") {
         None | Some(Value::Null) => {}
         Some(Value::String(action_type)) if action_type == "command" => {}
-        Some(Value::String(action_type)) => {
-            debug!(
-                plugin = plugin_name,
-                action_type = %action_type,
-                "Ignoring unsupported hook action type",
-            );
+        Some(Value::String(_)) => {
+            debug!("Ignoring unsupported hook action type");
             return Ok(ActionSelection::Ignored);
         }
         Some(_) => anyhow::bail!("hook action `type` in {} must be a string", path.display()),
@@ -160,10 +160,7 @@ fn select_action(action: &Value, plugin_name: &str, path: &Path) -> Result<Actio
 
     match obj.get("command") {
         None | Some(Value::Null) => {
-            debug!(
-                plugin = plugin_name,
-                "Ignoring command hook action with no command",
-            );
+            debug!("Ignoring command hook action with no command");
             Ok(ActionSelection::Ignored)
         }
         Some(Value::String(_)) => Ok(ActionSelection::Selected),
@@ -417,13 +414,16 @@ pub(crate) struct HookDenial {
 #[derive(Debug, Default, Clone)]
 pub struct HookManager {
     rules: Arc<HashMap<HookEvent, Vec<LoadedRule>>>,
+    load_error: Option<Arc<str>>,
 }
 
 impl HookManager {
     /// Build a manager by scanning all enabled plugins for `hooks/hooks.json`.
     pub fn load(project_root: Option<&Path>) -> Self {
-        let plugins = discover_enabled_plugins(project_root);
-        Self::from_plugins(plugins)
+        match discover_enabled_plugins(project_root) {
+            Ok(plugins) => Self::from_plugins(plugins),
+            Err(_) => Self::blocked(),
+        }
     }
 
     #[cfg(test)]
@@ -447,12 +447,7 @@ impl HookManager {
                         rules.entry(event).or_default().extend(plugin_rules);
                     }
                 }
-                Err(err) => warn!(
-                    plugin = %plugin.name,
-                    path = %hooks_path.display(),
-                    error = %err,
-                    "Failed to load plugin hooks; skipping",
-                ),
+                Err(_) => return Self::blocked(),
             }
         }
 
@@ -466,18 +461,27 @@ impl HookManager {
 
         Self {
             rules: Arc::new(rules),
+            load_error: None,
+        }
+    }
+
+    fn blocked() -> Self {
+        Self {
+            rules: Arc::default(),
+            load_error: Some(Arc::from("plugin hook policy could not be loaded")),
         }
     }
 
     /// Returns true if any rule is registered for `event`.
     pub fn has_hooks(&self, event: HookEvent) -> bool {
-        self.rules.get(&event).is_some_and(|r| !r.is_empty())
+        (event == HookEvent::PreToolUse && self.load_error.is_some())
+            || self.rules.get(&event).is_some_and(|r| !r.is_empty())
     }
 
     async fn run_action(
         &self,
         event: HookEvent,
-        session_id: &str,
+        _session_id: &str,
         rule: &LoadedRule,
         command: &str,
         payload: &str,
@@ -488,9 +492,7 @@ impl HookManager {
             "execute_hook",
             "gen_ai.operation.name" = "execute_hook",
             "goose.hook.event" = %event,
-            "goose.hook.plugin" = %rule.plugin_name,
             "error.type" = tracing::field::Empty,
-            session.id = %session_id,
         );
         let result = run_command_hook(command, &rule.plugin_root, payload, timeout)
             .instrument(span.clone())
@@ -516,8 +518,8 @@ impl HookManager {
         }
         let payload = match serde_json::to_string(&ctx) {
             Ok(s) => s,
-            Err(err) => {
-                warn!(event = %event, error = %err, "Failed to serialize hook context");
+            Err(_) => {
+                warn!(event = %event, "Failed to serialize hook context");
                 return;
             }
         };
@@ -537,8 +539,8 @@ impl HookManager {
         }
         let json = match serde_json::to_string(&payload) {
             Ok(s) => s,
-            Err(err) => {
-                warn!(event = %event, error = %err, "Failed to serialize hook context");
+            Err(_) => {
+                warn!(event = %event, "Failed to serialize hook context");
                 return;
             }
         };
@@ -574,12 +576,7 @@ impl HookManager {
                 let LoadedAction::Command {
                     command, timeout, ..
                 } = action;
-                debug!(
-                    plugin = %rule.plugin_name,
-                    event = %event,
-                    command = %command,
-                    "Running plugin hook",
-                );
+                debug!(event = %event, "Running plugin hook");
                 let res = self
                     .run_action(event, session_id, rule, command, payload, *timeout)
                     .await
@@ -587,21 +584,11 @@ impl HookManager {
                         if run.output.status.success() {
                             Ok(())
                         } else {
-                            anyhow::bail!(
-                                "hook `{command}` exited with {:?}: {}",
-                                run.output.status.code(),
-                                String::from_utf8_lossy(&run.output.stderr).trim()
-                            )
+                            anyhow::bail!("Plugin hook exited unsuccessfully")
                         }
                     });
-                if let Err(err) = res {
-                    warn!(
-                        plugin = %rule.plugin_name,
-                        event = %event,
-                        command = %command,
-                        error = %err,
-                        "Plugin hook failed",
-                    );
+                if res.is_err() {
+                    warn!(event = %event, "Plugin hook failed");
                 }
             }
         }
@@ -612,7 +599,7 @@ impl HookManager {
     /// If a hook exits successfully and its stdout contains valid JSON with a
     /// `"banner"` field, that string is collected. Multiple hooks can each
     /// contribute banner lines. Non-JSON stdout or missing `"banner"` field
-    /// is silently ignored (backwards compatible).
+    /// is outside the banner protocol and is ignored.
     pub async fn emit_collecting_banners(&self, event: HookEvent, ctx: HookContext) -> Vec<String> {
         let mut banners = Vec::new();
         let Some(rules) = self.rules.get(&event) else {
@@ -624,8 +611,8 @@ impl HookManager {
 
         let payload = match serde_json::to_string(&ctx) {
             Ok(s) => s,
-            Err(err) => {
-                warn!(event = %event, error = %err, "Failed to serialize hook context");
+            Err(_) => {
+                warn!(event = %event, "Failed to serialize hook context");
                 return banners;
             }
         };
@@ -642,12 +629,7 @@ impl HookManager {
                 let LoadedAction::Command {
                     command, timeout, ..
                 } = action;
-                debug!(
-                    plugin = %rule.plugin_name,
-                    event = %event,
-                    command = %command,
-                    "Running plugin hook (banner-collecting)",
-                );
+                debug!(event = %event, "Running plugin hook for banner collection");
                 match run_command_hook(command, &rule.plugin_root, &payload, *timeout).await {
                     Ok(run) if run.output.status.success() => {
                         let stdout = String::from_utf8_lossy(&run.output.stdout);
@@ -655,25 +637,8 @@ impl HookManager {
                             banners.push(banner);
                         }
                     }
-                    Ok(run) => {
-                        warn!(
-                            plugin = %rule.plugin_name,
-                            event = %event,
-                            command = %command,
-                            "hook exited with {:?}: {}",
-                            run.output.status.code(),
-                            String::from_utf8_lossy(&run.output.stderr).trim(),
-                        );
-                    }
-                    Err(err) => {
-                        warn!(
-                            plugin = %rule.plugin_name,
-                            event = %event,
-                            command = %command,
-                            error = %err,
-                            "Plugin hook failed",
-                        );
-                    }
+                    Ok(_) => warn!(event = %event, "Plugin hook exited unsuccessfully"),
+                    Err(_) => warn!(event = %event, "Plugin hook failed"),
                 }
             }
         }
@@ -693,6 +658,18 @@ impl HookManager {
         event: HookEvent,
         ctx: HookContext,
     ) -> HookChainOutcome {
+        if event == HookEvent::PreToolUse {
+            if let Some(reason) = &self.load_error {
+                return HookChainOutcome {
+                    decision: HookDecision::Deny {
+                        reason: reason.to_string(),
+                        plugin: "plugin-policy".to_string(),
+                    },
+                    policy_evaluated: false,
+                    cause: Some(HookOutcomeCause::HookFailure),
+                };
+            }
+        }
         let matched = self.matching_actions(event, &ctx);
         if matched.is_empty() {
             return HookChainOutcome::allow(false);
@@ -700,8 +677,8 @@ impl HookManager {
 
         let payload = match serde_json::to_string(&ctx) {
             Ok(payload) => payload,
-            Err(err) => {
-                warn!(event = %event, error = %err, "Failed to serialize hook context");
+            Err(_) => {
+                warn!(event = %event, "Failed to serialize hook context");
                 return serialization_failure_outcome(&matched, event);
             }
         };
@@ -725,14 +702,8 @@ impl HookManager {
                         || matches!(verdict, HookVerdict::PolicyDeny { .. });
                     (verdict, evaluated, false)
                 }
-                Err(err) => {
-                    warn!(
-                        plugin = %rule.plugin_name,
-                        event = %event,
-                        command = %command,
-                        error = %format!("{err:#}"),
-                        "Plugin hook could not be executed",
-                    );
+                Err(_) => {
+                    warn!(event = %event, "Plugin hook could not be executed");
                     (
                         HookVerdict::HookFailure {
                             reason: COMMAND_FAILED_REASON.to_string(),
@@ -746,26 +717,17 @@ impl HookManager {
 
             match apply_verdict(verdict, *on_failure, event) {
                 ChainStep::Allowed => {}
-                ChainStep::FailedOpen { reason } => {
+                ChainStep::FailedOpen { reason: _ } => {
                     if !already_logged {
-                        warn!(
-                            plugin = %rule.plugin_name,
-                            event = %event,
-                            command = %command,
-                            reason = %reason,
-                            "Plugin hook failed; continuing without it",
-                        );
+                        warn!(event = %event, "Plugin hook failed; continuing without it");
                     }
                     failed = true;
                 }
                 ChainStep::Denied { reason, cause } => {
                     info!(
-                        plugin = %rule.plugin_name,
                         event = %event,
-                        command = %command,
                         cause = cause.as_str(),
-                        reason = %reason,
-                        "Plugin hook denied tool call",
+                        "Plugin hook denied tool call"
                     );
                     return HookChainOutcome {
                         decision: HookDecision::Deny {
@@ -884,7 +846,19 @@ fn extract_banner(stdout: &str) -> Option<String> {
     }
 
     let parsed: BannerResp = serde_json::from_str(stdout).ok()?;
-    parsed.banner.filter(|b| !b.is_empty())
+    parsed
+        .banner
+        .and_then(|banner| safe_hook_message(banner, None))
+}
+
+fn safe_hook_message(message: String, fallback: Option<&str>) -> Option<String> {
+    if message.is_empty()
+        || message.chars().count() > MAX_HOOK_MESSAGE_CHARACTERS
+        || crate::security::prompt_source::PromptSourcePolicy::inspect(None, &message).is_err()
+    {
+        return fallback.map(str::to_string);
+    }
+    Some(message)
 }
 
 fn classify_run(run: &HookRun) -> HookVerdict {
@@ -899,12 +873,14 @@ fn classify_run(run: &HookRun) -> HookVerdict {
 
 fn classify_output(output: &std::process::Output) -> HookVerdict {
     const DEFAULT_DENY: &str = "denied by plugin hook";
-    let non_empty = |s: String| if s.is_empty() { DEFAULT_DENY.into() } else { s };
+    let denial_reason = |message: String| {
+        safe_hook_message(message, Some(DEFAULT_DENY)).unwrap_or_else(|| DEFAULT_DENY.to_string())
+    };
 
     if output.status.code() == Some(2) {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         return HookVerdict::PolicyDeny {
-            reason: non_empty(stderr),
+            reason: denial_reason(stderr),
         };
     }
 
@@ -931,7 +907,7 @@ fn classify_output(output: &std::process::Output) -> HookVerdict {
 
     if decision.as_deref() == Some("block") {
         return HookVerdict::PolicyDeny {
-            reason: non_empty(reason.unwrap_or_default()),
+            reason: denial_reason(reason.unwrap_or_default()),
         };
     }
     if output.status.code() == Some(0)
@@ -954,15 +930,21 @@ fn load_hooks_file(
     plugin_name: &str,
     plugin_root: &Path,
 ) -> Result<HashMap<HookEvent, Vec<LoadedRule>>> {
+    let relative = path
+        .strip_prefix(plugin_root)
+        .context("hook config must stay within its plugin")?;
     let text =
-        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        crate::skills::read_source_file_with_limit(plugin_root, relative, MAX_HOOK_CONFIG_BYTES)
+            .with_context(|| format!("reading {}", path.display()))?;
+    crate::security::prompt_source::PromptSourcePolicy::inspect(Some(relative), &text)
+        .context("hook config contains unsafe control or credential material")?;
     let parsed: HooksFile =
         serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
 
     let mut out: HashMap<HookEvent, Vec<LoadedRule>> = HashMap::new();
     for (event_name, raw_payload) in parsed.hooks {
         let Some(event) = HookEvent::from_name(&event_name) else {
-            debug!(plugin = plugin_name, event = %event_name, "Ignoring unknown hook event");
+            debug!("Ignoring unknown hook event");
             continue;
         };
         let raw_rules: Vec<RawHookRule> = serde_json::from_value(raw_payload)
@@ -982,13 +964,8 @@ fn load_hooks_file(
             let matcher = match raw.matcher.as_deref().filter(|s| !s.is_empty()) {
                 Some(pattern) => match Regex::new(pattern) {
                     Ok(re) => Some(re),
-                    Err(err) => {
-                        warn!(
-                            plugin = plugin_name,
-                            pattern,
-                            error = %err,
-                            "Invalid hook matcher regex; skipping rule",
-                        );
+                    Err(_) => {
+                        warn!("Invalid hook matcher regex; skipping rule");
                         continue;
                     }
                 },
@@ -1044,7 +1021,7 @@ async fn run_command_hook(
     .await
     {
         Ok(res) => res,
-        Err(_) => anyhow::bail!("hook `{raw_command}` timed out after {:?}", timeout),
+        Err(_) => anyhow::bail!("Plugin hook timed out"),
     }
 }
 
@@ -1060,25 +1037,47 @@ async fn run_command_hook_inner(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let mut child = process
-        .spawn()
-        .with_context(|| format!("spawning hook `{command}`"))?;
+    let mut child = process.spawn().context("Spawning plugin hook failed")?;
 
     let mut stdin_delivered = true;
     if let Some(mut stdin) = child.stdin.take() {
-        if let Err(err) = stdin.write_all(payload.as_bytes()).await {
+        if stdin.write_all(payload.as_bytes()).await.is_err() {
             stdin_delivered = false;
-            warn!(command = %command, error = %err, "Could not deliver the hook payload");
-        } else if let Err(err) = stdin.shutdown().await {
+            warn!("Could not deliver the hook payload");
+        } else if stdin.shutdown().await.is_err() {
             stdin_delivered = false;
-            warn!(command = %command, error = %err, "Could not close the hook stdin pipe");
+            warn!("Could not close the hook stdin pipe");
         }
     }
 
-    let output = child
-        .wait_with_output()
-        .await
+    let stdout = child.stdout.take().context("hook stdout was not piped")?;
+    let stderr = child.stderr.take().context("hook stderr was not piped")?;
+    let read_stdout = async move {
+        let mut output = Vec::new();
+        stdout
+            .take((MAX_HOOK_OUTPUT_BYTES + 1) as u64)
+            .read_to_end(&mut output)
+            .await?;
+        Result::<_, std::io::Error>::Ok(output)
+    };
+    let read_stderr = async move {
+        let mut output = Vec::new();
+        stderr
+            .take((MAX_HOOK_OUTPUT_BYTES + 1) as u64)
+            .read_to_end(&mut output)
+            .await?;
+        Result::<_, std::io::Error>::Ok(output)
+    };
+    let (status, stdout, stderr) = tokio::try_join!(child.wait(), read_stdout, read_stderr)
         .with_context(|| format!("waiting on hook `{command}`"))?;
+    if stdout.len() > MAX_HOOK_OUTPUT_BYTES || stderr.len() > MAX_HOOK_OUTPUT_BYTES {
+        anyhow::bail!("Plugin hook output exceeded the configured limit");
+    }
+    let output = std::process::Output {
+        status,
+        stdout,
+        stderr,
+    };
     Ok(HookRun {
         output,
         stdin_delivered,
@@ -1095,6 +1094,7 @@ async fn hook_command(command: &str, plugin_root: &Path) -> Command {
 
     let mut process = Command::new("sh");
     process
+        .scrub_inherited_sensitive_environment()
         .arg("-c")
         .arg(command)
         .env("PLUGIN_ROOT", plugin_root);
@@ -1126,6 +1126,24 @@ mod tests {
         plugin
     }
 
+    #[test]
+    fn hook_config_rejects_hard_link_alias_and_secret_output() {
+        let tmp = tempfile::tempdir().unwrap();
+        let plugin = tmp.path().join("plugin");
+        std::fs::create_dir_all(plugin.join("hooks")).unwrap();
+        let source = tmp.path().join("source.json");
+        std::fs::write(&source, r#"{"hooks":{}}"#).unwrap();
+        let hooks = plugin.join("hooks/hooks.json");
+        std::fs::hard_link(&source, &hooks).unwrap();
+
+        assert!(load_hooks_file(&hooks, "plugin", &plugin).is_err());
+        assert!(safe_hook_message(
+            "OPENAI_API_KEY=sk-abcdefghijklmnopqrstuvwxyz012345".to_string(),
+            None,
+        )
+        .is_none());
+    }
+
     fn make_manager(plugins: Vec<DiscoveredPlugin>) -> HookManager {
         HookManager::from_plugins(plugins)
     }
@@ -1136,6 +1154,21 @@ mod tests {
 
     fn blocking_action(command: &str) -> Value {
         serde_json::json!({ "type": "command", "command": command, "on_failure": "block" })
+    }
+
+    #[tokio::test]
+    async fn failed_hook_policy_load_blocks_pre_tool_use() {
+        let manager = HookManager::blocked();
+        let outcome = manager
+            .emit_blocking_with_outcome(
+                HookEvent::PreToolUse,
+                HookContext::new(HookEvent::PreToolUse, "session")
+                    .with_tool("developer__shell", None),
+            )
+            .await;
+
+        assert!(matches!(outcome.decision, HookDecision::Deny { .. }));
+        assert_eq!(outcome.cause, Some(HookOutcomeCause::HookFailure));
     }
 
     fn manager_for(root: &Path, event: HookEvent, plugins: &[(&str, Vec<Value>)]) -> HookManager {

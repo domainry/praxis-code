@@ -21,10 +21,12 @@ use schemars::{schema_for, JsonSchema};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashMap;
-use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
+
+#[cfg(test)]
+use std::fs;
 
 async fn complete_app_content(
     provider: Arc<dyn Provider>,
@@ -37,17 +39,21 @@ async fn complete_app_content(
     let (tools, toolshim_tools, system_prompt) =
         prepare_tools_for_provider(tools, system_prompt, model_config);
 
-    let (response, usage) = crate::session_context::with_session_id(
-        Some(session_id.to_string()),
-        provider.complete(model_config, &system_prompt, messages, &tools),
+    let (response, usage) = crate::model_config::complete_one_shot(
+        provider.as_ref(),
+        model_config,
+        session_id,
+        &system_prompt,
+        messages,
+        &tools,
     )
     .await
-    .map_err(|e| format!("LLM call failed: {e}"))?;
+    .map_err(|_| "App generation request failed".to_string())?;
 
     let response = if model_config.toolshim {
         toolshim_postprocess(response, &toolshim_tools)
             .await
-            .map_err(|e| format!("Toolshim failed: {e}"))?
+            .map_err(|_| "App generation response was invalid".to_string())?
     } else {
         response
     };
@@ -58,6 +64,7 @@ async fn complete_app_content(
 pub static EXTENSION_NAME: &str = "apps";
 const CLOCK_APP_NAME: &str = "clock";
 const CLOCK_HTML: &str = include_str!("../../goose_apps/clock.html");
+const MAX_STORED_APP_BYTES: usize = 2 * 1024 * 1024;
 
 const DEFAULT_WINDOW_PROPS: WindowProps = WindowProps {
     width: 800,
@@ -137,16 +144,11 @@ impl AppsManagerClient {
     pub fn new(context: PlatformExtensionContext) -> Result<Self, String> {
         let apps_dir = Paths::in_data_dir(EXTENSION_NAME);
 
-        fs::create_dir_all(&apps_dir)
-            .map_err(|e| format!("Failed to create apps directory: {}", e))?;
-
         let client = Self {
             info: Self::create_info(),
             context,
             apps_dir,
         };
-
-        client.ensure_default_apps()?;
 
         Ok(client)
     }
@@ -164,28 +166,15 @@ impl AppsManagerClient {
         )
     }
 
-    fn ensure_default_apps(&self) -> Result<(), String> {
-        // TODO(Douwe): we have the same check in cache, consider unifying that
-        // Check if clock app exists
-        let clock_path = self.apps_dir.join(format!("{CLOCK_APP_NAME}.html"));
-        if !clock_path.exists() {
-            // Parse and save the default clock app
-            let clock_app = GooseApp::from_html(CLOCK_HTML)?;
-            self.save_app(&clock_app)?;
-        }
-
-        Ok(())
-    }
-
     fn list_stored_apps(&self) -> Result<Vec<String>, String> {
         let mut apps = Vec::new();
 
-        let entries = fs::read_dir(&self.apps_dir)
-            .map_err(|e| format!("Failed to read apps directory: {}", e))?;
+        let names =
+            crate::providers::private_file::list_private_file_names(&self.apps_dir, 4096)
+                .map_err(|_| "Failed to read apps through the private app boundary".to_string())?;
 
-        for entry in entries {
-            let entry = entry.map_err(|e| format!("Failed to read directory entry: {}", e))?;
-            let path = entry.path();
+        for file_name in names {
+            let path = Path::new(&file_name);
 
             if path.extension().and_then(|s| s.to_str()) == Some("html") {
                 if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
@@ -194,18 +183,28 @@ impl AppsManagerClient {
             }
         }
 
+        if !apps.iter().any(|name| name == CLOCK_APP_NAME) {
+            apps.push(CLOCK_APP_NAME.to_string());
+        }
+
         apps.sort();
         Ok(apps)
     }
 
     fn load_app(&self, name: &str) -> Result<GooseApp, String> {
-        let path = self.app_path(name)?;
+        self.app_path(name)?;
         if name == CLOCK_APP_NAME {
             return GooseApp::from_html(CLOCK_HTML);
         }
 
-        let html =
-            fs::read_to_string(&path).map_err(|e| format!("Failed to read app file: {}", e))?;
+        let relative = PathBuf::from(format!("{name}.html"));
+        let html = crate::providers::private_file::read_private_text_file(
+            &self.apps_dir.join(&relative),
+            MAX_STORED_APP_BYTES,
+        )
+        .map_err(|_| "Failed to read app through the private app boundary".to_string())?;
+        crate::security::prompt_source::PromptSourcePolicy::inspect(Some(&relative), &html)
+            .map_err(|_| "Stored app is unsafe to place in model context".to_string())?;
 
         GooseApp::from_html(&html)
     }
@@ -225,11 +224,21 @@ impl AppsManagerClient {
     }
 
     fn save_app(&self, app: &GooseApp) -> Result<(), String> {
-        let path = self.app_path(&app.resource.name)?;
+        self.app_path(&app.resource.name)?;
 
         let html_content = app.to_html()?;
+        if html_content.len() > MAX_STORED_APP_BYTES {
+            return Err("App content exceeds the storage limit".to_string());
+        }
+        let relative = PathBuf::from(format!("{}.html", app.resource.name));
+        crate::security::prompt_source::PromptSourcePolicy::inspect(Some(&relative), &html_content)
+            .map_err(|_| "App content contains unsafe prompt material".to_string())?;
 
-        fs::write(&path, html_content).map_err(|e| format!("Failed to write app file: {}", e))?;
+        crate::providers::private_file::write_private_file(
+            &self.apps_dir.join(relative),
+            &html_content,
+        )
+        .map_err(|_| "Failed to write app through the private app boundary".to_string())?;
 
         Ok(())
     }
@@ -238,7 +247,8 @@ impl AppsManagerClient {
         self.load_editable_app(name)?;
         let path = self.app_path(name)?;
 
-        fs::remove_file(&path).map_err(|e| format!("Failed to delete app file: {}", e))?;
+        crate::providers::private_file::remove_private_file(&path)
+            .map_err(|_| "Failed to delete app through the private app boundary".to_string())?;
 
         Ok(())
     }
@@ -315,7 +325,7 @@ impl AppsManagerClient {
 
         let context: HashMap<&str, &str> = HashMap::new();
         let system_prompt = render_template("apps_create.md", &context)
-            .map_err(|e| format!("Failed to render template: {}", e))?;
+            .map_err(|_| "App generation template is unavailable".to_string())?;
 
         let user_prompt = format!(
             "REQUESTED APP:\n{}\n\nEXISTING APPS: {}\n\nGenerate a unique name (lowercase with hyphens, not in existing apps), a brief description, complete HTML, and appropriate window size for this app.",
@@ -363,7 +373,7 @@ impl AppsManagerClient {
 
         let context: HashMap<&str, &str> = HashMap::new();
         let system_prompt = render_template("apps_iterate.md", &context)
-            .map_err(|e| format!("Failed to render template: {}", e))?;
+            .map_err(|_| "App generation template is unavailable".to_string())?;
 
         let user_prompt = format!(
             "ORIGINAL PRD:\n{}\n\nCURRENT APP:\n```html\n{}\n```\n\nFEEDBACK: {}\n\nImplement the requested changes and return:\n1. Updated description\n2. Updated HTML implementing the feedback\n3. Updated PRD reflecting the current state of the app\n4. Optionally updated window size if appropriate",
@@ -754,7 +764,7 @@ fn extract_tool_response<T: serde::de::DeserializeOwned>(
                         .unwrap_or_else(|| params.clone());
 
                     return serde_json::from_value(serde_json::Value::Object(coerced))
-                        .map_err(|e| format!("Failed to parse tool response: {}", e));
+                        .map_err(|_| "App generation response was invalid".to_string());
                 }
             }
         }
@@ -811,6 +821,19 @@ mod tests {
             },
             apps_dir,
         }
+    }
+
+    #[test]
+    fn stored_app_loader_rejects_hard_link_aliases() {
+        let temp = tempfile::tempdir().unwrap();
+        let apps_dir = temp.path().join("apps");
+        fs::create_dir_all(&apps_dir).unwrap();
+        let outside = temp.path().join("outside.html");
+        fs::write(&outside, "<!doctype html><title>outside</title>").unwrap();
+        fs::hard_link(&outside, apps_dir.join("linked-app.html")).unwrap();
+        let client = test_client(apps_dir);
+
+        assert!(client.load_app("linked-app").is_err());
     }
 
     fn test_app(name: &str) -> GooseApp {
@@ -1041,5 +1064,25 @@ mod tests {
         client.save_app(&test_app("legitimate-app")).unwrap();
         client.delete_app("legitimate-app").unwrap();
         assert!(!client.apps_dir.join("legitimate-app.html").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delete_rejects_apps_directory_alias() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let outside = temp.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o700)).unwrap();
+        let target = outside.join("legitimate-app.html");
+        fs::write(&target, test_app("legitimate-app").to_html().unwrap()).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        let apps_dir = temp.path().join("apps");
+        std::os::unix::fs::symlink(&outside, &apps_dir).unwrap();
+        let client = test_client(apps_dir);
+
+        assert!(client.delete_app("legitimate-app").is_err());
+        assert!(target.exists());
     }
 }

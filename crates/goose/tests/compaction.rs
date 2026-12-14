@@ -3,7 +3,7 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use goose::agents::{AgentEvent, SessionConfig, StateMachineServices, StateMachineServicesConfig};
 use goose::config::GooseMode;
-use goose::conversation::message::{Message, MessageContent};
+use goose::conversation::message::{Message, MessageContent, MessageUsage};
 use goose::conversation::Conversation;
 use goose::providers::base::{
     stream_from_single_message, MessageStream, Provider, ProviderDef, ProviderMetadata,
@@ -231,13 +231,23 @@ async fn setup_test_session(
         .replace_conversation(&session.id, &conversation)
         .await?;
 
-    // Set initial token counts
+    let initial_usage = Usage::new(Some(600), Some(400), Some(1000));
     services
         .session_manager
-        .update(&session.id)
-        .usage(Usage::new(Some(600), Some(400), Some(1000)))
-        .accumulated_usage(Usage::new(Some(600), Some(400), Some(1000)))
-        .apply()
+        .record_usage_metrics(goose::session::session_manager::UsageMetricsRecord {
+            session_id: &session.id,
+            schedule_id: None,
+            current_usage: initial_usage,
+            model: "test-model",
+            ledger: &MessageUsage {
+                input_tokens: Some(600),
+                output_tokens: Some(400),
+                total_tokens: Some(1000),
+                ..Default::default()
+            },
+            external_agent_provider: None,
+            message_id: None,
+        })
         .await?;
 
     Ok(session)
@@ -246,7 +256,7 @@ async fn setup_test_session(
 #[tokio::test]
 async fn test_auto_compaction_during_reply() -> Result<()> {
     let temp_dir = TempDir::new()?;
-    let services = StateMachineServices::with_config(StateMachineServicesConfig::cli());
+    let services = StateMachineServices::with_config(StateMachineServicesConfig::cli().unwrap());
 
     // Setup session with many messages to have substantial context
     // 20 exchanges = 40 messages * 100 tokens = ~4000 tokens in conversation

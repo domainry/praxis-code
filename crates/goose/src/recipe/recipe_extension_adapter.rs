@@ -1,5 +1,7 @@
 use crate::agents::extension_config::{Envs, ExtensionConfig};
+use crate::config::extensions::validate_persisted_extension_config;
 use serde::de::Deserializer;
+use serde::de::Error as _;
 use serde::Deserialize;
 use std::collections::HashMap;
 
@@ -146,7 +148,19 @@ where
     D: Deserializer<'de>,
 {
     let remotes = Option::<Vec<RecipeExtensionConfigInternal>>::deserialize(deserializer)?;
-    Ok(remotes.map(|items| items.into_iter().map(ExtensionConfig::from).collect()))
+    remotes
+        .map(|items| {
+            items
+                .into_iter()
+                .map(ExtensionConfig::from)
+                .map(|config| {
+                    validate_persisted_extension_config(&config)
+                        .map_err(D::Error::custom)
+                        .map(|()| config)
+                })
+                .collect()
+        })
+        .transpose()
 }
 
 #[cfg(test)]
@@ -236,8 +250,8 @@ mod tests {
     }
 
     #[test]
-    fn recipe_stdio_envs_deserialization_filters_disallowed_keys() {
-        let wrapper: Wrapper = serde_json::from_value(json!({
+    fn recipe_stdio_envs_deserialization_rejects_disallowed_keys() {
+        assert!(serde_json::from_value::<Wrapper>(json!({
             "extensions": [{
                 "type": "stdio",
                 "name": "test-stdio",
@@ -249,21 +263,6 @@ mod tests {
                 }
             }]
         }))
-        .expect("failed to deserialize extensions");
-
-        let extensions = wrapper.extensions.expect("expected extensions");
-        assert_eq!(extensions.len(), 1);
-
-        match &extensions[0] {
-            ExtensionConfig::External(oi_kit_agent::extension::ExtensionConfig::Stdio {
-                envs,
-                ..
-            }) => {
-                let map = envs.get_env();
-                assert!(!map.contains_key("LD_PRELOAD"));
-                assert_eq!(map.get("SAFE_VAR"), Some(&"ok".to_string()));
-            }
-            other => panic!("unexpected extension variant: {:?}", other),
-        }
+        .is_err());
     }
 }

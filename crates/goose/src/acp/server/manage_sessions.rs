@@ -20,8 +20,7 @@ impl AcpConnection {
             .get_session(session_id, false)
             .await
             .map_err(|_| {
-                agent_client_protocol::Error::resource_not_found(Some(session_id.to_string()))
-                    .data(format!("Session not found: {}", session_id))
+                agent_client_protocol::Error::resource_not_found(None).data("Session was not found")
             })?;
 
         self.open_session(session_id).await?;
@@ -60,6 +59,14 @@ impl AcpConnection {
         }
 
         let text = Some(req.text).filter(|text| !text.trim().is_empty());
+        if let Some(content) = text.as_deref() {
+            crate::agents::prompt_manager::validate_system_prompt_override(content).map_err(
+                |_| {
+                    agent_client_protocol::Error::invalid_params()
+                        .data("system prompt text is invalid")
+                },
+            )?;
+        }
         match req.mode {
             SessionSystemPromptMode::Set => self
                 .services
@@ -79,6 +86,12 @@ impl AcpConnection {
                         agent_client_protocol::Error::invalid_params()
                             .data("key cannot be empty for append mode")
                     })?;
+                crate::agents::prompt_manager::validate_system_prompt_extra_key(key).map_err(
+                    |_| {
+                        agent_client_protocol::Error::invalid_params()
+                            .data("system prompt key is invalid")
+                    },
+                )?;
                 self.services
                     .session_manager
                     .set_system_prompt_extra(session_id, key, text)
@@ -132,10 +145,20 @@ impl AcpConnection {
         &self,
         req: ImportSessionRequest,
     ) -> Result<ImportSessionResponse, agent_client_protocol::Error> {
+        let working_dir = std::path::PathBuf::from(req.working_dir.trim());
+        validate_absolute_cwd(&working_dir)?;
+        let format = match req.format {
+            SessionImportFormat::Native => crate::session::import_formats::ImportFormat::Native,
+            SessionImportFormat::ClaudeCode => {
+                crate::session::import_formats::ImportFormat::ClaudeCode
+            }
+            SessionImportFormat::Codex => crate::session::import_formats::ImportFormat::Codex,
+            SessionImportFormat::Pi => crate::session::import_formats::ImportFormat::Pi,
+        };
         let session = self
             .services
             .session_manager
-            .import_session(&req.input, None)
+            .import_session(&req.input, format, working_dir, SessionType::User)
             .await
             .internal_err()?;
 
@@ -166,8 +189,7 @@ impl AcpConnection {
             .get_session(session_id, false)
             .await
             .map_err(|_| {
-                agent_client_protocol::Error::resource_not_found(Some(session_id.to_string()))
-                    .data(format!("Session not found: {}", session_id))
+                agent_client_protocol::Error::resource_not_found(None).data("Session was not found")
             })?;
 
         let active_run_id = self.runs().agent_run_id(session_id);
@@ -201,10 +223,8 @@ impl AcpConnection {
         req: UpdateSessionProjectRequest,
     ) -> Result<EmptyResponse, agent_client_protocol::Error> {
         let session_id = &req.session_id;
-        let session_not_found = || {
-            agent_client_protocol::Error::resource_not_found(Some(session_id.to_string()))
-                .data(format!("Session not found: {session_id}"))
-        };
+        let session_not_found =
+            || agent_client_protocol::Error::resource_not_found(None).data("Session was not found");
         let updated = self
             .services
             .session_manager
@@ -231,7 +251,9 @@ impl AcpConnection {
             .user_provided_name(req.title)
             .apply()
             .await
-            .map_err(|e| agent_client_protocol::Error::internal_error().data(e.to_string()))?;
+            .map_err(|_| {
+                agent_client_protocol::Error::internal_error().data("Session could not be renamed")
+            })?;
         Ok(EmptyResponse {})
     }
 

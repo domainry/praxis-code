@@ -40,7 +40,7 @@ slash_commands:
   - command: "run-tests"
     recipe_path: "/path/to/recipe.yaml"
   - command: "daily-report"
-    recipe_path: "/Users/me/.local/share/goose/recipes/report.yaml"
+    recipe_path: "/Users/me/.local/share/praxis-code/recipes/report.yaml"
 ```
 
    </TabItem>

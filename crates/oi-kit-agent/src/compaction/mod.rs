@@ -190,15 +190,12 @@ fn hidden_prompt(messages: &[Message], request_index: usize) -> Option<usize> {
 
 fn compaction_failure_message(error: &anyhow::Error) -> Message {
     let provider_error = error.downcast_ref::<ProviderError>();
-    if let Some(err @ ProviderError::CreditsExhausted { .. }) = provider_error {
+    if let Some(err) = provider_error {
         return Message::from_provider_error(err);
     }
     Message::assistant().with_error(
-        provider_error.map_or(MessageErrorKind::Other, MessageErrorKind::from),
-        format!(
-            "Ran into this error trying to compact: {error}.\n\n\
-             Please try again or create a new session"
-        ),
+        MessageErrorKind::Other,
+        "Conversation compaction failed. Please try again or create a new session.",
     )
 }
 

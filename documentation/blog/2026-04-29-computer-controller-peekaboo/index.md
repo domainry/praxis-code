@@ -8,6 +8,10 @@ image: /img/blog/computer-controller-peekaboo.png
 
 ![goose controlling a Mac desktop with annotated UI elements](/img/blog/computer-controller-peekaboo.png)
 
+:::note Historical upstream feature
+This article describes an upstream Goose feature that is not shipped in Praxis Code. Praxis Coding Runtime does not bundle desktop control or document-processing MCP tools.
+:::
+
 Most AI agents live in the terminal. They can read files, run commands, and write code — but ask them to click a button in a web app or fill out a form, and they're stuck. They can't _see_ what's on screen, and they certainly can't interact with it.
 
 With v1.26, goose broke out of the terminal. The Computer Controller extension was rebuilt from the ground up with [Peekaboo](https://github.com/steipete/Peekaboo), a macOS CLI tool for screen capture and GUI automation. This gives goose eyes and hands for the desktop — it can see annotated screenshots, identify UI elements, click buttons, type text, scroll, drag, and navigate menus across any application on your Mac.

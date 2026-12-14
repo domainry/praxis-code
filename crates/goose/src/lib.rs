@@ -15,6 +15,7 @@ pub mod context_mgmt;
 pub mod conversation {
     pub use oi_kit_providers::conversation::*;
 }
+mod database;
 pub mod dictation;
 pub mod doctor;
 pub mod download_manager;
@@ -37,8 +38,6 @@ pub mod otel;
 pub mod output_token_limit;
 pub mod permission;
 pub mod plugins;
-#[cfg(feature = "telemetry")]
-pub mod posthog;
 pub mod prompt_template;
 pub mod providers;
 pub mod recipe;
@@ -51,6 +50,9 @@ mod runtime_gateway;
 mod runtime_git;
 #[cfg(feature = "acp-http")]
 mod runtime_metadata;
+pub(crate) mod runtime_monitoring;
+#[cfg(all(feature = "acp-http", unix))]
+mod runtime_postgres;
 pub mod scheduler;
 pub mod scheduler_trait;
 pub mod security;

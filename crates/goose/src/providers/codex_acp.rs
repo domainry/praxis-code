@@ -1,23 +1,22 @@
 use anyhow::Result;
 use futures::future::BoxFuture;
 use std::collections::HashMap;
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::acp::{
-    extension_configs_to_mcp_servers, install_runtime_authentication_manager, resolve_acp_command,
-    resolve_runtime_acp_command, runtime_authentication_manager, runtime_codex_home,
-    AcpAuthentication, AcpProvider, AcpProviderConfig, CodingAgentAuthenticationManager,
-    ACP_CURRENT_MODEL,
+    extension_configs_to_mcp_servers, resolve_acp_command, resolve_runtime_acp_command,
+    runtime_browser_open_socket_path, runtime_codex_home, AcpAuthentication, AcpProvider,
+    AcpProviderConfig, CodingAgentAuthenticationManager, ACP_CURRENT_MODEL,
 };
 use crate::config::{Config, GooseMode};
 use crate::providers::base::{
-    current_working_dir, ExternalAgentAuthentication, ManagedRuntimeProvider, ProviderDef,
-    ProviderDescriptor, ProviderExecutionRoute, ProviderMetadata,
+    current_working_dir, ExternalAgentAuthentication, ManagedRuntimePreparation,
+    ManagedRuntimeProvider, ProviderCreationContext, ProviderDef, ProviderDescriptor,
+    ProviderExecutionRoute, ProviderMetadata,
 };
 use crate::providers::catalog::ProviderSetupMetadata;
+use crate::providers::external_agent_authentication::ExternalAgentAuthenticationSession;
 
 pub(crate) const CODEX_ACP_PROVIDER_NAME: &str = "codex-acp";
 const CODEX_ACP_DOC_URL: &str = "https://github.com/agentclientprotocol/codex-acp";
@@ -28,8 +27,12 @@ allow_login_shell = false
 
 [permissions.praxis-runtime.filesystem]
 ":minimal" = "read"
-":workspace_roots" = "write"
+":workspace_roots" = { "." = "write", ".praxis" = "deny" }
+"/home/praxis" = "deny"
+"/var/lib/praxis" = "deny"
 "/run/praxis-runtime" = "deny"
+"/run/secrets" = "deny"
+"/var/run/secrets" = "deny"
 "/workspaces/.praxis-runtime" = "deny"
 
 [permissions.praxis-runtime.network]
@@ -93,77 +96,102 @@ impl ProviderDef for CodexAcpProvider {
         working_dir: PathBuf,
         _tls_config: Option<crate::providers::api_client::TlsConfig>,
     ) -> BoxFuture<'static, Result<AcpProvider>> {
-        Box::pin(async move {
-            let config = Config::global();
-            let goose_mode = config.resolve_goose_mode()?;
-            let mcp_servers = extension_configs_to_mcp_servers(&extensions);
-            let authentication_manager = runtime_authentication_manager(&working_dir);
-            let runtime = authentication_manager.is_some();
-            let resolved_command = if runtime {
-                resolve_runtime_acp_command(CODEX_ACP_PROVIDER_NAME)?
-            } else {
-                resolve_acp_command(CODEX_ACP_PROVIDER_NAME)?
-            };
-            let codex_home = if runtime {
-                runtime_codex_home(&working_dir)?
-            } else {
-                working_dir.join(".praxis/codex")
-            };
+        connect(extensions, working_dir, None)
+    }
 
-            let mode_mapping = HashMap::from([
-                (
-                    GooseMode::Auto,
-                    vec!["permission-profile:praxis-runtime".to_string()],
-                ),
-                (
-                    GooseMode::SmartApprove,
-                    vec!["permission-profile:praxis-runtime".to_string()],
-                ),
-                (
-                    GooseMode::Approve,
-                    vec!["permission-profile:praxis-runtime".to_string()],
-                ),
-            ]);
-
-            let provider_config = AcpProviderConfig {
-                command: resolved_command,
-                args: vec![],
-                env: if runtime {
-                    vec![("CODEX_HOME".to_string(), codex_home.display().to_string())]
-                } else {
-                    vec![]
-                },
-                env_remove: vec![],
-                clear_env: runtime,
-                suppress_diagnostic_content: runtime,
-                authentication: runtime.then(|| AcpAuthentication::new("chat-gpt")),
-                authentication_manager,
-                work_dir: working_dir,
-                mcp_servers,
-                session_mode_id: None,
-                session_config_options: vec![],
-                model_config_option_id: Some("model".to_string()),
-                mode_mapping,
-                notification_callback: None,
-            };
-
-            let metadata = Self::metadata();
-            AcpProvider::connect(metadata.name, goose_mode, provider_config).await
-        })
+    fn from_env_with_working_dir_and_context(
+        extensions: Vec<crate::config::ExtensionConfig>,
+        working_dir: PathBuf,
+        _tls_config: Option<crate::providers::api_client::TlsConfig>,
+        context: ProviderCreationContext,
+    ) -> BoxFuture<'static, Result<AcpProvider>> {
+        connect(
+            extensions,
+            working_dir,
+            context.external_agent_authentication(),
+        )
     }
 }
 
-fn prepare_managed_runtime(workspace_path: &Path) -> Result<()> {
+fn connect(
+    extensions: Vec<crate::config::ExtensionConfig>,
+    working_dir: PathBuf,
+    authentication_manager: Option<Arc<dyn ExternalAgentAuthenticationSession>>,
+) -> BoxFuture<'static, Result<AcpProvider>> {
+    Box::pin(async move {
+        let config = Config::global();
+        let goose_mode = config.resolve_goose_mode()?;
+        let mcp_servers = extension_configs_to_mcp_servers(&extensions);
+        let runtime = authentication_manager.is_some();
+        let resolved_command = if runtime {
+            resolve_runtime_acp_command(CODEX_ACP_PROVIDER_NAME)?
+        } else {
+            resolve_acp_command(CODEX_ACP_PROVIDER_NAME)?
+        };
+        let codex_home = if runtime {
+            runtime_codex_home(&working_dir)?
+        } else {
+            working_dir.join(".praxis/codex")
+        };
+
+        let mode_mapping = HashMap::from([
+            (
+                GooseMode::Auto,
+                vec!["permission-profile:praxis-runtime".to_string()],
+            ),
+            (
+                GooseMode::SmartApprove,
+                vec!["permission-profile:praxis-runtime".to_string()],
+            ),
+            (
+                GooseMode::Approve,
+                vec!["permission-profile:praxis-runtime".to_string()],
+            ),
+        ]);
+
+        let provider_config = AcpProviderConfig {
+            command: resolved_command,
+            args: vec![],
+            env: if runtime {
+                vec![("CODEX_HOME".to_string(), codex_home.display().to_string())]
+            } else {
+                vec![]
+            },
+            env_remove: vec![],
+            clear_env: runtime,
+            suppress_diagnostic_content: runtime,
+            require_permission_confirmation: runtime,
+            authentication: runtime.then(|| AcpAuthentication::new("chat-gpt")),
+            authentication_manager,
+            work_dir: working_dir,
+            mcp_servers,
+            session_mode_id: None,
+            session_config_options: vec![],
+            model_config_option_id: Some("model".to_string()),
+            mode_mapping,
+            notification_callback: None,
+        };
+
+        let metadata = CodexAcpProvider::metadata();
+        AcpProvider::connect(metadata.name, goose_mode, provider_config).await
+    })
+}
+
+fn prepare_managed_runtime(workspace_path: &Path) -> Result<ManagedRuntimePreparation> {
     let codex_home = runtime_codex_home(workspace_path)?;
-    std::fs::create_dir_all(&codex_home)?;
-    #[cfg(unix)]
-    std::fs::set_permissions(&codex_home, std::fs::Permissions::from_mode(0o700))?;
-    std::fs::write(codex_home.join("config.toml"), CODEX_RUNTIME_CONFIG)?;
+    crate::providers::private_file::write_private_file(
+        &codex_home.join("config.toml"),
+        CODEX_RUNTIME_CONFIG,
+    )?;
     let authentication_manager = Arc::new(CodingAgentAuthenticationManager::new(
         CODEX_ACP_PROVIDER_NAME,
         "chat-gpt",
     ));
-    install_runtime_authentication_manager(workspace_path, authentication_manager)
+    authentication_manager
+        .start_browser_open_bridge(&runtime_browser_open_socket_path(&codex_home))?;
+    Ok(ManagedRuntimePreparation::with_authentication(
+        authentication_manager,
+    ))
 }
 
 #[cfg(test)]
@@ -181,6 +209,30 @@ mod tests {
     const CHILD_ENV: &str = "GOOSE_CODEX_ACP_MODE_TEST_CHILD";
     #[cfg(unix)]
     const EXPECT_CONFIG_ERROR_ENV: &str = "GOOSE_CODEX_ACP_EXPECT_CONFIG_ERROR";
+
+    #[test]
+    fn managed_runtime_profile_denies_user_state_and_secret_mounts() {
+        assert!(CODEX_RUNTIME_CONFIG
+            .contains("\":workspace_roots\" = { \".\" = \"write\", \".praxis\" = \"deny\" }"));
+        for path in [
+            "/home/praxis",
+            "/var/lib/praxis",
+            "/run/praxis-runtime",
+            "/run/secrets",
+            "/var/run/secrets",
+            "/workspaces/.praxis-runtime",
+        ] {
+            assert!(
+                CODEX_RUNTIME_CONFIG.contains(&format!("\"{path}\" = \"deny\"")),
+                "Codex Runtime profile does not deny {path}"
+            );
+        }
+        assert!(!CODEX_RUNTIME_CONFIG.contains("\":root\" = \"read\""));
+        assert!(!CODEX_RUNTIME_CONFIG.contains("\":root\" = \"write\""));
+
+        let requirements = include_str!("../../../../deploy/runtime/codex-requirements.toml");
+        assert!(requirements.contains("\"/workspaces/*/.praxis\""));
+    }
 
     #[cfg(unix)]
     #[derive(Clone, Copy)]
@@ -265,7 +317,10 @@ mod tests {
             let config_path = config_dir.join("config.yaml");
             match config_fixture {
                 ConfigFixture::Absent => {}
-                ConfigFixture::File(content) => fs::write(&config_path, content).unwrap(),
+                ConfigFixture::File(content) => {
+                    fs::write(&config_path, content).unwrap();
+                    fs::set_permissions(&config_path, fs::Permissions::from_mode(0o600)).unwrap();
+                }
                 ConfigFixture::Directory => fs::create_dir(&config_path).unwrap(),
                 ConfigFixture::DanglingSymlink => {
                     symlink(config_dir.join("missing.yaml"), &config_path).unwrap()

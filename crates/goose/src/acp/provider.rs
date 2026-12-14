@@ -21,6 +21,7 @@ use futures::future::BoxFuture;
 use oi_kit_providers::conversation::token_usage::{ProviderUsage, Usage};
 use rmcp::model::{CallToolRequestParams, CallToolResult, ContentBlock as RmcpContent, Role, Tool};
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::future::Future;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -34,15 +35,22 @@ use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, oneshot, watch, Mutex as TokioMutex};
 use tokio_util::compat::{TokioAsyncReadCompatExt as _, TokioAsyncWriteCompatExt as _};
 
+use crate::acp::coding_agent_authentication::MANAGED_RUNTIME_CODEX_HOME;
 use crate::acp::handoff::{build_handoff_context_memo, memo_token_budget, prompt_token_cost};
-use crate::acp::{map_permission_response, CodingAgentAuthenticationManager, PermissionDecision};
+use crate::acp::{
+    map_permission_response, CodingAgentAuthenticationChallenge, CodingAgentAuthenticationDecision,
+    PermissionDecision,
+};
 use crate::config::search_path::SearchPaths;
 use crate::config::{Config, ExtensionConfig, GooseMode};
 use crate::conversation::message::{Message, MessageContent, TOOL_META_EXTERNAL_DISPATCH_KEY};
 use crate::permission::permission_confirmation::PrincipalType;
 use crate::permission::{Permission, PermissionConfirmation};
 use crate::providers::base::{MessageStream, PermissionRouting, Provider};
-use crate::subprocess::configure_subprocess;
+use crate::providers::external_agent_authentication::ExternalAgentAuthenticationSession;
+#[cfg(feature = "acp-http")]
+use crate::runtime::{runtime_https_proxy_url, RUNTIME_EGRESS_NO_PROXY};
+use crate::subprocess::{configure_subprocess, SubprocessExt};
 use crate::token_counter::create_token_counter;
 use crate::utils::sanitize_unicode_tags;
 use oi_kit_providers::errors::ProviderError;
@@ -57,7 +65,7 @@ pub const ACP_CURRENT_MODEL: &str = "current";
 const PRAXIS_CODING_AGENT_ROOT: &str = "/opt/praxis-coding-agents/node_modules";
 
 pub(crate) fn resolve_acp_command(binary: &str) -> Result<PathBuf> {
-    SearchPaths::builder().with_npm().resolve(binary)
+    SearchPaths::builder()?.with_npm().resolve(binary)
 }
 
 pub(crate) fn resolve_runtime_acp_command(binary: &str) -> Result<PathBuf> {
@@ -116,8 +124,11 @@ pub struct AcpProviderConfig {
     pub env_remove: Vec<String>,
     pub clear_env: bool,
     pub suppress_diagnostic_content: bool,
+    /// Managed Runtime permission requests must always cross the durable
+    /// Approval boundary, even when the user-facing Goose mode is `auto`.
+    pub require_permission_confirmation: bool,
     pub authentication: Option<AcpAuthentication>,
-    pub authentication_manager: Option<Arc<CodingAgentAuthenticationManager>>,
+    pub authentication_manager: Option<Arc<dyn ExternalAgentAuthenticationSession>>,
     pub work_dir: PathBuf,
     pub mcp_servers: Vec<McpServer>,
     pub session_mode_id: Option<String>,
@@ -185,8 +196,8 @@ impl Drop for ClientLoopGuard {
         self.tx.take();
         if let Some(thread) = self.thread.take() {
             std::thread::spawn(move || {
-                if let Err(error) = thread.join() {
-                    tracing::debug!("AcpClientLoop thread panicked: {error:?}");
+                if thread.join().is_err() {
+                    tracing::debug!("ACP client loop thread panicked");
                 }
             });
         }
@@ -236,39 +247,23 @@ fn retry_without_memo_could_help(error: &agent_client_protocol::Error) -> bool {
 
 fn provider_error_from_acp(
     error: agent_client_protocol::Error,
-    suppress_diagnostic_content: bool,
+    _suppress_diagnostic_content: bool,
 ) -> ProviderError {
     if error.code == agent_client_protocol::schema::v1::ErrorCode::AuthRequired {
-        ProviderError::Authentication(if suppress_diagnostic_content {
-            "External Coding Agent authentication failed".to_string()
-        } else {
-            error.to_string()
-        })
+        ProviderError::Authentication("External Coding Agent authentication failed".to_string())
     } else {
-        ProviderError::RequestFailed(if suppress_diagnostic_content {
-            "External Coding Agent request failed".to_string()
-        } else {
-            error.to_string()
-        })
+        ProviderError::RequestFailed("External Coding Agent request failed".to_string())
     }
 }
 
 fn provider_error_from_anyhow(
     error: anyhow::Error,
-    suppress_diagnostic_content: bool,
+    _suppress_diagnostic_content: bool,
 ) -> ProviderError {
     if crate::acp::is_auth_required(&error) {
-        ProviderError::Authentication(if suppress_diagnostic_content {
-            "External Coding Agent authentication failed".to_string()
-        } else {
-            error.to_string()
-        })
+        ProviderError::Authentication("External Coding Agent authentication failed".to_string())
     } else {
-        ProviderError::RequestFailed(if suppress_diagnostic_content {
-            "External Coding Agent request failed".to_string()
-        } else {
-            error.to_string()
-        })
+        ProviderError::RequestFailed("External Coding Agent request failed".to_string())
     }
 }
 
@@ -387,6 +382,7 @@ pub struct AcpProvider {
     /// switch), so the persisted value is re-applied when that happens.
     effort: AcpEffortState,
     suppress_diagnostic_content: bool,
+    require_permission_confirmation: bool,
 
     tx: Option<mpsc::Sender<ClientRequest>>,
     cancel_tx: Option<oneshot::Sender<()>>,
@@ -441,7 +437,6 @@ impl AcpProvider {
         config: AcpProviderConfig,
         transport: impl agent_client_protocol::ConnectTo<Client> + 'static,
     ) -> Result<Self> {
-        let suppress_diagnostic_content = config.suppress_diagnostic_content;
         Self::start(
             name,
             goose_mode,
@@ -452,10 +447,8 @@ impl AcpProvider {
                         biased;
                         _ = &mut cancel_rx => {}
                         result = cl.run(transport, &mut rx, init_tx) => {
-                            if result.is_err() && suppress_diagnostic_content {
+                            if result.is_err() {
                                 tracing::error!("ACP protocol error");
-                            } else if let Err(e) = result {
-                                tracing::error!("ACP protocol error: {e}");
                             }
                         }
                     }
@@ -480,6 +473,7 @@ impl AcpProvider {
         let mode_mapping = config.mode_mapping.clone();
         let model_config_option_id = config.model_config_option_id.clone();
         let suppress_diagnostic_content = config.suppress_diagnostic_content;
+        let require_permission_confirmation = config.require_permission_confirmation;
         let applied_model = config.model_config_option_id.as_ref().and_then(|id| {
             config
                 .session_config_options
@@ -544,6 +538,7 @@ impl AcpProvider {
             applied_model: Arc::new(Mutex::new(applied_model)),
             effort,
             suppress_diagnostic_content,
+            require_permission_confirmation,
             tx: client_loop_guard.tx.take(),
             cancel_tx: client_loop_guard.cancel_tx.take(),
             loop_thread: client_loop_guard.thread.take(),
@@ -648,21 +643,15 @@ impl AcpProvider {
             let session = self.session.lock().unwrap().clone();
             let (_, available) = resolve_model_info(&self.name, &session.response)?;
             if !available.iter().any(|available| available == model_name) {
-                return Err(ProviderError::InvalidValue(format!(
-                    "External Coding Agent does not offer model '{model_name}'"
-                )));
+                return Err(ProviderError::InvalidValue(
+                    "External Coding Agent model is unavailable".to_string(),
+                ));
             }
         }
 
-        self.apply_model_if_changed(model_name)
-            .await
-            .map_err(|error| {
-                ProviderError::RequestFailed(if self.suppress_diagnostic_content {
-                    "External Coding Agent model selection failed".to_string()
-                } else {
-                    format!("Failed to set ACP model option: {error}")
-                })
-            })
+        self.apply_model_if_changed(model_name).await.map_err(|_| {
+            ProviderError::RequestFailed("External Coding Agent model selection failed".to_string())
+        })
     }
 
     fn effort_capability(&self) -> Result<Option<ThinkingEffortCapability>> {
@@ -712,7 +701,7 @@ impl AcpProvider {
         let Some(capability) = self.effort_capability()? else {
             return Ok(());
         };
-        let Some(mapped) = resolve_effort_value(&capability, model_config) else {
+        let Some(mapped) = resolve_effort_value(&capability, model_config)? else {
             return Ok(());
         };
 
@@ -768,8 +757,8 @@ impl AcpProvider {
         let last_user_index = last_user_message_index(messages)?;
         let counter = match create_token_counter().await {
             Ok(counter) => counter,
-            Err(error) => {
-                tracing::error!(%error, "no token counter, dropping ACP handoff context");
+            Err(_) => {
+                tracing::error!("No token counter; dropping ACP handoff context");
                 return None;
             }
         };
@@ -816,7 +805,11 @@ impl Provider for AcpProvider {
         let loaded = self
             .load_session(SessionId::new(session_id))
             .await
-            .map_err(|error| ProviderError::RequestFailed(error.to_string()))?;
+            .map_err(|_| {
+                ProviderError::RequestFailed(
+                    "External Coding Agent session could not be restored".to_string(),
+                )
+            })?;
         let applied_model = self.model_config_option_id.as_ref().and_then(|config_id| {
             loaded
                 .response
@@ -857,22 +850,25 @@ impl Provider for AcpProvider {
             let session = self.session.lock().unwrap().clone();
             let mode_str =
                 select_mode_id(candidates, session.response.modes.as_ref()).ok_or_else(|| {
-                    ProviderError::RequestFailed(format!(
-                        "None of the mode ids [{}] are offered by the agent",
-                        candidates.join(", ")
-                    ))
+                    ProviderError::RequestFailed(
+                        "External Coding Agent mode is unavailable".to_string(),
+                    )
                 })?;
             if self.session_has_config_option(SessionConfigOptionCategory::Mode) {
                 self.send_set_config_option(session_id, "mode".into(), mode_str)
                     .await
-                    .map_err(|e| {
-                        ProviderError::RequestFailed(format!("Failed to set mode: {e}"))
+                    .map_err(|_| {
+                        ProviderError::RequestFailed(
+                            "External Coding Agent mode selection failed".to_string(),
+                        )
                     })?;
             } else {
                 self.send_set_mode(session_id, mode_str)
                     .await
-                    .map_err(|e| {
-                        ProviderError::RequestFailed(format!("Failed to set mode: {e}"))
+                    .map_err(|_| {
+                        ProviderError::RequestFailed(
+                            "External Coding Agent mode selection failed".to_string(),
+                        )
                     })?;
             }
         }
@@ -899,24 +895,26 @@ impl Provider for AcpProvider {
         session_id: &str,
         value: &str,
     ) -> Result<bool, ProviderError> {
-        let capability = self
-            .effort_capability()
-            .map_err(|e| ProviderError::RequestFailed(e.to_string()))?;
+        let capability = self.effort_capability().map_err(|_| {
+            ProviderError::RequestFailed(
+                "External Coding Agent effort state is unavailable".to_string(),
+            )
+        })?;
         // No effort selector: the only advertised choice is `off`, which is a
-        // no-op. Falling back to the caller's legacy path would respawn the
-        // agent, while accepting any other value would persist a setting that
+        // no-op. Recreating the provider would respawn the agent, while
+        // accepting any other value would persist a setting that
         // was never applied.
         let Some(capability) = capability else {
             return if value.eq_ignore_ascii_case("off") {
                 Ok(true)
             } else {
-                Err(ProviderError::InvalidValue(format!(
-                    "Agent offers no thinking effort '{value}'"
-                )))
+                Err(ProviderError::InvalidValue(
+                    "Thinking effort value is unsupported".to_string(),
+                ))
             };
         };
         let mapped = map_effort_value(&capability, value).ok_or_else(|| {
-            ProviderError::InvalidValue(format!("Agent offers no thinking effort '{value}'"))
+            ProviderError::InvalidValue("Thinking effort value is unsupported".to_string())
         })?;
 
         self.set_effort_option(session_id, &capability.option_id, mapped)
@@ -963,12 +961,10 @@ impl Provider for AcpProvider {
 
         self.apply_effort_if_changed(model_config)
             .await
-            .map_err(|e| {
-                ProviderError::RequestFailed(if self.suppress_diagnostic_content {
-                    "External Coding Agent effort selection failed".to_string()
-                } else {
-                    format!("Failed to set ACP effort option: {e}")
-                })
+            .map_err(|_| {
+                ProviderError::RequestFailed(
+                    "External Coding Agent effort selection failed".to_string(),
+                )
             })?;
 
         let current_prompt_blocks = messages_to_prompt(messages, None);
@@ -1043,6 +1039,7 @@ impl Provider for AcpProvider {
 
         let model_name = model_config.model_name.clone();
         let suppress_diagnostic_content = self.suppress_diagnostic_content;
+        let require_permission_confirmation = self.require_permission_confirmation;
 
         Ok(Box::pin(try_stream! {
             let mut bare_retry = bare_retry;
@@ -1123,7 +1120,10 @@ impl Provider for AcpProvider {
                     AcpUpdate::PermissionRequest { request, response_tx } => {
                         text_run = None;
                         thought_run = None;
-                        if let Some(decision) = permission_decision_from_mode(goose_mode) {
+                        if let Some(decision) = permission_decision_from_mode(
+                            goose_mode,
+                            require_permission_confirmation,
+                        ) {
                             if decision.should_record_rejection() {
                                 rejected_tool_calls.insert(request.tool_call.tool_call_id.0.to_string());
                             }
@@ -1194,14 +1194,9 @@ impl Provider for AcpProvider {
                                     response_tx,
                                 };
                                 if tx.send(request).await.is_ok() {
-                                    if suppress_diagnostic_content {
-                                        tracing::error!("ACP prompt with handoff context rejected, retrying without it");
-                                    } else {
-                                        tracing::error!(
-                                            %error,
-                                            "ACP prompt with handoff context rejected, retrying without it"
-                                        );
-                                    }
+                                    tracing::error!(
+                                        "ACP prompt with handoff context rejected; retrying without it"
+                                    );
                                     rx = response_rx;
                                     updates_seen = 0;
                                     continue;
@@ -1230,8 +1225,8 @@ impl Drop for AcpProvider {
         self.tx.take();
         let _cancel_tx = self.cancel_tx.take();
         if let Some(h) = self.loop_thread.take() {
-            if let Err(e) = h.join() {
-                tracing::debug!("AcpClientLoop thread panicked: {e:?}");
+            if h.join().is_err() {
+                tracing::debug!("ACP client loop thread panicked");
             }
         }
     }
@@ -1269,24 +1264,20 @@ impl AcpClientLoop {
         mut rx: mpsc::Receiver<ClientRequest>,
         init_tx: oneshot::Sender<Result<InitializeResponse>>,
     ) {
-        let suppress_diagnostic_content = self.config.suppress_diagnostic_content;
         let child = match spawn_acp_process(&self.config).await {
             Ok(c) => c,
-            Err(e) => {
-                let _ = init_tx.send(Err(anyhow::anyhow!("{e}")));
-                if suppress_diagnostic_content {
-                    tracing::error!("failed to spawn ACP process");
-                } else {
-                    tracing::error!("failed to spawn ACP process: {e}");
-                }
+            Err(_) => {
+                let _ = init_tx.send(Err(anyhow::anyhow!(
+                    "External Coding Agent process failed to start"
+                )));
+                tracing::error!("Failed to spawn ACP process");
                 return;
             }
         };
 
         match self.run_with_child(child, &mut rx, init_tx).await {
             Ok(()) => tracing::debug!("ACP protocol loop exited cleanly"),
-            Err(_) if suppress_diagnostic_content => tracing::error!("ACP protocol loop error"),
-            Err(e) => tracing::error!(error = %e, "ACP protocol loop error"),
+            Err(_) => tracing::error!("ACP protocol loop error"),
         }
     }
 
@@ -1523,22 +1514,17 @@ impl AcpClientLoop {
                             return Err(agent_client_protocol::Error::invalid_params());
                         };
                         let decision = manager
-                            .request_user(praxis_protocol::CodingAgentAuthenticationChallenge {
+                            .request_user(CodingAgentAuthenticationChallenge {
                                 challenge_id: url.elicitation_id.0.to_string(),
                                 url: url.url,
                                 message: request.message,
                             })
                             .await;
                         let action = match decision {
-                            praxis_protocol::CodingAgentAuthenticationDecision::Accept => {
-                                ElicitationAction::Accept(
-                                    agent_client_protocol::schema::v1::ElicitationAcceptAction::new(
-                                    ),
-                                )
-                            }
-                            praxis_protocol::CodingAgentAuthenticationDecision::Cancel => {
-                                ElicitationAction::Cancel
-                            }
+                            CodingAgentAuthenticationDecision::Accept => ElicitationAction::Accept(
+                                agent_client_protocol::schema::v1::ElicitationAcceptAction::new(),
+                            ),
+                            CodingAgentAuthenticationDecision::Cancel => ElicitationAction::Cancel,
                         };
                         responder.respond(CreateElicitationResponse::new(action))
                     }
@@ -1595,58 +1581,27 @@ impl AcpClientLoop {
     }
 }
 
-/// Forwards an ACP child's stderr to tracing line by line.
-///
-/// Lines longer than `MAX_LINE_LEN` are flushed in chunks so a child that
-/// emits unbounded output without newlines (e.g. carriage-return progress
-/// bars or binary data) cannot cause unbounded memory growth.
-async fn forward_child_stderr(mut stderr: tokio::process::ChildStderr, suppress_content: bool) {
-    const MAX_LINE_LEN: usize = 8192;
+/// Drains an ACP child's stderr without forwarding untrusted process output to telemetry.
+async fn forward_child_stderr(mut stderr: tokio::process::ChildStderr, _suppress_content: bool) {
     const READ_CHUNK: usize = 1024;
 
-    let mut line: Vec<u8> = Vec::with_capacity(256);
     let mut chunk = [0u8; READ_CHUNK];
     loop {
         match stderr.read(&mut chunk).await {
             Ok(0) => break,
-            Ok(n) => {
-                if suppress_content {
-                    continue;
-                }
-                for &b in &chunk[..n] {
-                    if b == b'\n' {
-                        emit_stderr_line(&mut line);
-                    } else {
-                        line.push(b);
-                        if line.len() >= MAX_LINE_LEN {
-                            emit_stderr_line(&mut line);
-                        }
-                    }
-                }
-            }
-            Err(e) => {
-                tracing::debug!(target: "goose::acp::child::stderr", error = %e, "stderr read error");
+            Ok(_) => {}
+            Err(_) => {
+                tracing::debug!(target: "goose::acp::child::stderr", "ACP stderr read failed");
                 break;
             }
         }
     }
-    if !suppress_content {
-        emit_stderr_line(&mut line);
-    }
-}
-
-fn emit_stderr_line(line: &mut Vec<u8>) {
-    if line.is_empty() {
-        return;
-    }
-    let trimmed = line.strip_suffix(b"\r").unwrap_or(line);
-    tracing::info!(target: "goose::acp::child::stderr", "{}", String::from_utf8_lossy(trimmed));
-    line.clear();
 }
 
 async fn spawn_acp_process(config: &AcpProviderConfig) -> Result<Child> {
     let mut cmd = Command::new(&config.command);
-    cmd.args(&config.args)
+    cmd.scrub_inherited_sensitive_environment()
+        .args(&config.args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1654,6 +1609,23 @@ async fn spawn_acp_process(config: &AcpProviderConfig) -> Result<Child> {
 
     if config.clear_env {
         cmd.env_clear();
+        for (key, value) in managed_runtime_child_network_environment(std::env::vars_os())? {
+            cmd.env(key, value);
+        }
+        anyhow::ensure!(
+            config
+                .env
+                .iter()
+                .all(|(key, value)| { key == "CODEX_HOME" && value == MANAGED_RUNTIME_CODEX_HOME }),
+            "Managed Runtime Coding Agent environment is not allowed"
+        );
+        anyhow::ensure!(
+            config.env_remove.iter().all(|key| !matches!(
+                key.to_ascii_uppercase().as_str(),
+                "HTTP_PROXY" | "HTTPS_PROXY" | "ALL_PROXY" | "NO_PROXY"
+            )),
+            "Managed Runtime Coding Agent proxy environment is reserved"
+        );
     }
 
     if let Some(command_dir) = config.command.parent() {
@@ -1691,22 +1663,95 @@ async fn spawn_acp_process(config: &AcpProviderConfig) -> Result<Child> {
     cmd.spawn().context("failed to spawn ACP process")
 }
 
-fn log_undelivered<E: std::fmt::Debug>(result: Result<(), E>, method: &str) {
-    if let Err(e) = result {
-        tracing::debug!(method, error = ?e, "response not delivered");
+#[cfg(not(feature = "acp-http"))]
+const RUNTIME_EGRESS_NO_PROXY: &str = "127.0.0.1,localhost";
+
+#[cfg(not(feature = "acp-http"))]
+fn runtime_https_proxy_url(value: &std::ffi::OsStr) -> Option<&str> {
+    const RUNTIME_EGRESS_PROXY_PORT: u16 = 32100;
+    let value = value.to_str()?;
+    let endpoint = url::Url::parse(value).ok()?;
+    let url::Host::Ipv4(address) = endpoint.host()? else {
+        return None;
+    };
+    (endpoint.scheme() == "http"
+        && endpoint.port() == Some(RUNTIME_EGRESS_PROXY_PORT)
+        && address.is_private()
+        && endpoint.username().is_empty()
+        && endpoint.password().is_none()
+        && endpoint.query().is_none()
+        && endpoint.fragment().is_none()
+        && value == format!("http://{address}:{RUNTIME_EGRESS_PROXY_PORT}"))
+    .then_some(value)
+}
+
+fn managed_runtime_child_network_environment(
+    environment: impl IntoIterator<Item = (OsString, OsString)>,
+) -> Result<Vec<(OsString, OsString)>> {
+    let mut https_proxy = None;
+    let mut has_no_proxy = false;
+    for (key, value) in environment {
+        let Some(key_text) = key.to_str() else {
+            continue;
+        };
+        match key_text {
+            "HTTPS_PROXY" | "https_proxy" => {
+                let proxy = runtime_https_proxy_url(&value).ok_or_else(|| {
+                    anyhow::anyhow!("Managed Runtime Coding Agent proxy is invalid")
+                })?;
+                anyhow::ensure!(
+                    https_proxy
+                        .as_ref()
+                        .is_none_or(|existing| existing == proxy),
+                    "Managed Runtime Coding Agent proxy is ambiguous"
+                );
+                https_proxy = Some(proxy.to_string());
+            }
+            "NO_PROXY" | "no_proxy" => {
+                anyhow::ensure!(
+                    value == RUNTIME_EGRESS_NO_PROXY,
+                    "Managed Runtime Coding Agent proxy bypass is invalid"
+                );
+                has_no_proxy = true;
+            }
+            _ if matches!(
+                key_text.to_ascii_uppercase().as_str(),
+                "HTTP_PROXY" | "HTTPS_PROXY" | "ALL_PROXY" | "NO_PROXY"
+            ) =>
+            {
+                anyhow::bail!("Managed Runtime Coding Agent proxy environment is ambiguous");
+            }
+            _ => {}
+        }
+    }
+    anyhow::ensure!(
+        https_proxy.is_some() && has_no_proxy,
+        "Managed Runtime Coding Agent requires the controlled egress proxy"
+    );
+    Ok(vec![
+        (
+            OsString::from("HTTPS_PROXY"),
+            OsString::from(https_proxy.expect("checked above")),
+        ),
+        (
+            OsString::from("NO_PROXY"),
+            OsString::from(RUNTIME_EGRESS_NO_PROXY),
+        ),
+    ])
+}
+
+fn log_undelivered<E>(result: Result<(), E>, _method: &str) {
+    if result.is_err() {
+        tracing::debug!("ACP response not delivered");
     }
 }
 
 fn acp_method_error(
     method: &str,
     error: agent_client_protocol::Error,
-    suppress_diagnostic_content: bool,
+    _suppress_diagnostic_content: bool,
 ) -> anyhow::Error {
-    let message = if suppress_diagnostic_content {
-        format!("ACP {method} failed")
-    } else {
-        format!("ACP {method} failed: {error}")
-    };
+    let message = format!("ACP {method} failed");
     anyhow::Error::new(error).context(message)
 }
 
@@ -1733,12 +1778,8 @@ async fn handle_requests(
         )
         .block_task()
         .await
-        .map_err(|err| {
-            let message = if config.suppress_diagnostic_content {
-                format!("ACP {} failed", AGENT_METHOD_NAMES.initialize)
-            } else {
-                format!("ACP {} failed: {err}", AGENT_METHOD_NAMES.initialize)
-            };
+        .map_err(|_| {
+            let message = format!("ACP {} failed", AGENT_METHOD_NAMES.initialize);
             if let Some(tx) = init_tx.take() {
                 let _ = tx.send(Err(anyhow::anyhow!(message.clone())));
             }
@@ -1760,7 +1801,7 @@ async fn handle_requests(
                 manager.failed();
             }
             let message =
-                format!("ACP agent does not advertise in-band authentication method {method_id}");
+                "ACP agent does not advertise the required authentication method".to_string();
             if let Some(tx) = init_tx.take() {
                 let _ = tx.send(Err(anyhow::anyhow!(message.clone())));
             }
@@ -1892,18 +1933,17 @@ async fn handle_requests(
                 log_undelivered(response_tx.send(result), AGENT_METHOD_NAMES.session_load);
             }
             ClientRequest::CloseSession { session_id } => {
-                if supports_close {
-                    if let Err(error) = cx
+                if supports_close
+                    && cx
                         .send_request(CloseSessionRequest::new(session_id.clone()))
                         .block_task()
                         .await
-                    {
-                        if config.suppress_diagnostic_content {
-                            tracing::debug!(method = AGENT_METHOD_NAMES.session_close, session_id = %session_id, "failed to close replaced ACP session");
-                        } else {
-                            tracing::debug!(method = AGENT_METHOD_NAMES.session_close, session_id = %session_id, %error, "failed to close replaced ACP session");
-                        }
-                    }
+                        .is_err()
+                {
+                    tracing::debug!(
+                        method = AGENT_METHOD_NAMES.session_close,
+                        "Failed to close replaced ACP session"
+                    );
                 }
                 session_ids.retain(|id| id != &session_id);
             }
@@ -1992,16 +2032,16 @@ async fn handle_requests(
 
     if supports_close && !supports_load {
         for session_id in session_ids {
-            if let Err(e) = cx
+            if cx
                 .send_request(CloseSessionRequest::new(session_id.clone()))
                 .block_task()
                 .await
+                .is_err()
             {
-                if config.suppress_diagnostic_content {
-                    tracing::debug!(method = AGENT_METHOD_NAMES.session_close, session_id = %session_id, "failed on shutdown");
-                } else {
-                    tracing::debug!(method = AGENT_METHOD_NAMES.session_close, session_id = %session_id, error = %e, "failed on shutdown");
-                }
+                tracing::debug!(
+                    method = AGENT_METHOD_NAMES.session_close,
+                    "ACP session close failed during shutdown"
+                );
             }
         }
     }
@@ -2025,13 +2065,7 @@ async fn apply_session_config_options(
             ))
             .block_task()
             .await
-            .map_err(|err| {
-                anyhow::anyhow!(
-                    "ACP agent rejected {} for '{}': {err}",
-                    AGENT_METHOD_NAMES.session_set_config_option,
-                    config_id
-                )
-            })?;
+            .map_err(|_| anyhow::anyhow!("ACP agent rejected a session configuration option"))?;
         // Pinning the model here makes the agent rebuild its per-model effort
         // levels, so this response supersedes the session/new snapshot.
         publish_effort_state(effort, &response.config_options);
@@ -2051,15 +2085,8 @@ async fn apply_session_mode(
     if let Some(modes) = session.modes.as_ref() {
         if !candidates.is_empty() {
             let Some(mode_id) = select_mode_id(&candidates, Some(modes)) else {
-                let available: Vec<String> = modes
-                    .available_modes
-                    .iter()
-                    .map(|mode| mode.id.0.to_string())
-                    .collect();
                 return Err(anyhow::anyhow!(
-                    "Requested mode(s) [{}] not offered by agent. Available modes: {}",
-                    candidates.join(", "),
-                    available.join(", ")
+                    "Requested session mode is not supported by the ACP agent"
                 ));
             };
             if modes.current_mode_id.0.as_ref() != mode_id.as_str() {
@@ -2070,12 +2097,7 @@ async fn apply_session_mode(
                     ))
                     .block_task()
                     .await
-                    .map_err(|err| {
-                        anyhow::anyhow!(
-                            "ACP agent rejected {}: {err}",
-                            AGENT_METHOD_NAMES.session_set_mode
-                        )
-                    })?;
+                    .map_err(|_| anyhow::anyhow!("ACP agent rejected the session mode"))?;
             }
         }
     }
@@ -2115,15 +2137,12 @@ pub fn extension_configs_to_mcp_servers(configs: &[ExtensionConfig]) -> Vec<McpS
         match config {
             ExtensionConfig::External(
                 oi_kit_agent::extension::ExtensionConfig::StreamableHttp {
-                    name,
+                    name: _,
                     socket: Some(_),
                     ..
                 },
             ) => {
-                tracing::debug!(
-                    name,
-                    "skipping socket-backed HTTP extension, unsupported by ACP"
-                );
+                tracing::debug!("Skipping socket-backed HTTP extension unsupported by ACP");
             }
             ExtensionConfig::External(
                 oi_kit_agent::extension::ExtensionConfig::StreamableHttp {
@@ -2175,19 +2194,16 @@ fn filter_supported_servers(
     servers
         .iter()
         .filter(|server| match server {
-            McpServer::Http(http) => {
+            McpServer::Http(_) => {
                 if !capabilities.http {
-                    tracing::debug!(
-                        name = http.name,
-                        "skipping HTTP server, agent lacks capability"
-                    );
+                    tracing::debug!("Skipping HTTP server unsupported by the Coding Agent");
                     false
                 } else {
                     true
                 }
             }
-            McpServer::Sse(sse) => {
-                tracing::debug!(name = sse.name, "skipping SSE server, unsupported");
+            McpServer::Sse(_) => {
+                tracing::debug!("Skipping unsupported SSE server");
                 false
             }
             _ => true,
@@ -2443,9 +2459,10 @@ fn resolve_model_info(
         }
     }
 
-    Err(ProviderError::RequestFailed(format!(
-        "{provider_name}: agent returned no model config_options"
-    )))
+    let _ = provider_name;
+    Err(ProviderError::RequestFailed(
+        "External Coding Agent did not report model options".to_string(),
+    ))
 }
 
 fn select_option_values(options: &SessionConfigSelectOptions) -> Vec<ThinkingEffortOption> {
@@ -2581,15 +2598,16 @@ pub(crate) fn map_effort_value(
 pub(super) fn resolve_effort_value(
     capability: &ThinkingEffortCapability,
     model_config: &ModelConfig,
-) -> Option<String> {
-    model_config
+) -> Result<Option<String>> {
+    if let Some(selected) = model_config
         .request_param::<String>(THINKING_EFFORT_PARAM)
         .and_then(|value| map_effort_value(capability, &value))
-        .or_else(|| {
-            Config::global()
-                .get_goose_thinking_effort()
-                .and_then(|effort| map_effort_value(capability, &effort.to_string()))
-        })
+    {
+        return Ok(Some(selected));
+    }
+    Ok(Config::global()
+        .get_goose_thinking_effort()?
+        .and_then(|effort| map_effort_value(capability, &effort.to_string())))
 }
 
 /// Separate a value the agent evaluated and refused from an operational failure.
@@ -2600,11 +2618,15 @@ pub(super) fn resolve_effort_value(
 fn effort_option_error(value: &str, error: anyhow::Error) -> ProviderError {
     match error.downcast_ref::<agent_client_protocol::Error>() {
         Some(acp_error) if acp_error.code == agent_client_protocol::ErrorCode::InvalidParams => {
-            ProviderError::InvalidValue(format!(
-                "Agent rejected thinking effort '{value}': {acp_error}"
-            ))
+            let _ = (value, acp_error);
+            ProviderError::InvalidValue("Thinking effort value is unsupported".to_string())
         }
-        _ => ProviderError::RequestFailed(format!("Failed to set ACP effort option: {error}")),
+        _ => {
+            let _ = (value, error);
+            ProviderError::RequestFailed(
+                "External Coding Agent effort selection failed".to_string(),
+            )
+        }
     }
 }
 
@@ -2637,7 +2659,13 @@ fn resolve_mode(
     }
 }
 
-fn permission_decision_from_mode(goose_mode: GooseMode) -> Option<PermissionDecision> {
+fn permission_decision_from_mode(
+    goose_mode: GooseMode,
+    require_permission_confirmation: bool,
+) -> Option<PermissionDecision> {
+    if require_permission_confirmation {
+        return None;
+    }
     match goose_mode {
         GooseMode::Auto => Some(PermissionDecision::AllowOnce),
         GooseMode::Approve | GooseMode::SmartApprove => None,
@@ -2654,6 +2682,93 @@ mod tests {
     };
 
     use test_case::test_case;
+
+    const TEST_MANAGED_RUNTIME_HTTPS_PROXY: &str = "http://172.30.0.2:32100";
+
+    #[test]
+    fn managed_runtime_child_inherits_only_the_exact_egress_environment() {
+        let selected = managed_runtime_child_network_environment([
+            (
+                OsString::from("HTTPS_PROXY"),
+                OsString::from(TEST_MANAGED_RUNTIME_HTTPS_PROXY),
+            ),
+            (
+                OsString::from("NO_PROXY"),
+                OsString::from(RUNTIME_EGRESS_NO_PROXY),
+            ),
+            (OsString::from("OPENAI_API_KEY"), OsString::from("secret")),
+            (OsString::from("HOME"), OsString::from("/home/praxis")),
+        ])
+        .unwrap();
+
+        assert_eq!(selected.len(), 2);
+        assert!(selected
+            .iter()
+            .all(|(key, _)| { matches!(key.to_str(), Some("HTTPS_PROXY" | "NO_PROXY")) }));
+
+        for environment in [
+            vec![(
+                OsString::from("NO_PROXY"),
+                OsString::from(RUNTIME_EGRESS_NO_PROXY),
+            )],
+            vec![
+                (
+                    OsString::from("HTTPS_PROXY"),
+                    OsString::from("http://runtime:secret@praxis-egress:32100"),
+                ),
+                (
+                    OsString::from("NO_PROXY"),
+                    OsString::from(RUNTIME_EGRESS_NO_PROXY),
+                ),
+            ],
+            vec![
+                (
+                    OsString::from("HTTPS_PROXY"),
+                    OsString::from(TEST_MANAGED_RUNTIME_HTTPS_PROXY),
+                ),
+                (
+                    OsString::from("NO_PROXY"),
+                    OsString::from("127.0.0.1,localhost,169.254.169.254"),
+                ),
+            ],
+            vec![
+                (
+                    OsString::from("Https_Proxy"),
+                    OsString::from(TEST_MANAGED_RUNTIME_HTTPS_PROXY),
+                ),
+                (
+                    OsString::from("NO_PROXY"),
+                    OsString::from(RUNTIME_EGRESS_NO_PROXY),
+                ),
+            ],
+            vec![
+                (
+                    OsString::from("HTTPS_PROXY"),
+                    OsString::from("http://8.8.8.8:32100"),
+                ),
+                (
+                    OsString::from("NO_PROXY"),
+                    OsString::from(RUNTIME_EGRESS_NO_PROXY),
+                ),
+            ],
+            vec![
+                (
+                    OsString::from("HTTPS_PROXY"),
+                    OsString::from("http://172.30.0.2:32100"),
+                ),
+                (
+                    OsString::from("https_proxy"),
+                    OsString::from("http://172.30.0.3:32100"),
+                ),
+                (
+                    OsString::from("NO_PROXY"),
+                    OsString::from(RUNTIME_EGRESS_NO_PROXY),
+                ),
+            ],
+        ] {
+            assert!(managed_runtime_child_network_environment(environment).is_err());
+        }
+    }
 
     fn prompt_text(block: &ContentBlock) -> &str {
         match block {
@@ -2734,10 +2849,7 @@ mod tests {
             false,
         );
 
-        assert_eq!(
-            error.to_string(),
-            "ACP session/new failed: Authentication required"
-        );
+        assert_eq!(error.to_string(), "ACP session/new failed");
         assert_eq!(acp_error_code(&error), Some(ErrorCode::AuthRequired));
     }
 
@@ -2839,6 +2951,7 @@ mod tests {
                 applied_model: Arc::new(Mutex::new(None)),
                 effort: AcpEffortState::new(),
                 suppress_diagnostic_content: false,
+                require_permission_confirmation: false,
                 tx,
                 cancel_tx: None,
                 loop_thread: None,
@@ -3693,7 +3806,7 @@ mod tests {
         assert!(matches!(
             result,
             Err(ProviderError::InvalidValue(message))
-                if message == "External Coding Agent does not offer model 'missing-model'"
+                if message == "External Coding Agent model is unavailable"
         ));
         assert!(rx.try_recv().is_err());
     }
@@ -4307,6 +4420,7 @@ mod tests {
             env_remove: vec![],
             clear_env: false,
             suppress_diagnostic_content: false,
+            require_permission_confirmation: false,
             authentication: None,
             authentication_manager: None,
             work_dir: PathBuf::new(),
@@ -4683,7 +4797,14 @@ mod tests {
     #[test_case(GooseMode::Approve => None ; "approve defers")]
     #[test_case(GooseMode::SmartApprove => None ; "smart_approve defers")]
     fn test_permission_decision_from_mode(mode: GooseMode) -> Option<PermissionDecision> {
-        permission_decision_from_mode(mode)
+        permission_decision_from_mode(mode, false)
+    }
+
+    #[test_case(GooseMode::Auto)]
+    #[test_case(GooseMode::Approve)]
+    #[test_case(GooseMode::SmartApprove)]
+    fn managed_runtime_never_resolves_agent_permissions_from_mode(mode: GooseMode) {
+        assert_eq!(permission_decision_from_mode(mode, true), None);
     }
 
     #[test_case(
@@ -4775,7 +4896,7 @@ mod tests {
     #[test_case(
         NewSessionResponse::new("s1")
         => Err(ProviderError::RequestFailed(
-            "test: agent returned no model config_options".to_string()
+            "External Coding Agent did not report model options".to_string()
         ))
         ; "missing model config_options is an error"
     )]

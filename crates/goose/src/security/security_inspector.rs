@@ -25,12 +25,10 @@ impl SecurityInspector {
         tool_request_id: String,
     ) -> InspectionResult {
         let action = if security_result.is_malicious && security_result.should_ask_user {
-            InspectionAction::RequireApproval(Some(format!(
-                "🔒 Security Alert\n\n\
-                {}\n\n\
-                Finding ID: {}",
-                security_result.explanation, security_result.finding_id
-            )))
+            InspectionAction::RequireApproval(Some(
+                "🔒 Security Alert\n\nPotential command injection detected. Review the tool call before allowing it."
+                    .to_string(),
+            ))
         } else {
             InspectionAction::Allow
         };
@@ -82,8 +80,7 @@ impl ToolInspector for SecurityInspector {
     }
 
     fn is_enabled(&self) -> bool {
-        self.security_manager
-            .is_prompt_injection_detection_enabled()
+        true
     }
 }
 
@@ -119,7 +116,11 @@ mod tests {
             .unwrap();
 
         // Results depend on whether security is enabled in config
-        if inspector.is_enabled() {
+        if inspector
+            .security_manager
+            .is_prompt_injection_detection_enabled()
+            .unwrap()
+        {
             // If security is enabled, should detect the dangerous command
             assert!(
                 !results.is_empty(),

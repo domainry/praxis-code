@@ -10,9 +10,7 @@ use crate::conversation::message::ToolRequest;
 use crate::conversation::Conversation;
 use crate::permission::Permission;
 use crate::session::Session;
-use crate::tool_inspection::{
-    get_security_finding_id_from_results, InspectionAction, ToolInspectionManager,
-};
+use crate::tool_inspection::{InspectionAction, ToolInspectionManager};
 
 pub struct GooseToolApproval<'a> {
     tool_inspection_manager: &'a ToolInspectionManager,
@@ -84,14 +82,12 @@ impl ToolApproval<Session> for GooseToolApproval<'_> {
                         InspectionAction::RequireApproval(Some(message)) => Some(message.clone()),
                         _ => None,
                     });
-                if let Some(finding_id) =
-                    get_security_finding_id_from_results(&request.id, &inspection_results)
-                {
+                if inspection_results.iter().any(|result| {
+                    result.tool_request_id == request.id && result.inspector_name == "security"
+                }) {
                     tracing::info!(
                         monotonic_counter.goose.prompt_injection_user_decisions = 1,
                         security.event_type = "approval_request",
-                        security.finding_id = %finding_id,
-                        tool.request_id = %request.id,
                         "security finding: approval requested"
                     );
                 }

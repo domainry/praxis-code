@@ -39,22 +39,18 @@ pub enum SessionType {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Session {
     pub id: String,
     pub workspace_id: praxis_protocol::WorkspaceId,
     pub working_dir: PathBuf,
-    #[serde(alias = "description")]
     pub name: String,
-    #[serde(default)]
     pub user_set_name: bool,
-    #[serde(default)]
     pub session_type: SessionType,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub extension_data: ExtensionData,
-    #[serde(default)]
     pub usage: Usage,
-    #[serde(default)]
     pub accumulated_usage: Usage,
     pub accumulated_cost: Option<f64>,
     pub schedule_id: Option<String>,
@@ -62,23 +58,15 @@ pub struct Session {
     pub user_recipe_values: Option<HashMap<String, String>>,
     pub conversation: Option<Conversation>,
     pub message_count: usize,
-    #[serde(default)]
     pub last_message_at: Option<DateTime<Utc>>,
     pub provider_name: Option<String>,
     pub model_config: Option<ModelConfig>,
-    #[serde(default)]
     pub goose_mode: GooseMode,
-    #[serde(default)]
     pub archived_at: Option<DateTime<Utc>>,
-    #[serde(default)]
     pub project_id: Option<String>,
-    #[serde(default)]
     pub parent_session_id: Option<String>,
-    #[serde(default)]
     pub last_message_snippet: Option<String>,
-    #[serde(default)]
     pub system_prompt_override: Option<String>,
-    #[serde(default)]
     pub system_prompt_extras: IndexMap<String, String>,
 }
 

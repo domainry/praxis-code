@@ -249,24 +249,14 @@ pub(crate) fn prepare_tools_for_provider(
 #[tracing::instrument(
     skip(provider, model_config, session_id, system_prompt, messages, tools, toolshim_tools),
     fields(
-        session.id = %session_id,
-        gen_ai.conversation.id = %session_id,
         gen_ai.operation.name = "chat",
-        gen_ai.provider.name = %provider.get_name(),
-        gen_ai.request.model = %model_config.model_name,
         gen_ai.request.stream = true,
         gen_ai.request.temperature = tracing::field::Empty,
         gen_ai.request.max_tokens = tracing::field::Empty,
-        gen_ai.response.model = tracing::field::Empty,
-        gen_ai.response.finish_reasons = tracing::field::Empty,
-        gen_ai.response.id = tracing::field::Empty,
-        gen_ai.request.id = tracing::field::Empty,
         gen_ai.usage.input_tokens = tracing::field::Empty,
         gen_ai.usage.output_tokens = tracing::field::Empty,
         gen_ai.usage.cache_read.input_tokens = tracing::field::Empty,
         gen_ai.usage.cache_creation.input_tokens = tracing::field::Empty,
-        gen_ai.input.messages = tracing::field::Empty,
-        gen_ai.output.messages = tracing::field::Empty,
     )
 )]
 pub(crate) async fn stream_response_from_provider(
@@ -296,12 +286,6 @@ pub(crate) async fn stream_response_from_provider(
     };
     let span = tracing::Span::current();
     gen_ai_telemetry::record_request_params(&span, &model_config);
-    let capture_message_content = gen_ai_telemetry::capture_message_content();
-    if capture_message_content {
-        let input_messages =
-            gen_ai_telemetry::input_messages_json(messages_for_provider.messages());
-        span.record("gen_ai.input.messages", input_messages.as_str());
-    }
 
     // Clone owned data to move into the async stream
     let system_prompt = system_prompt.to_owned();
@@ -312,8 +296,11 @@ pub(crate) async fn stream_response_from_provider(
 
     // Capture errors during stream creation and return them as part of the stream
     // so they can be handled by the existing error handling logic in the agent
-    let model_config =
-        model_config.with_default_thinking_effort(Config::global().get_goose_thinking_effort());
+    let model_config = model_config.with_default_thinking_effort(
+        Config::global().get_goose_thinking_effort().map_err(|_| {
+            ProviderError::RequestFailed("Thinking effort configuration is invalid".to_string())
+        })?,
+    );
     let mut timer = ProviderCallTimer::start();
     debug!("WAITING_LLM_STREAM_START");
     let stream_result = crate::session_context::with_session_id(
@@ -368,17 +355,13 @@ pub(crate) async fn stream_response_from_provider(
                             _ => retry_config.delay_for_attempt(attempts),
                         };
                         warn!(
-                            "Provider stream failed before its first item, retrying ({}/{}): {:?}",
-                            attempts, retry_config.max_retries, error
+                            attempt = attempts,
+                            max_attempts = retry_config.max_retries,
+                            error_type = error.telemetry_type(),
+                            "Provider stream failed before its first item; retrying"
                         );
 
-                        let skip_backoff = std::env::var("GOOSE_PROVIDER_SKIP_BACKOFF")
-                            .unwrap_or_default()
-                            .parse::<bool>()
-                            .unwrap_or(false);
-                        if !skip_backoff {
-                            tokio::time::sleep(delay).await;
-                        }
+                        tokio::time::sleep(delay).await;
 
                         stream = match crate::session_context::with_session_id(
                             Some(session_id.clone()),
@@ -454,10 +437,6 @@ pub(crate) async fn stream_response_from_provider(
                 let processed = toolshim_postprocess(msg, &toolshim_tools)
                     .await?
                     .with_generated_id_if_missing();
-                if capture_message_content {
-                    let output_messages = gen_ai_telemetry::output_message_json(&processed);
-                    span.record("gen_ai.output.messages", output_messages.as_str());
-                }
                 yield (Some(processed), final_usage);
             } else if final_usage.is_some() {
                 // Preserve usage-only responses (no message content)
@@ -465,7 +444,6 @@ pub(crate) async fn stream_response_from_provider(
             }
         } else {
             let mut active_mergeable_assistant_id: Option<String> = None;
-            let mut output_message: Option<Message> = None;
             while let Some(result) = stream.next().await {
                 let (message, mut usage) = result?;
 
@@ -475,11 +453,6 @@ pub(crate) async fn stream_response_from_provider(
                 if let Some(usage) = usage.as_mut() {
                     timer.fill_stats(usage);
                     gen_ai_telemetry::record_provider_usage(&span, usage);
-                }
-                if capture_message_content {
-                    if let Some(message) = message.as_ref() {
-                        gen_ai_telemetry::append_message(&mut output_message, message);
-                    }
                 }
 
                 let message = message.map(|message| {
@@ -499,10 +472,6 @@ pub(crate) async fn stream_response_from_provider(
 
                 yield (message, usage);
             }
-            if let Some(output_message) = output_message {
-                let output_messages = gen_ai_telemetry::output_message_json(&output_message);
-                span.record("gen_ai.output.messages", output_messages.as_str());
-            }
         }
     }))
 }
@@ -512,7 +481,7 @@ pub use oi_kit_agent::tool_visibility::{is_tool_visible_to_app, is_tool_visible_
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agents::gen_ai_telemetry::{self, test_support::SpanFieldCapture};
+    use crate::agents::gen_ai_telemetry::test_support::SpanFieldCapture;
     use crate::conversation::message::{Message, SystemNotificationType};
     use crate::providers::base::Provider;
     use async_trait::async_trait;
@@ -579,9 +548,7 @@ mod tests {
     #[tokio::test]
     async fn provider_stream_records_gen_ai_span_attributes() {
         use futures::StreamExt;
-        use goose_test_support::otel::clear_otel_env;
 
-        let _env = clear_otel_env(&[(gen_ai_telemetry::CAPTURE_MESSAGE_CONTENT_ENV, "true")]);
         let capture = SpanFieldCapture::new("stream_response_from_provider");
         let _subscriber = capture.clone().set_default();
         let messages = vec![Message::user().with_text("Say hello")];
@@ -604,24 +571,22 @@ mod tests {
 
         let fields = capture.fields();
         assert_eq!(fields["gen_ai.operation.name"], "chat");
-        assert_eq!(fields["gen_ai.provider.name"], "test-provider");
-        assert_eq!(fields["gen_ai.request.model"], "requested-model");
         assert_eq!(fields["gen_ai.request.stream"], true);
-        assert_eq!(fields["gen_ai.conversation.id"], "test-session");
-        assert_eq!(fields["gen_ai.response.model"], "resolved-model");
         assert_eq!(fields["gen_ai.usage.input_tokens"], 11);
         assert_eq!(fields["gen_ai.usage.output_tokens"], 7);
         assert_eq!(fields["gen_ai.usage.cache_read.input_tokens"], 3);
         assert_eq!(fields["gen_ai.usage.cache_creation.input_tokens"], 2);
 
-        let input: Value =
-            serde_json::from_str(fields["gen_ai.input.messages"].as_str().unwrap()).unwrap();
-        assert_eq!(input[0]["parts"][0]["content"], "Say hello");
-
-        let output: Value =
-            serde_json::from_str(fields["gen_ai.output.messages"].as_str().unwrap()).unwrap();
-        assert_eq!(output[0]["finish_reason"], "stop");
-        assert_eq!(output[0]["parts"][0]["content"], "hello world");
+        assert!(!fields.contains_key("gen_ai.provider.name"));
+        assert!(!fields.contains_key("gen_ai.request.model"));
+        assert!(!fields.contains_key("gen_ai.response.model"));
+        assert!(!fields.contains_key("gen_ai.response.finish_reasons"));
+        assert!(!fields.contains_key("session.id"));
+        assert!(!fields.contains_key("gen_ai.conversation.id"));
+        assert!(!fields.contains_key("gen_ai.request.id"));
+        assert!(!fields.contains_key("gen_ai.response.id"));
+        assert!(!fields.contains_key("gen_ai.input.messages"));
+        assert!(!fields.contains_key("gen_ai.output.messages"));
     }
 
     #[tokio::test]

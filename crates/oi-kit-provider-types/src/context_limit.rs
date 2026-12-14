@@ -72,12 +72,7 @@ impl ContextLimitResolver {
         match discover().await {
             Ok(Some(limit)) if limit > 0 => return limit,
             Ok(Some(_) | None) => {}
-            Err(error) => tracing::warn!(
-                provider = self.provider_name,
-                model,
-                %error,
-                "Context-limit discovery failed; falling back"
-            ),
+            Err(_) => tracing::warn!("Context-limit discovery failed; falling back"),
         }
 
         maybe_get_canonical_model(&self.provider_name, model)

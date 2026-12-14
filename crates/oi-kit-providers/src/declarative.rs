@@ -1,7 +1,7 @@
 #[macro_use]
 mod macros;
 
-use std::{collections::HashMap, path::Path, str::FromStr};
+use std::{collections::HashMap, fmt, path::Path, str::FromStr};
 
 use anyhow::Result;
 use include_dir::{include_dir, Dir};
@@ -126,7 +126,7 @@ impl FromStr for ProviderEngine {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct AuthConfig {
     /// Executed directly, never through a shell, so `args` is never
     /// shell-interpolated. For shell features, invoke an interpreter
@@ -149,6 +149,87 @@ pub struct AuthConfig {
     /// path is resolved against. Defaults to goose's current directory.
     #[serde(default)]
     pub cwd: Option<String>,
+}
+
+const MAX_AUTH_COMMAND_BYTES: usize = 4096;
+const MAX_AUTH_COMMAND_ARGS: usize = 128;
+const MAX_AUTH_COMMAND_ARG_BYTES: usize = 16 * 1024;
+const MAX_AUTH_COMMAND_TOTAL_ARG_BYTES: usize = 64 * 1024;
+const MAX_AUTH_REFRESH_INTERVAL_SECONDS: u64 = 7 * 24 * 60 * 60;
+const MAX_AUTH_COMMAND_TIMEOUT_SECONDS: u64 = 60;
+
+impl fmt::Debug for AuthConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AuthConfig")
+            .field("command", &"[REDACTED]")
+            .field("args", &"[REDACTED]")
+            .field("refresh_interval", &self.refresh_interval)
+            .field("timeout_seconds", &self.timeout_seconds)
+            .field("cwd", &self.cwd.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
+impl AuthConfig {
+    pub fn validate(&self) -> Result<()> {
+        anyhow::ensure!(
+            valid_auth_command_text(&self.command, MAX_AUTH_COMMAND_BYTES),
+            "Provider auth command is invalid"
+        );
+        anyhow::ensure!(
+            self.args.len() <= MAX_AUTH_COMMAND_ARGS,
+            "Provider auth command has too many arguments"
+        );
+        let mut total_arg_bytes = 0usize;
+        for arg in &self.args {
+            anyhow::ensure!(
+                valid_auth_command_text(arg, MAX_AUTH_COMMAND_ARG_BYTES),
+                "Provider auth command argument is invalid"
+            );
+            total_arg_bytes = total_arg_bytes
+                .checked_add(arg.len())
+                .ok_or_else(|| anyhow::anyhow!("Provider auth command arguments are too large"))?;
+        }
+        anyhow::ensure!(
+            total_arg_bytes <= MAX_AUTH_COMMAND_TOTAL_ARG_BYTES,
+            "Provider auth command arguments are too large"
+        );
+        anyhow::ensure!(
+            self.refresh_interval <= MAX_AUTH_REFRESH_INTERVAL_SECONDS,
+            "Provider auth refresh interval is invalid"
+        );
+        if let Some(timeout_seconds) = self.timeout_seconds {
+            anyhow::ensure!(
+                (1..=MAX_AUTH_COMMAND_TIMEOUT_SECONDS).contains(&timeout_seconds),
+                "Provider auth command timeout is invalid"
+            );
+        }
+        if let Some(cwd) = &self.cwd {
+            anyhow::ensure!(
+                valid_auth_command_text(cwd, MAX_AUTH_COMMAND_BYTES),
+                "Provider auth working directory is invalid"
+            );
+        }
+        Ok(())
+    }
+}
+
+fn valid_auth_command_text(value: &str, max_bytes: usize) -> bool {
+    !value.is_empty()
+        && value.trim() == value
+        && value.len() <= max_bytes
+        && !value.chars().any(|character| {
+            character.is_control()
+                || matches!(
+                    character,
+                    '\u{061c}'
+                        | '\u{200e}'
+                        | '\u{200f}'
+                        | '\u{202a}'..='\u{202e}'
+                        | '\u{2066}'..='\u{2069}'
+                )
+        })
 }
 
 fn default_refresh_interval() -> u64 {
@@ -247,6 +328,9 @@ impl DeclarativeProviderConfig {
                 self.name
             );
         }
+        if let Some(auth) = &self.auth {
+            auth.validate()?;
+        }
         Ok(())
     }
 }
@@ -255,31 +339,58 @@ pub trait KeyResolver {
     type Error: std::error::Error + Send + Sync + 'static;
 
     fn resolve_key(&self, key: &str) -> std::result::Result<String, Self::Error>;
-}
 
-pub struct EnvKeyResolver;
-
-impl EnvKeyResolver {
-    pub fn new() -> Self {
-        EnvKeyResolver {}
+    fn resolve_optional_key(&self, key: &str) -> std::result::Result<Option<String>, Self::Error> {
+        self.resolve_key(key).map(Some)
     }
 }
 
-impl Default for EnvKeyResolver {
-    fn default() -> Self {
-        Self::new()
+#[derive(Debug, Clone, Default)]
+pub struct MapKeyResolver {
+    values: HashMap<String, String>,
+}
+
+impl MapKeyResolver {
+    pub fn new(values: HashMap<String, String>) -> Self {
+        Self { values }
     }
 }
 
-impl KeyResolver for EnvKeyResolver {
-    type Error = std::env::VarError;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissingProviderValue {
+    key: String,
+}
+
+impl fmt::Display for MissingProviderValue {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "provider value '{}' was not supplied", self.key)
+    }
+}
+
+impl std::error::Error for MissingProviderValue {}
+
+impl KeyResolver for MapKeyResolver {
+    type Error = MissingProviderValue;
 
     fn resolve_key(&self, key: &str) -> std::result::Result<String, Self::Error> {
-        std::env::var(key)
+        self.values
+            .get(key)
+            .cloned()
+            .ok_or_else(|| MissingProviderValue {
+                key: key.to_string(),
+            })
+    }
+
+    fn resolve_optional_key(&self, key: &str) -> std::result::Result<Option<String>, Self::Error> {
+        Ok(self.values.get(key).cloned())
     }
 }
 
-fn expand_env_vars(template: &str, env_vars: &[EnvVarConfig]) -> Result<String> {
+fn expand_config_values(
+    template: &str,
+    env_vars: &[EnvVarConfig],
+    key_resolver: &impl KeyResolver,
+) -> Result<String> {
     let mut result = template.to_string();
 
     for var in env_vars {
@@ -288,12 +399,12 @@ fn expand_env_vars(template: &str, env_vars: &[EnvVarConfig]) -> Result<String> 
             continue;
         }
 
-        let value = match std::env::var(&var.name) {
-            Ok(value) => value,
-            Err(_) => match &var.default {
+        let value = match key_resolver.resolve_optional_key(&var.name)? {
+            Some(value) => value,
+            None => match &var.default {
                 Some(default) => default.clone(),
                 None if var.required => {
-                    anyhow::bail!("Required environment variable {} is not set", var.name)
+                    anyhow::bail!("Required provider value {} was not supplied", var.name)
                 }
                 None => continue,
             },
@@ -305,16 +416,24 @@ fn expand_env_vars(template: &str, env_vars: &[EnvVarConfig]) -> Result<String> 
     Ok(result)
 }
 
-fn resolve_config(config: &mut DeclarativeProviderConfig) -> Result<()> {
+fn resolve_config(
+    config: &mut DeclarativeProviderConfig,
+    key_resolver: &impl KeyResolver,
+) -> Result<()> {
     if let Some(env_vars) = &config.env_vars {
-        config.base_url = expand_env_vars(&config.base_url, env_vars)?;
+        config.base_url = expand_config_values(&config.base_url, env_vars, key_resolver)?;
 
         for var in env_vars {
             if var.name.ends_with("_STREAMING") {
-                let value = std::env::var(&var.name)
-                    .ok()
+                let value = key_resolver
+                    .resolve_optional_key(&var.name)?
                     .or_else(|| var.default.clone())
-                    .map(|value| value.eq_ignore_ascii_case("true"));
+                    .map(|value| {
+                        value.parse::<bool>().map_err(|_| {
+                            anyhow::anyhow!("Provider value {} must be a boolean", var.name)
+                        })
+                    })
+                    .transpose()?;
                 if let Some(value) = value {
                     config.supports_streaming = Some(value);
                 }
@@ -334,12 +453,17 @@ pub fn deserialize_provider_config(json: &str) -> Result<DeclarativeProviderConf
         config.preserves_thinking = should_preserve_thinking_by_default(&config.engine);
     }
 
+    config.validate_auth()?;
     Ok(config)
 }
 
-fn config_from_json(json: &str) -> Result<DeclarativeProviderConfig> {
+#[cfg(test)]
+fn config_from_json(
+    json: &str,
+    key_resolver: &impl KeyResolver,
+) -> Result<DeclarativeProviderConfig> {
     let mut config = deserialize_provider_config(json)?;
-    resolve_config(&mut config)?;
+    resolve_config(&mut config, key_resolver)?;
     Ok(config)
 }
 
@@ -366,7 +490,8 @@ pub fn from_json(
     tls_config: Option<TlsConfig>,
     key_resolver: impl KeyResolver,
 ) -> Result<Box<dyn Provider>> {
-    let config = config_from_json(json)?;
+    let mut config = deserialize_provider_config(json)?;
+    resolve_config(&mut config, &key_resolver)?;
 
     match config.engine {
         ProviderEngine::OpenAI => openai::from_declarative_config(config, tls_config, key_resolver)
@@ -600,7 +725,7 @@ mod tests {
         })
         .to_string();
 
-        let config = config_from_json(&json).unwrap();
+        let config = config_from_json(&json, &MapKeyResolver::default()).unwrap();
 
         assert!(config.preserves_thinking);
     }
@@ -619,14 +744,13 @@ mod tests {
         })
         .to_string();
 
-        let config = config_from_json(&json).unwrap();
+        let config = config_from_json(&json, &MapKeyResolver::default()).unwrap();
 
         assert!(!config.preserves_thinking);
     }
 
     #[test]
-    fn from_json_expands_base_url_from_env_var_default() {
-        let _guard = env_lock::lock_env([("TEST_PROVIDER_HOST", None::<&str>)]);
+    fn from_json_expands_base_url_from_declared_default() {
         let json = json!({
             "name": "test-provider",
             "engine": "openai",
@@ -642,7 +766,7 @@ mod tests {
         })
         .to_string();
 
-        let provider = from_json(&json, None, EnvKeyResolver).unwrap();
+        let provider = from_json(&json, None, MapKeyResolver::default()).unwrap();
 
         assert_eq!(provider.get_name(), "test-provider");
     }
@@ -660,7 +784,7 @@ mod tests {
         })
         .to_string();
 
-        let provider = from_json(&json, None, EnvKeyResolver).unwrap();
+        let provider = from_json(&json, None, MapKeyResolver::default()).unwrap();
 
         assert_eq!(
             provider.fetch_supported_models().await.unwrap(),
@@ -669,8 +793,7 @@ mod tests {
     }
 
     #[test]
-    fn from_json_errors_when_required_env_var_is_missing() {
-        let _guard = env_lock::lock_env([("TEST_PROVIDER_REQUIRED_HOST", None::<&str>)]);
+    fn from_json_errors_when_required_provider_value_is_missing() {
         let json = json!({
             "name": "test-provider",
             "engine": "openai",
@@ -686,13 +809,166 @@ mod tests {
         })
         .to_string();
 
-        let err = match from_json(&json, None, EnvKeyResolver) {
+        let err = match from_json(&json, None, MapKeyResolver::default()) {
             Ok(_) => panic!("expected missing required env var error"),
             Err(err) => err,
         };
 
         assert!(err
             .to_string()
-            .contains("Required environment variable TEST_PROVIDER_REQUIRED_HOST is not set"));
+            .contains("Required provider value TEST_PROVIDER_REQUIRED_HOST was not supplied"));
+    }
+
+    #[test]
+    fn from_json_rejects_empty_required_credentials_for_every_engine() {
+        for (engine, base_url) in [
+            ("openai", "https://models.example/v1/chat/completions"),
+            ("anthropic", "https://models.example"),
+            ("ollama", "https://models.example"),
+        ] {
+            let json = json!({
+                "name": format!("test-{engine}"),
+                "engine": engine,
+                "display_name": format!("Test {engine}"),
+                "api_key_env": "TEST_PROVIDER_API_KEY",
+                "base_url": base_url,
+                "models": [model_json()],
+                "requires_auth": true,
+                "dynamic_models": false
+            })
+            .to_string();
+            let resolver = MapKeyResolver::new(HashMap::from([(
+                "TEST_PROVIDER_API_KEY".to_string(),
+                "   ".to_string(),
+            )]));
+
+            let error = match from_json(&json, None, resolver) {
+                Ok(_) => panic!("{engine} accepted an empty required credential"),
+                Err(error) => error,
+            };
+
+            assert!(error
+                .to_string()
+                .contains("required key TEST_PROVIDER_API_KEY was empty"));
+        }
+    }
+
+    #[test]
+    fn config_resolver_failure_does_not_fall_back_to_declared_default() {
+        #[derive(Debug)]
+        struct ResolverFailure;
+
+        impl fmt::Display for ResolverFailure {
+            fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("secret backend unavailable")
+            }
+        }
+
+        impl std::error::Error for ResolverFailure {}
+
+        struct FailingResolver;
+
+        impl KeyResolver for FailingResolver {
+            type Error = ResolverFailure;
+
+            fn resolve_key(&self, _key: &str) -> std::result::Result<String, Self::Error> {
+                Err(ResolverFailure)
+            }
+
+            fn resolve_optional_key(
+                &self,
+                _key: &str,
+            ) -> std::result::Result<Option<String>, Self::Error> {
+                Err(ResolverFailure)
+            }
+        }
+
+        let json = json!({
+            "name": "test-provider",
+            "engine": "openai",
+            "display_name": "Test Provider",
+            "base_url": "${TEST_PROVIDER_HOST}/v1/chat/completions",
+            "models": [model_json()],
+            "requires_auth": false,
+            "dynamic_models": false,
+            "env_vars": [{
+                "name": "TEST_PROVIDER_HOST",
+                "default": "https://default.example"
+            }]
+        })
+        .to_string();
+
+        let error = match from_json(&json, None, FailingResolver) {
+            Ok(_) => panic!("resolver failure fell back to the declared default"),
+            Err(error) => error,
+        };
+
+        assert!(error.to_string().contains("secret backend unavailable"));
+    }
+
+    #[test]
+    fn auth_config_debug_redacts_process_configuration() {
+        let config = AuthConfig {
+            command: "/private/path/token-command".to_string(),
+            args: vec!["secret-argument".to_string()],
+            refresh_interval: 3600,
+            timeout_seconds: Some(10),
+            cwd: Some("/private/working-directory".to_string()),
+        };
+
+        let rendered = format!("{config:?}");
+        for secret in [
+            "/private/path/token-command",
+            "secret-argument",
+            "/private/working-directory",
+        ] {
+            assert!(!rendered.contains(secret));
+        }
+        assert!(rendered.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn auth_config_rejects_ambiguous_or_unbounded_process_configuration() {
+        let valid = AuthConfig {
+            command: "token-command".to_string(),
+            args: vec!["--json".to_string()],
+            refresh_interval: 3600,
+            timeout_seconds: Some(10),
+            cwd: Some("/private/provider".to_string()),
+        };
+        valid.validate().unwrap();
+
+        for invalid in [
+            AuthConfig {
+                command: String::new(),
+                ..valid.clone()
+            },
+            AuthConfig {
+                command: "token-command\nsecond-command".to_string(),
+                ..valid.clone()
+            },
+            AuthConfig {
+                args: vec!["argument".to_string(); MAX_AUTH_COMMAND_ARGS + 1],
+                ..valid.clone()
+            },
+            AuthConfig {
+                refresh_interval: MAX_AUTH_REFRESH_INTERVAL_SECONDS + 1,
+                ..valid.clone()
+            },
+            AuthConfig {
+                timeout_seconds: Some(0),
+                ..valid.clone()
+            },
+            AuthConfig {
+                timeout_seconds: Some(MAX_AUTH_COMMAND_TIMEOUT_SECONDS + 1),
+                ..valid.clone()
+            },
+            AuthConfig {
+                cwd: Some(" relative".to_string()),
+                ..valid
+            },
+        ] {
+            assert!(invalid.validate().is_err());
+        }
     }
 }

@@ -7,6 +7,7 @@ impl AcpConnection {
         _req: ListPromptsRequest,
     ) -> Result<ListPromptsResponse, agent_client_protocol::Error> {
         let prompts = list_templates()
+            .map_err(prompt_io_error)?
             .into_iter()
             .map(prompt_template_to_entry)
             .collect();
@@ -18,7 +19,9 @@ impl AcpConnection {
         &self,
         req: GetPromptRequest,
     ) -> Result<GetPromptResponse, agent_client_protocol::Error> {
-        let template = get_template(&req.name).ok_or_else(|| prompt_not_found(&req.name))?;
+        let template = get_template(&req.name)
+            .map_err(prompt_io_error)?
+            .ok_or_else(prompt_not_found)?;
         let content = template
             .user_content
             .as_ref()
@@ -37,10 +40,10 @@ impl AcpConnection {
         &self,
         req: SavePromptRequest,
     ) -> Result<PromptOperationResponse, agent_client_protocol::Error> {
-        save_template(&req.name, &req.content).map_err(|err| prompt_io_error(&req.name, err))?;
+        save_template(&req.name, &req.content).map_err(prompt_io_error)?;
 
         Ok(PromptOperationResponse {
-            message: format!("Saved prompt: {}", req.name),
+            message: "Prompt was saved".to_string(),
         })
     }
 
@@ -48,10 +51,10 @@ impl AcpConnection {
         &self,
         req: ResetPromptRequest,
     ) -> Result<PromptOperationResponse, agent_client_protocol::Error> {
-        reset_template(&req.name).map_err(|err| prompt_io_error(&req.name, err))?;
+        reset_template(&req.name).map_err(prompt_io_error)?;
 
         Ok(PromptOperationResponse {
-            message: format!("Reset prompt to default: {}", req.name),
+            message: "Prompt was reset to its default".to_string(),
         })
     }
 }
@@ -66,16 +69,14 @@ fn prompt_template_to_entry(template: crate::prompt_template::Template) -> Promp
     }
 }
 
-fn prompt_not_found(name: &str) -> agent_client_protocol::Error {
-    agent_client_protocol::Error::invalid_params()
-        .data(format!("Prompt template '{name}' not found"))
+fn prompt_not_found() -> agent_client_protocol::Error {
+    agent_client_protocol::Error::invalid_params().data("Prompt template was not found")
 }
 
-fn prompt_io_error(name: &str, err: std::io::Error) -> agent_client_protocol::Error {
+fn prompt_io_error(err: std::io::Error) -> agent_client_protocol::Error {
     if err.kind() == std::io::ErrorKind::NotFound {
-        prompt_not_found(name)
+        prompt_not_found()
     } else {
-        agent_client_protocol::Error::internal_error()
-            .data(format!("Failed to update prompt '{name}': {err}"))
+        agent_client_protocol::Error::internal_error().data("Prompt could not be updated")
     }
 }

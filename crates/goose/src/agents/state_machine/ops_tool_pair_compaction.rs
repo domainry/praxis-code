@@ -131,12 +131,7 @@ impl Operation<Session, GooseEffect> for ToolPairCompactionOperation {
                 continue;
             }
 
-            let span = chat_span(
-                self.provider.as_ref(),
-                &self.model_config,
-                &session.id,
-                "tool_pair_compaction",
-            );
+            let span = chat_span(&self.model_config, "tool_pair_compaction");
             let summary = match summarize_tool_call(
                 self.provider.as_ref(),
                 &self.model_config,
@@ -148,9 +143,9 @@ impl Operation<Session, GooseEffect> for ToolPairCompactionOperation {
             .await
             {
                 Ok(summary) => summary,
-                Err(e) => {
+                Err(_) => {
                     span.record("error.type", "tool_pair_compaction_error");
-                    tracing::warn!("Failed to summarize tool pair: {e}");
+                    tracing::warn!("Failed to summarize tool pair");
                     continue;
                 }
             };

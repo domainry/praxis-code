@@ -4,11 +4,13 @@ pub mod server;
 mod tests;
 
 use crate::config::Config;
+use crate::providers::oauth_transport::{
+    client_for_endpoints, parse_bounded_json, validate_endpoint,
+};
 use anyhow::{anyhow, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use oi_kit_providers::openrouter::{OPENROUTER_DEFAULT_MODEL, OPENROUTER_PROVIDER_NAME};
 use rand::{distr::Alphanumeric, RngExt};
-use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::time::Duration;
@@ -81,8 +83,11 @@ impl PkceAuthFlow {
 
         // Start the server in a background task
         tokio::spawn(async move {
-            if let Err(e) = server::run_callback_server(code_tx, shutdown_rx).await {
-                eprintln!("Server error: {}", e);
+            if server::run_callback_server(code_tx, shutdown_rx)
+                .await
+                .is_err()
+            {
+                eprintln!("Authentication callback server failed");
             }
         });
 
@@ -95,7 +100,8 @@ impl PkceAuthFlow {
     }
 
     pub async fn exchange_code(&self, code: String) -> Result<String> {
-        let client = Client::new();
+        let token_url = validate_endpoint(OPENROUTER_TOKEN_URL)?;
+        let client = client_for_endpoints(&[token_url.as_str()], None)?;
 
         let request_body = TokenRequest {
             code: code.clone(),
@@ -103,31 +109,23 @@ impl PkceAuthFlow {
             code_challenge_method: "S256".to_string(),
         };
 
-        eprintln!("Exchanging code for API key...");
-        eprintln!("Code: {}", code);
-        eprintln!("Code verifier length: {}", self.code_verifier.len());
-        eprintln!("Code challenge: {}", self.code_challenge);
+        eprintln!("Exchanging authorization code for an API key...");
 
         let response = client
-            .post(OPENROUTER_TOKEN_URL)
+            .post(token_url)
             .json(&request_body)
             .send()
-            .await?;
+            .await
+            .map_err(|_| anyhow!("API key exchange request failed"))?;
 
         if !response.status().is_success() {
-            let status = response.status();
-            let error_text = response.text().await.unwrap_or_default();
-            eprintln!("Token exchange failed!");
-            eprintln!("Status: {}", status);
-            eprintln!("Error response: {}", error_text);
-            return Err(anyhow!(
-                "Failed to exchange code: {} - {}",
-                status,
-                error_text
-            ));
+            eprintln!("API key exchange was rejected");
+            return Err(anyhow!("API key exchange was rejected"));
         }
 
-        let token_response: TokenResponse = response.json().await?;
+        let (_, token_response) = parse_bounded_json::<TokenResponse>(response)
+            .await
+            .map_err(|_| anyhow!("API key exchange returned an invalid response"))?;
         Ok(token_response.key)
     }
 
@@ -136,10 +134,8 @@ impl PkceAuthFlow {
         let auth_url = self.get_auth_url();
 
         println!("Opening browser for authentication...");
-        eprintln!("Auth URL: {}", auth_url);
-
-        if let Err(e) = webbrowser::open(&auth_url) {
-            eprintln!("Failed to open browser automatically: {}", e);
+        if webbrowser::open(&auth_url).is_err() {
+            eprintln!("Failed to open browser automatically");
             println!("Please open this URL manually: {}", auth_url);
         }
 
@@ -147,8 +143,6 @@ impl PkceAuthFlow {
         let code = self.start_server().await?;
 
         println!("Authorization code received. Exchanging for API key...");
-        eprintln!("Received code: {}", code);
-
         let api_key = self.exchange_code(code).await?;
 
         // Shutdown the server if it's still running

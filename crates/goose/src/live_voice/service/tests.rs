@@ -1250,6 +1250,27 @@ mod settings {
     }
 
     #[test]
+    fn settings_debug_redacts_credentials_endpoint_and_instructions() {
+        let settings = super::super::LiveVoiceSettings {
+            api_key: "live-voice-key-sentinel".to_string(),
+            endpoint: Some("https://voice-user:voice-password@example.test".to_string()),
+            model: Some("voice-model".to_string()),
+            voice: "marin".to_string(),
+            instructions: Some("private-instructions-sentinel".to_string()),
+        };
+
+        let debug = format!("{settings:?}");
+        for secret in [
+            "live-voice-key-sentinel",
+            "voice-password",
+            "private-instructions-sentinel",
+        ] {
+            assert!(!debug.contains(secret));
+        }
+        assert!(debug.contains("[REDACTED]"));
+    }
+
+    #[test]
     fn a_custom_endpoint_never_receives_the_openai_key() {
         let _env = env_lock::lock_env(ENV);
         let directory = TempDir::new().unwrap();

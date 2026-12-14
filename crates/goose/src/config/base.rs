@@ -1,6 +1,8 @@
 use crate::config::paths::Paths;
 use crate::config::GooseMode;
-use crate::providers::private_file::{private_file_target_path, write_private_file};
+use crate::providers::private_file::{
+    open_private_lock_file, private_file_target_path, read_private_text_file, write_private_file,
+};
 use fs2::FileExt;
 #[cfg(feature = "system-keyring")]
 use keyring::Entry;
@@ -11,8 +13,7 @@ use serde_json::Value;
 use serde_yaml::Mapping;
 use std::collections::HashMap;
 use std::env;
-use std::fs::OpenOptions;
-use std::io::Write;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -33,6 +34,8 @@ const KEYRING_SERVICE: &str = "goose";
 #[cfg(feature = "system-keyring")]
 const KEYRING_USERNAME: &str = "secrets";
 pub const CONFIG_YAML_NAME: &str = "config.yaml";
+pub(crate) const PERSISTED_EXTENSION_SECRET_PREFIX: &str = "GOOSE_MCP_SECRET_";
+const MAX_CONFIG_FILE_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Error, Debug)]
 pub enum ConfigError {
@@ -50,8 +53,6 @@ pub enum ConfigError {
     LockError(String),
     #[error("Runtime configuration is already sealed")]
     RuntimeConfigSealed,
-    #[error("Secret stored using file-based fallback")]
-    FallbackToFileStorage,
 }
 
 impl From<serde_json::Error> for ConfigError {
@@ -85,13 +86,13 @@ impl From<keyring::Error> for ConfigError {
 ///
 /// Configuration values are loaded with the following precedence:
 /// 1. Environment variables (exact key match)
-/// 2. Configuration file (~/.config/goose/config.yaml by default)
+/// 2. Configuration file (~/.config/praxis-code/config.yaml by default)
 ///
 /// Secrets are loaded with the following precedence:
 /// 1. Environment variables (exact key match)
 /// 2. System keyring (which can be disabled with GOOSE_DISABLE_KEYRING)
 /// 3. If the keyring is disabled, secrets are stored in a secrets file
-///    (~/.config/goose/secrets.yaml by default)
+///    (~/.config/praxis-code/secrets.yaml by default)
 ///
 /// # Examples
 ///
@@ -170,13 +171,13 @@ fn system_config_path() -> PathBuf {
 
     #[cfg(unix)]
     {
-        PathBuf::from("/etc/goose/config.yaml")
+        PathBuf::from("/etc/praxis-code/config.yaml")
     }
     #[cfg(windows)]
     {
         env::var("PROGRAMDATA")
-            .map(|d| PathBuf::from(d).join("goose").join("config.yaml"))
-            .unwrap_or_else(|_| PathBuf::from(r"C:\ProgramData\goose\config.yaml"))
+            .map(|d| PathBuf::from(d).join("Praxis Code").join("config.yaml"))
+            .unwrap_or_else(|_| PathBuf::from(r"C:\ProgramData\Praxis Code\config.yaml"))
     }
 }
 
@@ -186,23 +187,85 @@ fn additional_config_paths_from_env() -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
-fn metadata_is_symlink_or_reparse_point(metadata: &std::fs::Metadata) -> bool {
-    if metadata.file_type().is_symlink() {
-        return true;
+fn read_config_file(path: &Path, system_layer: bool) -> std::io::Result<String> {
+    if system_layer {
+        read_system_config_file(path)
+    } else {
+        read_private_text_file(path, MAX_CONFIG_FILE_BYTES)
     }
+}
 
-    #[cfg(windows)]
+#[cfg(unix)]
+fn read_system_config_file(path: &Path) -> std::io::Result<String> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    let owner = metadata.uid();
+    if !metadata.is_file()
+        || metadata.nlink() != 1
+        || metadata.mode() & 0o022 != 0
+        || (owner != 0 && owner != unsafe { libc::geteuid() })
+        || metadata.len() > MAX_CONFIG_FILE_BYTES as u64
     {
-        use std::os::windows::fs::MetadataExt;
-
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "system configuration file is invalid",
+        ));
     }
+    read_bounded_config_file(file)
+}
 
-    #[cfg(not(windows))]
+#[cfg(windows)]
+fn read_system_config_file(path: &Path) -> std::io::Result<String> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use winapi::um::winbase::FILE_FLAG_OPEN_REPARSE_POINT;
+    use winapi::um::winnt::FILE_ATTRIBUTE_REPARSE_POINT;
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file()
+        || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || metadata.len() > MAX_CONFIG_FILE_BYTES as u64
     {
-        false
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "system configuration file is invalid",
+        ));
     }
+    read_bounded_config_file(file)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn read_system_config_file(_path: &Path) -> std::io::Result<String> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        "system configuration files are unavailable on this platform",
+    ))
+}
+
+fn read_bounded_config_file(file: std::fs::File) -> std::io::Result<String> {
+    let mut bytes = Vec::new();
+    file.take((MAX_CONFIG_FILE_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_CONFIG_FILE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "configuration file is too large",
+        ));
+    }
+    String::from_utf8(bytes).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "configuration file is not UTF-8",
+        )
+    })
 }
 
 impl Default for Config {
@@ -387,7 +450,7 @@ fn merge_nested_entries(base: &mut Mapping, overlay: &Mapping) {
 /// rather than going through `get_param`.  All errors are treated as `false`
 /// (keyring stays enabled) so a missing/malformed file is never fatal here.
 fn keyring_disabled_in_config(config_path: &Path) -> bool {
-    std::fs::read_to_string(config_path)
+    read_config_file(config_path, false)
         .ok()
         .and_then(|s| parse_yaml_content(&s).ok())
         .and_then(|m| m.get("GOOSE_DISABLE_KEYRING").map(keyring_disabled_value))
@@ -431,10 +494,21 @@ fn secret_storage(config_dir: &Path, _keyring_disabled: bool, _service: &str) ->
 impl Config {
     /// Get the global configuration instance.
     ///
-    /// This will initialize the configuration with the default path (~/.config/goose/config.yaml)
-    /// if it hasn't been initialized yet.
+    /// This initializes configuration with the default path
+    /// (~/.config/praxis-code/config.yaml) if it has not been initialized yet.
     pub fn global() -> &'static Config {
         GLOBAL_CONFIG.get_or_init(Config::default)
+    }
+
+    pub(crate) fn install_global_runtime_boundary() -> Result<(), ConfigError> {
+        let config = Self::new_with_file_secrets(
+            PathBuf::from("__praxis_runtime_config_disabled__"),
+            PathBuf::from("__praxis_runtime_secrets_disabled__"),
+        )?;
+        config.install_runtime_overrides(HashMap::new(), HashMap::new())?;
+        GLOBAL_CONFIG
+            .set(config)
+            .map_err(|_| ConfigError::RuntimeConfigSealed)
     }
 
     pub fn install_runtime_overrides(
@@ -524,15 +598,15 @@ impl Config {
         if self.runtime_overrides.get().is_some() {
             return Err(ConfigError::RuntimeConfigSealed);
         }
-        Ok(std::fs::remove_file(self.write_path())?)
+        Ok(std::fs::remove_file(private_file_target_path(
+            self.write_path(),
+        )?)?)
     }
 
     pub fn path(&self) -> String {
         self.write_path().to_string_lossy().to_string()
     }
 
-    /// Load only the writable config file for read-modify-write operations.
-    /// Returns an empty mapping if the file doesn't exist or can't be parsed.
     fn load_write_config(&self) -> Result<Mapping, ConfigError> {
         if self.runtime_overrides.get().is_some() {
             return Err(ConfigError::RuntimeConfigSealed);
@@ -540,133 +614,49 @@ impl Config {
         if !self.write_path().exists() {
             return Ok(Mapping::new());
         }
-        let content = std::fs::read_to_string(self.write_path())?;
-        let mut values = parse_yaml_content(&content).unwrap_or_else(|e| {
-            tracing::warn!(
-                "Config file {:?} is corrupt: {}. Starting fresh.",
-                self.write_path(),
-                e
-            );
-            Mapping::new()
-        });
-
-        if crate::config::migrations::run_migrations(&mut values) {
-            if let Err(e) = self.save_values(&values) {
-                tracing::warn!("Failed to save migrated config: {}", e);
-            }
-        }
-
-        Ok(values)
+        let content = read_config_file(self.write_path(), false)?;
+        parse_yaml_content(&content)
     }
 
     fn load(&self) -> Result<Mapping, ConfigError> {
-        let mut merged = Mapping::new();
-
-        for path in &self.config_paths {
-            if !path.exists() {
-                continue;
-            }
-            match std::fs::read_to_string(path)
-                .map_err(ConfigError::from)
-                .and_then(|content| parse_yaml_content(&content))
-            {
-                Ok(layer) => {
-                    tracing::debug!("Loading config from: {:?}", path);
-                    merge_config_values(&mut merged, layer);
-                }
-                Err(e) => {
-                    tracing::warn!("Failed to load config {:?}: {}. Skipping.", path, e);
-                }
-            }
-        }
-
-        crate::config::migrations::run_read_migrations(&mut merged);
-
-        Ok(merged)
+        self.load_strict()
     }
 
     fn load_strict(&self) -> Result<Mapping, ConfigError> {
         let mut merged = Mapping::new();
+        let system_path = system_config_path();
 
         for path in &self.config_paths {
-            match std::fs::symlink_metadata(path) {
-                Ok(_) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    for ancestor in path.ancestors().skip(1) {
-                        match std::fs::symlink_metadata(ancestor) {
-                            Ok(metadata) if metadata_is_symlink_or_reparse_point(&metadata) => {
-                                std::fs::metadata(ancestor)?;
-                            }
-                            Ok(_) => {}
-                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                            Err(error) => return Err(error.into()),
-                        }
-                    }
-                    continue;
-                }
+            let content = match read_config_file(path, path == &system_path) {
+                Ok(content) => content,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(error.into()),
-            }
-            let content = std::fs::read_to_string(path)?;
+            };
             let layer = parse_yaml_content(&content)?;
             merge_config_values(&mut merged, layer);
         }
-
-        crate::config::migrations::run_read_migrations(&mut merged);
 
         Ok(merged)
     }
 
     pub fn all_values(&self) -> Result<HashMap<String, Value>, ConfigError> {
+        if let Some(overrides) = self.runtime_overrides.get() {
+            return Ok(overrides.params.clone());
+        }
+
         let config_values = self.load()?;
-        let mut map = HashMap::from_iter(config_values.into_iter().filter_map(|(k, v)| {
-            k.as_str()
-                .map(|k| k.to_string())
-                .zip(serde_json::to_value(v).ok())
-        }));
-
-        if let Ok(provider) = self.get_goose_provider() {
-            map.insert("GOOSE_PROVIDER".to_string(), Value::String(provider));
+        let mut map = HashMap::with_capacity(config_values.len());
+        for (key, value) in config_values {
+            let key = key.as_str().ok_or_else(|| {
+                ConfigError::DeserializeError("configuration keys must be strings".to_string())
+            })?;
+            map.insert(key.to_string(), serde_json::to_value(value)?);
         }
-        if let Ok(model) = self.get_goose_model() {
-            map.insert("GOOSE_MODEL".to_string(), Value::String(model));
-        }
-
         Ok(map)
     }
 
     fn config_write_target_path(&self) -> Result<PathBuf, ConfigError> {
-        let mut path = self.write_path().clone();
-
-        // Follow symlinks so we update the target file without replacing the link itself.
-        const MAX_SYMLINK_HOPS: usize = 1;
-        let mut hops = 0usize;
-        loop {
-            match std::fs::symlink_metadata(&path) {
-                Ok(meta) if meta.file_type().is_symlink() => {
-                    if hops >= MAX_SYMLINK_HOPS {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::InvalidInput,
-                            format!(
-                                "Too many symlink levels (or a cycle) while resolving config path: {:?}",
-                                self.write_path()
-                            ),
-                        )
-                        .into());
-                    }
-                    hops += 1;
-
-                    let link = std::fs::read_link(&path)?;
-                    path = if link.is_absolute() {
-                        link
-                    } else {
-                        path.parent().unwrap_or_else(|| Path::new(".")).join(link)
-                    };
-                }
-                Ok(_) => return Ok(path),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(path),
-                Err(e) => return Err(e.into()),
-            }
-        }
+        Ok(private_file_target_path(self.write_path())?)
     }
 
     fn save_values(&self, values: &Mapping) -> Result<(), ConfigError> {
@@ -678,34 +668,7 @@ impl Config {
         // Convert to YAML for storage
         let yaml_value = serde_yaml::to_string(values)?;
 
-        if let Some(parent) = target_path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| ConfigError::DirectoryError(e.to_string()))?;
-        }
-
-        // Write to a temporary file first for atomic operation
-        let temp_path = target_path.with_extension("tmp");
-
-        {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&temp_path)?;
-
-            // Acquire an exclusive lock
-            file.lock_exclusive()
-                .map_err(|e| ConfigError::LockError(e.to_string()))?;
-
-            // Write the contents using the same file handle
-            file.write_all(yaml_value.as_bytes())?;
-            file.sync_all()?;
-
-            // Unlock is handled automatically when file is dropped
-        }
-
-        // Atomically replace the original file
-        std::fs::rename(&temp_path, &target_path)?;
+        write_private_file(&target_path, &yaml_value)?;
         self.generation.fetch_add(1, Ordering::Relaxed);
 
         Ok(())
@@ -807,6 +770,35 @@ impl Config {
     /// - The value cannot be deserialized into the requested type
     /// - There is an error reading the config file
     pub fn get_param<T: for<'de> Deserialize<'de>>(&self, key: &str) -> Result<T, ConfigError> {
+        self.get_param_strict(key)
+    }
+
+    pub fn get_optional_param<T: for<'de> Deserialize<'de>>(
+        &self,
+        key: &str,
+    ) -> Result<Option<T>, ConfigError> {
+        match self.get_param_strict(key) {
+            Ok(value) => Ok(Some(value)),
+            Err(ConfigError::NotFound(_)) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) fn get_param_or<T: for<'de> Deserialize<'de>>(
+        &self,
+        key: &str,
+        default: T,
+    ) -> Result<T, ConfigError> {
+        Ok(self.get_optional_param(key)?.unwrap_or(default))
+    }
+
+    /// Read a process-scoped parameter without falling back to persistent configuration.
+    /// Managed runtimes read only their installed overrides; local processes read only the
+    /// corresponding environment variable.
+    pub fn get_runtime_or_env_param<T: for<'de> Deserialize<'de>>(
+        &self,
+        key: &str,
+    ) -> Result<T, ConfigError> {
         if let Some(overrides) = self.runtime_overrides.get() {
             let value = overrides
                 .params
@@ -814,27 +806,40 @@ impl Config {
                 .ok_or_else(|| ConfigError::NotFound(key.to_string()))?;
             return Ok(serde_json::from_value(value.clone())?);
         }
+
         let env_key = key.to_uppercase();
-        if let Ok(val) = env::var(&env_key) {
-            let value = Self::parse_env_value(&val)?;
-            return Ok(serde_json::from_value(value)?);
+        match env::var(&env_key) {
+            Ok(value) => Ok(serde_json::from_value(Self::parse_env_value(&value)?)?),
+            Err(env::VarError::NotPresent) => Err(ConfigError::NotFound(key.to_string())),
+            Err(env::VarError::NotUnicode(_)) => Err(ConfigError::DeserializeError(format!(
+                "{env_key} contains non-Unicode data"
+            ))),
+        }
+    }
+
+    pub fn get_optional_runtime_or_env_param<T: for<'de> Deserialize<'de>>(
+        &self,
+        key: &str,
+    ) -> Result<Option<T>, ConfigError> {
+        match self.get_runtime_or_env_param(key) {
+            Ok(value) => Ok(Some(value)),
+            Err(ConfigError::NotFound(_)) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn get_optional_persisted_param<T: for<'de> Deserialize<'de>>(
+        &self,
+        key: &str,
+    ) -> Result<Option<T>, ConfigError> {
+        if self.runtime_overrides.get().is_some() {
+            return Ok(None);
         }
 
-        let values = self.load()?;
-        let value = values
-            .get(key)
-            .ok_or_else(|| ConfigError::NotFound(key.to_string()))?;
-
-        match serde_yaml::from_value(value.clone()) {
-            Ok(value) => Ok(value),
-            Err(yaml_err) => {
-                let Some(string_value) = value.as_str() else {
-                    return Err(yaml_err.into());
-                };
-                let parsed = Self::parse_env_value(string_value)?;
-                serde_json::from_value(parsed).map_err(|_| yaml_err.into())
-            }
-        }
+        let Some(value) = self.load_strict()?.remove(key) else {
+            return Ok(None);
+        };
+        Ok(Some(serde_yaml::from_value(value)?))
     }
 
     /// Like `get_param`, but an unreadable config file or a non-Unicode environment value is
@@ -853,13 +858,9 @@ impl Config {
         let env_key = key.to_uppercase();
         match env::var(&env_key) {
             Ok(value) => Ok(serde_json::from_value(Self::parse_env_value(&value)?)?),
-            Err(env::VarError::NotPresent) => {
-                let value = self
-                    .load_strict()?
-                    .remove(key)
-                    .ok_or_else(|| ConfigError::NotFound(key.to_string()))?;
-                Ok(serde_yaml::from_value(value)?)
-            }
+            Err(env::VarError::NotPresent) => self
+                .get_optional_persisted_param(key)?
+                .ok_or_else(|| ConfigError::NotFound(key.to_string())),
             Err(env::VarError::NotUnicode(_)) => Err(ConfigError::DeserializeError(format!(
                 "{env_key} contains non-Unicode data"
             ))),
@@ -887,14 +888,14 @@ impl Config {
             source_values.push(serde_json::from_value(Self::parse_env_value(&value)?)?);
         }
 
+        let system_path = system_config_path();
         for path in &self.config_paths {
-            let content = match std::fs::read_to_string(path) {
+            let content = match read_config_file(path, path == &system_path) {
                 Ok(content) => content,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(error.into()),
             };
-            let mut values = parse_yaml_content(&content)?;
-            crate::config::migrations::run_read_migrations(&mut values);
+            let values = parse_yaml_content(&content)?;
             let Some(value) = values.get(key) else {
                 continue;
             };
@@ -909,15 +910,15 @@ impl Config {
     where
         T: for<'de> Deserialize<'de> + Default,
         V: Serialize,
-        F: FnOnce(T) -> V,
+        F: FnOnce(T) -> Result<V, ConfigError>,
     {
         let _guard = self.guard.lock().unwrap();
         let mut values = self.load_write_config()?;
-        let current: T = values
-            .get(key)
-            .and_then(|v| serde_yaml::from_value(v.clone()).ok())
-            .unwrap_or_default();
-        let updated = f(current);
+        let current = match values.get(key) {
+            Some(value) => serde_yaml::from_value(value.clone())?,
+            None => T::default(),
+        };
+        let updated = f(current)?;
         values.insert(serde_yaml::to_value(key)?, serde_yaml::to_value(updated)?);
         self.save_values(&values)
     }
@@ -927,7 +928,7 @@ impl Config {
         update: impl FnOnce(&mut Mapping) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
         let _guard = self.guard.lock().unwrap();
-        let mut values = match std::fs::read_to_string(self.write_path()) {
+        let mut values = match read_config_file(self.write_path(), false) {
             Ok(content) => parse_yaml_content(&content)?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Mapping::new(),
             Err(error) => return Err(error.into()),
@@ -935,6 +936,16 @@ impl Config {
         update(&mut values)?;
         self.save_values(&values)?;
         Ok(())
+    }
+
+    pub(crate) fn update_write_config_values(
+        &self,
+        update: impl FnOnce(&mut Mapping) -> Result<(), ConfigError>,
+    ) -> Result<(), ConfigError> {
+        let _guard = self.guard.lock().unwrap();
+        let mut values = self.load_write_config()?;
+        update(&mut values)?;
+        self.save_values(&values)
     }
 
     /// Set a configuration value in the config file (non-secret).
@@ -1018,11 +1029,20 @@ impl Config {
                 .ok_or_else(|| ConfigError::NotFound(key.to_string()))?;
             return Ok(serde_json::from_value(value.clone())?);
         }
-        // First check environment variables (convert to uppercase)
-        let env_key = key.to_uppercase();
-        if let Ok(val) = env::var(&env_key) {
-            let value = Self::parse_env_value(&val)?;
-            return Ok(serde_json::from_value(value)?);
+        if !key.starts_with(PERSISTED_EXTENSION_SECRET_PREFIX) {
+            let env_key = key.to_uppercase();
+            match env::var(&env_key) {
+                Ok(value) => {
+                    let value = Self::parse_env_value(&value)?;
+                    return Ok(serde_json::from_value(value)?);
+                }
+                Err(env::VarError::NotPresent) => {}
+                Err(env::VarError::NotUnicode(_)) => {
+                    return Err(ConfigError::DeserializeError(format!(
+                        "{env_key} contains non-Unicode data"
+                    )));
+                }
+            }
         }
 
         // Then check keyring
@@ -1031,6 +1051,17 @@ impl Config {
             .get(key)
             .ok_or_else(|| ConfigError::NotFound(key.to_string()))
             .and_then(|v| Ok(serde_json::from_value(v.clone())?))
+    }
+
+    pub(crate) fn get_optional_secret<T: for<'de> Deserialize<'de>>(
+        &self,
+        key: &str,
+    ) -> Result<Option<T>, ConfigError> {
+        match self.get_secret(key) {
+            Ok(value) => Ok(Some(value)),
+            Err(ConfigError::NotFound(_)) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     /// Like `get_secret`, but reads storage without the process's secrets cache, so a value
@@ -1046,8 +1077,17 @@ impl Config {
                 .ok_or_else(|| ConfigError::NotFound(key.to_string()))?;
             return Ok(serde_json::from_value(value.clone())?);
         }
-        if let Ok(val) = env::var(key.to_uppercase()) {
-            return Ok(serde_json::from_value(Self::parse_env_value(&val)?)?);
+        if !key.starts_with(PERSISTED_EXTENSION_SECRET_PREFIX) {
+            let env_key = key.to_uppercase();
+            match env::var(&env_key) {
+                Ok(value) => return Ok(serde_json::from_value(Self::parse_env_value(&value)?)?),
+                Err(env::VarError::NotPresent) => {}
+                Err(env::VarError::NotUnicode(_)) => {
+                    return Err(ConfigError::DeserializeError(format!(
+                        "{env_key} contains non-Unicode data"
+                    )));
+                }
+            }
         }
         let value = self
             .load_secrets_from_storage()?
@@ -1063,10 +1103,17 @@ impl Config {
         maybe_secret: &[&str],
     ) -> Result<HashMap<String, String>, ConfigError> {
         let use_env =
-            self.runtime_overrides.get().is_none() && env::var(primary.to_uppercase()).is_ok();
+            self.runtime_overrides.get().is_none() && env::var_os(primary.to_uppercase()).is_some();
         let get_value = |key: &str| -> Result<String, ConfigError> {
             if use_env {
-                env::var(key.to_uppercase()).map_err(|_| ConfigError::NotFound(key.to_string()))
+                let env_key = key.to_uppercase();
+                match env::var(&env_key) {
+                    Ok(value) => Ok(value),
+                    Err(env::VarError::NotPresent) => Err(ConfigError::NotFound(key.to_string())),
+                    Err(env::VarError::NotUnicode(_)) => Err(ConfigError::DeserializeError(
+                        format!("{env_key} contains non-Unicode data"),
+                    )),
+                }
             } else {
                 self.get_secret(key)
             }
@@ -1075,8 +1122,12 @@ impl Config {
         let mut result = HashMap::new();
         result.insert(primary.to_string(), get_value(primary)?);
         for &key in maybe_secret {
-            if let Ok(v) = get_value(key) {
-                result.insert(key.to_string(), v);
+            match get_value(key) {
+                Ok(value) => {
+                    result.insert(key.to_string(), value);
+                }
+                Err(ConfigError::NotFound(_)) => {}
+                Err(error) => return Err(error),
             }
         }
         Ok(result)
@@ -1086,19 +1137,11 @@ impl Config {
         match &self.secrets {
             #[cfg(feature = "system-keyring")]
             SecretStorage::Keyring { service } => {
-                let result =
-                    self.handle_keyring_operation(|entry| entry.get_password(), service, None);
-
-                match result {
+                let entry = Self::get_keyring_entry(service)?;
+                match entry.get_password() {
                     Ok(content) => Ok(serde_json::from_str(&content)?),
-                    Err(ConfigError::FallbackToFileStorage) => self.fallback_to_file_storage(),
-                    Err(ConfigError::KeyringError(msg))
-                        if msg.contains("No entry found")
-                            || msg.contains("No matching entry found") =>
-                    {
-                        self.fallback_to_file_storage()
-                    }
-                    Err(e) => Err(e),
+                    Err(keyring::Error::NoEntry) => Ok(HashMap::new()),
+                    Err(error) => Err(ConfigError::from(error)),
                 }
             }
             SecretStorage::File { path } => self.read_secrets_from_file(path),
@@ -1108,7 +1151,7 @@ impl Config {
     fn secrets_mutation_lock_path(&self) -> Result<PathBuf, ConfigError> {
         let storage_path = match &self.secrets {
             #[cfg(feature = "system-keyring")]
-            SecretStorage::Keyring { .. } => Self::secrets_file_path(),
+            SecretStorage::Keyring { .. } => Paths::config_dir().join("keyring-secrets"),
             SecretStorage::File { path } => path.clone(),
         };
         Ok(secrets_lock_path(&private_file_target_path(&storage_path)?))
@@ -1116,20 +1159,7 @@ impl Config {
 
     fn lock_secrets_for_mutation(&self) -> Result<std::fs::File, ConfigError> {
         let lock_path = self.secrets_mutation_lock_path()?;
-        if let Some(parent) = lock_path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-        {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| ConfigError::DirectoryError(e.to_string()))?;
-        }
-
-        let lock_file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(lock_path)?;
+        let lock_file = open_private_lock_file(&lock_path)?;
         lock_file
             .lock_exclusive()
             .map_err(|e| ConfigError::LockError(e.to_string()))?;
@@ -1141,15 +1171,7 @@ impl Config {
             #[cfg(feature = "system-keyring")]
             SecretStorage::Keyring { service } => {
                 let json_value = serde_json::to_string(values)?;
-                match self.handle_keyring_operation(
-                    |entry| entry.set_password(&json_value),
-                    service,
-                    Some(values),
-                ) {
-                    Ok(_) => {}
-                    Err(ConfigError::FallbackToFileStorage) => {}
-                    Err(e) => return Err(e),
-                }
+                Self::get_keyring_entry(service)?.set_password(&json_value)?;
             }
             SecretStorage::File { path } => {
                 let yaml_value = serde_yaml::to_string(values)?;
@@ -1249,6 +1271,26 @@ impl Config {
         })
     }
 
+    pub(crate) fn replace_secret_values(
+        &self,
+        updates: &[(String, Value)],
+        deletes: &[String],
+    ) -> Result<(), ConfigError> {
+        if updates.is_empty() && deletes.is_empty() {
+            return Ok(());
+        }
+
+        self.mutate_secrets(|values| {
+            for key in deletes {
+                values.remove(key);
+            }
+            for (key, value) in updates {
+                values.insert(key.clone(), value.clone());
+            }
+            Ok(SecretMutation::Write(()))
+        })
+    }
+
     /// Delete a secret from the system keyring.
     ///
     /// This will remove the specified key from the JSON object in the system keyring.
@@ -1282,40 +1324,20 @@ impl Config {
 
     /// Read secrets from a YAML file
     fn read_secrets_from_file(&self, path: &Path) -> Result<HashMap<String, Value>, ConfigError> {
-        if path.exists() {
-            let file_content = std::fs::read_to_string(path)?;
-            let yaml_value: serde_yaml::Value = serde_yaml::from_str(&file_content)?;
-            let json_value: Value = serde_json::to_value(yaml_value)?;
-            match json_value {
-                Value::Object(map) => Ok(map.into_iter().collect()),
-                _ => Ok(HashMap::new()),
-            }
-        } else {
-            Ok(HashMap::new())
+        let file_content = match read_private_text_file(path, MAX_CONFIG_FILE_BYTES) {
+            Ok(content) => content,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(HashMap::new()),
+            Err(error) => return Err(error.into()),
+        };
+        let yaml_value: serde_yaml::Value = serde_yaml::from_str(&file_content)?;
+        let json_value: Value = serde_json::to_value(yaml_value)?;
+        match json_value {
+            Value::Object(map) => Ok(map.into_iter().collect()),
+            Value::Null => Ok(HashMap::new()),
+            _ => Err(ConfigError::DeserializeError(
+                "secrets file must contain a mapping".to_string(),
+            )),
         }
-    }
-
-    /// Get the path to the secrets storage file
-    #[cfg(feature = "system-keyring")]
-    fn secrets_file_path() -> PathBuf {
-        secrets_file_path_in(&Paths::config_dir())
-    }
-
-    /// Fall back to file storage when keyring is unavailable
-    #[cfg(feature = "system-keyring")]
-    fn fallback_to_file_storage(&self) -> Result<HashMap<String, Value>, ConfigError> {
-        let path = Self::secrets_file_path();
-        self.read_secrets_from_file(&path)
-    }
-
-    /// Write secrets to file storage (used for fallback)
-    #[cfg(feature = "system-keyring")]
-    fn write_secrets_to_file(&self, values: &HashMap<String, Value>) -> Result<(), ConfigError> {
-        std::fs::create_dir_all(Paths::config_dir())?;
-        let path = Self::secrets_file_path();
-        let yaml_value = serde_yaml::to_string(values)?;
-        write_secrets_file(&path, &yaml_value)?;
-        Ok(())
     }
 
     pub fn invalidate_secrets_cache(&self) {
@@ -1329,81 +1351,20 @@ impl Config {
         self.generation.load(Ordering::Relaxed)
     }
 
-    /// Check if an error string indicates a keyring availability issue that should trigger fallback
-    #[cfg(feature = "system-keyring")]
-    fn is_keyring_availability_error(&self, error_str: &str) -> bool {
-        let lower = error_str.to_lowercase();
-        lower.contains("keyring")
-            || lower.contains("dbus")
-            || lower.contains("org.freedesktop.secrets")
-            || lower.contains("platform secure storage")
-            || lower.contains("no secret service")
-    }
-
     /// Get a keyring entry for the specified service
     #[cfg(feature = "system-keyring")]
     fn get_keyring_entry(service: &str) -> Result<keyring::Entry, keyring::Error> {
         Entry::new(service, KEYRING_USERNAME)
     }
-
-    /// Handle keyring errors with automatic fallback to file storage
-    #[cfg(feature = "system-keyring")]
-    fn handle_keyring_fallback_error<T>(
-        &self,
-        keyring_err: &keyring::Error,
-        fallback_values: Option<&HashMap<String, Value>>,
-    ) -> Result<T, ConfigError> {
-        if self.is_keyring_availability_error(&keyring_err.to_string()) {
-            std::env::set_var("GOOSE_DISABLE_KEYRING", "1");
-            tracing::warn!("Keyring unavailable. Using file storage for secrets.");
-
-            if let Some(values) = fallback_values {
-                self.write_secrets_to_file(values)?;
-                Err(ConfigError::FallbackToFileStorage)
-            } else {
-                Err(ConfigError::FallbackToFileStorage)
-            }
-        } else {
-            Err(ConfigError::KeyringError(keyring_err.to_string()))
-        }
-    }
-
-    /// Handle keyring operation with automatic fallback to file storage
-    #[cfg(feature = "system-keyring")]
-    fn handle_keyring_operation<T>(
-        &self,
-        operation: impl FnOnce(keyring::Entry) -> Result<T, keyring::Error>,
-        service: &str,
-        fallback_values: Option<&HashMap<String, Value>>,
-    ) -> Result<T, ConfigError> {
-        // Try to get the keyring entry and perform the operation
-        let entry = match Self::get_keyring_entry(service) {
-            Ok(entry) => entry,
-            Err(keyring_err) => {
-                return self.handle_keyring_fallback_error(&keyring_err, fallback_values);
-            }
-        };
-
-        // Perform the operation
-        match operation(entry) {
-            Ok(result) => Ok(result),
-            Err(keyring_err) => self.handle_keyring_fallback_error(&keyring_err, fallback_values),
-        }
-    }
 }
 
-config_value!(CLAUDE_CODE_COMMAND, String, "claude");
-config_value!(GEMINI_CLI_COMMAND, String, "gemini");
 config_value!(CURSOR_AGENT_COMMAND, String, "cursor-agent");
-config_value!(CODEX_COMMAND, String, "codex");
-config_value!(CODEX_ENABLE_SKILLS, String, "true");
-config_value!(CODEX_SKIP_GIT_CHECK, String, "false");
 config_value!(CHATGPT_CODEX_REASONING_EFFORT, String, "medium");
 
 config_value!(GOOSE_SEARCH_PATHS, Vec<String>);
 config_value!(GOOSE_MODE, GooseMode);
 impl Config {
-    pub(crate) fn resolve_goose_mode(&self) -> Result<GooseMode, ConfigError> {
+    pub fn resolve_goose_mode(&self) -> Result<GooseMode, ConfigError> {
         match self.get_param_strict("GOOSE_MODE") {
             Ok(mode) => Ok(mode),
             Err(ConfigError::NotFound(_)) => Ok(GooseMode::Auto),
@@ -1411,28 +1372,29 @@ impl Config {
         }
     }
 }
-// GOOSE_PROVIDER and GOOSE_MODEL are handled by crate::config::providers
-// which checks the structured `providers:` block first and falls back to
-// the legacy flat keys. The accessors below delegate to that module.
+// Provider defaults are persisted only in `active_provider` and `providers`.
+// GOOSE_PROVIDER and GOOSE_MODEL remain process-scoped overrides.
 impl Config {
     pub fn get_goose_provider(&self) -> Result<String, ConfigError> {
-        crate::config::providers::get_active_provider(self)
-            .ok_or_else(|| ConfigError::NotFound("GOOSE_PROVIDER".to_string()))
+        crate::config::providers::get_active_provider(self).and_then(|provider| {
+            provider.ok_or_else(|| ConfigError::NotFound("active_provider".to_string()))
+        })
     }
     pub fn set_goose_provider(&self, v: impl Into<String>) -> Result<(), ConfigError> {
         let name = v.into();
-        let model = crate::config::providers::get_provider_entry(self, &name)
+        let model = crate::config::providers::get_provider_entry(self, &name)?
             .map(|e| e.model)
             .unwrap_or_default();
         crate::config::providers::set_active_provider(self, &name, &model)
     }
     pub fn get_goose_model(&self) -> Result<String, ConfigError> {
-        crate::config::providers::get_active_model(self)
-            .ok_or_else(|| ConfigError::NotFound("GOOSE_MODEL".to_string()))
+        crate::config::providers::get_active_model(self).and_then(|model| {
+            model.ok_or_else(|| ConfigError::NotFound("active provider model".to_string()))
+        })
     }
     pub fn set_goose_model(&self, v: impl Into<String>) -> Result<(), ConfigError> {
         let model = v.into();
-        if let Some(provider) = crate::config::providers::get_active_provider(self) {
+        if let Some(provider) = crate::config::providers::get_active_provider(self)? {
             crate::config::providers::set_active_provider(self, &provider, &model)?;
         }
         Ok(())
@@ -1441,11 +1403,25 @@ impl Config {
 config_value!(GOOSE_PROMPT_EDITOR, Option<String>);
 config_value!(GOOSE_PROMPT_EDITOR_ALWAYS, Option<bool>);
 config_value!(GOOSE_MAX_ACTIVE_AGENTS, usize);
-config_value!(GOOSE_DISABLE_SESSION_NAMING, bool);
+impl Config {
+    pub fn get_goose_disable_session_naming(&self) -> Result<bool, ConfigError> {
+        self.get_param_or("GOOSE_DISABLE_SESSION_NAMING", false)
+    }
+
+    pub fn set_goose_disable_session_naming(&self, v: impl Into<bool>) -> Result<(), ConfigError> {
+        self.set_param("GOOSE_DISABLE_SESSION_NAMING", v.into())
+    }
+}
 
 impl Config {
-    pub(crate) fn default_max_turns(&self) -> u32 {
-        self.get_param::<u32>("GOOSE_MAX_TURNS").unwrap_or(1000)
+    pub(crate) fn default_max_turns(&self) -> Result<u32, ConfigError> {
+        let max_turns = self.get_param_or("GOOSE_MAX_TURNS", 1000)?;
+        if max_turns == 0 {
+            return Err(ConfigError::DeserializeError(
+                "GOOSE_MAX_TURNS must be greater than 0".to_string(),
+            ));
+        }
+        Ok(max_turns)
     }
 
     pub fn get_goose_context_limit(&self) -> Result<Option<usize>, ConfigError> {
@@ -1478,59 +1454,27 @@ impl Config {
         }
     }
 
-    pub fn get_goose_thinking_effort(&self) -> Option<ThinkingEffort> {
-        self.get_param::<String>("GOOSE_THINKING_EFFORT")
-            .ok()
-            .and_then(|e| e.parse().ok())
-            .or_else(|| self.legacy_thinking_effort())
+    pub fn get_goose_thinking_effort(&self) -> Result<Option<ThinkingEffort>, ConfigError> {
+        let Some(value) = self.get_optional_param::<String>("GOOSE_THINKING_EFFORT")? else {
+            return Ok(None);
+        };
+        value.parse().map(Some).map_err(|_| {
+            ConfigError::DeserializeError(
+                "GOOSE_THINKING_EFFORT contains an unsupported value".to_string(),
+            )
+        })
     }
 
     pub fn set_goose_thinking_effort(&self, v: ThinkingEffort) -> Result<(), ConfigError> {
         self.set_param("GOOSE_THINKING_EFFORT", v)
     }
 
-    pub fn get_openai_store(&self) -> Option<bool> {
-        self.get_param::<bool>("OPENAI_STORE").ok()
+    pub fn get_openai_store(&self) -> Result<Option<bool>, ConfigError> {
+        self.get_optional_param("OPENAI_STORE")
     }
 
-    pub fn get_openai_daybreak(&self) -> bool {
-        self.get_param::<bool>("OPENAI_DAYBREAK").unwrap_or(false)
-    }
-
-    fn legacy_thinking_effort(&self) -> Option<ThinkingEffort> {
-        if let Ok(value) = self.get_param::<String>("CLAUDE_THINKING_TYPE") {
-            if let Some(effort) = match value.to_lowercase().as_str() {
-                "adaptive" | "enabled" => Some(ThinkingEffort::High),
-                "disabled" => Some(ThinkingEffort::Off),
-                _ => None,
-            } {
-                return Some(effort);
-            }
-        }
-
-        if let Ok(enabled) = self.get_param::<bool>("CLAUDE_THINKING_ENABLED") {
-            return Some(if enabled {
-                ThinkingEffort::High
-            } else {
-                ThinkingEffort::Off
-            });
-        }
-
-        if let Ok(value) = self.get_param::<String>("GEMINI3_THINKING_LEVEL") {
-            if let Some(effort) = Self::legacy_gemini3_thinking_effort(&value) {
-                return Some(effort);
-            }
-        }
-
-        None
-    }
-
-    fn legacy_gemini3_thinking_effort(value: &str) -> Option<ThinkingEffort> {
-        match value.to_lowercase().as_str() {
-            "low" => Some(ThinkingEffort::Low),
-            "high" => Some(ThinkingEffort::High),
-            _ => None,
-        }
+    pub fn get_openai_daybreak(&self) -> Result<bool, ConfigError> {
+        Ok(self.get_optional_param("OPENAI_DAYBREAK")?.unwrap_or(false))
     }
 }
 
@@ -1575,12 +1519,37 @@ pub fn load_init_config_from_workspace() -> Result<Mapping, ConfigError> {
     parse_yaml_content(&init_content)
 }
 
+impl Config {
+    fn get_secret_string(&self, key: &str) -> Result<String, ConfigError> {
+        if let Some(overrides) = self.runtime_overrides.get() {
+            let value = overrides
+                .secrets
+                .get(key)
+                .ok_or_else(|| ConfigError::NotFound(key.to_string()))?;
+            return Ok(serde_json::from_value(value.clone())?);
+        }
+        if !key.starts_with(PERSISTED_EXTENSION_SECRET_PREFIX) {
+            let env_key = key.to_uppercase();
+            match env::var(&env_key) {
+                Ok(value) => return Ok(value),
+                Err(env::VarError::NotPresent) => {}
+                Err(env::VarError::NotUnicode(_)) => {
+                    return Err(ConfigError::DeserializeError(format!(
+                        "{env_key} contains non-Unicode data"
+                    )));
+                }
+            }
+        }
+        self.get_secret::<String>(key)
+    }
+}
+
 impl crate::agents::extension_config::ExtensionConfigResolver for Config {
     fn get_secret(&self, key: &str) -> anyhow::Result<String> {
         if let Some(secret) = crate::agents::extension_config::client_secret(key) {
             return secret;
         }
-        Ok(self.get_secret::<String>(key)?)
+        Ok(self.get_secret_string(key)?)
     }
 }
 
@@ -1687,14 +1656,14 @@ mod tests {
     }
 
     #[test]
-    fn test_get_param_reads_quoted_numeric_yaml_as_u64() -> Result<(), ConfigError> {
+    fn test_get_param_rejects_quoted_numeric_yaml_as_u64() -> Result<(), ConfigError> {
         let _guard = env_lock::lock_env([("XXX_TIMEOUT", None::<&str>)]);
         let config = new_test_config();
 
         config.set_param("XXX_TIMEOUT", "300")?;
 
-        let value: u64 = config.get_param("XXX_TIMEOUT")?;
-        assert_eq!(value, 300);
+        let result: Result<u64, ConfigError> = config.get_param("XXX_TIMEOUT");
+        assert!(matches!(result, Err(ConfigError::DeserializeError(_))));
         Ok(())
     }
 
@@ -1769,6 +1738,21 @@ mod tests {
         let result: Result<String, ConfigError> = config.get_secret("key");
         assert!(matches!(result, Err(ConfigError::NotFound(_))));
 
+        Ok(())
+    }
+
+    #[test]
+    fn persisted_extension_secret_cannot_be_overridden_by_process_environment(
+    ) -> Result<(), ConfigError> {
+        const KEY: &str =
+            "GOOSE_MCP_SECRET_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let _guard = env_lock::lock_env([(KEY, Some("environment-secret"))]);
+        let config = new_test_config();
+        config.set_secret(KEY, &"stored-secret")?;
+
+        let value: String = config.get_secret(KEY)?;
+
+        assert_eq!(value, "stored-secret");
         Ok(())
     }
 
@@ -1880,7 +1864,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn test_secret_mutation_lock_uses_resolved_storage_target() -> Result<(), ConfigError> {
+    fn test_secret_mutation_lock_rejects_aliased_storage_target() -> Result<(), ConfigError> {
         use std::os::unix::fs::symlink;
 
         let directory = TempDir::new().unwrap();
@@ -1893,10 +1877,8 @@ mod tests {
         let direct = Config::new_with_file_secrets(&config_path, &secrets_path)?;
         let aliased = Config::new_with_file_secrets(&config_path, &secrets_alias)?;
 
-        assert_eq!(
-            direct.secrets_mutation_lock_path()?,
-            aliased.secrets_mutation_lock_path()?
-        );
+        assert!(direct.secrets_mutation_lock_path().is_ok());
+        assert!(aliased.secrets_mutation_lock_path().is_err());
 
         Ok(())
     }
@@ -1993,7 +1975,7 @@ mod tests {
         // Print the final values for debugging
         println!("Final values: {:?}", final_values);
 
-        // Check that our 3 keys are present (migrations may add additional keys like "extensions")
+        // Check that all concurrent writes are present.
         for i in 0..3 {
             let key = format!("key{}", i);
             let value = format!("value{}", i);
@@ -2015,7 +1997,7 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
-    fn test_write_follows_symlink() -> Result<(), ConfigError> {
+    fn test_write_rejects_symlink() -> Result<(), ConfigError> {
         use std::os::unix::fs as unix_fs;
 
         let dir = TempDir::new().unwrap();
@@ -2028,7 +2010,7 @@ mod tests {
         let secrets_file = NamedTempFile::new().unwrap();
         let config = Config::new_with_file_secrets(&symlink_path, secrets_file.path())?;
 
-        config.set_param("key1", "value1")?;
+        assert!(config.set_param("key1", "value1").is_err());
 
         let meta = std::fs::symlink_metadata(&symlink_path)?;
         assert!(
@@ -2036,11 +2018,8 @@ mod tests {
             "config path should remain a symlink"
         );
 
-        let content = std::fs::read_to_string(&symlink_path)?;
-        assert!(content.contains("key1: value1"));
-
         let content = std::fs::read_to_string(&target_path)?;
-        assert!(content.contains("key1: value1"));
+        assert_eq!(content, "{}\n");
 
         Ok(())
     }
@@ -2054,9 +2033,6 @@ mod tests {
         let target_path = dir.path().join("real_config.yaml");
         std::fs::write(&target_path, "{}\n")?;
 
-        // config.yaml -> link1.yaml -> real_config.yaml
-        // We only allow following one symlink hop. If there's another symlink, we should fail
-        // rather than overwrite the intermediate symlink.
         let config_symlink = dir.path().join("config.yaml");
         let link1 = dir.path().join("link1.yaml");
         unix_fs::symlink(&target_path, &link1)?;
@@ -2065,11 +2041,7 @@ mod tests {
         let secrets_file = NamedTempFile::new().unwrap();
         let config = Config::new_with_file_secrets(&config_symlink, secrets_file.path())?;
 
-        let err = config.set_param("key1", "value1").unwrap_err();
-        assert!(
-            err.to_string().contains("Too many symlink levels"),
-            "unexpected error: {err}"
-        );
+        assert!(config.set_param("key1", "value1").is_err());
 
         let meta = std::fs::symlink_metadata(&config_symlink)?;
         assert!(
@@ -2085,22 +2057,64 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
-    fn test_corrupt_config_skipped_on_read() -> Result<(), ConfigError> {
+    fn user_config_rejects_hard_link_and_oversized_sources() -> Result<(), ConfigError> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = TempDir::new().unwrap();
+        let source = directory.path().join("source.yaml");
+        let hard_link = directory.path().join("config-hard-link.yaml");
+        std::fs::write(&source, "active_provider: secret-sentinel\n")?;
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o600))?;
+        std::fs::hard_link(&source, &hard_link)?;
+        let secrets = directory.path().join("secrets.yaml");
+        write_private_file(&secrets, "{}\n")?;
+
+        let hard_link_config = Config::new_with_file_secrets(&hard_link, &secrets)?;
+        assert!(hard_link_config.load().is_err());
+
+        let oversized = directory.path().join("oversized.yaml");
+        std::fs::write(&oversized, vec![b'x'; MAX_CONFIG_FILE_BYTES + 1])?;
+        std::fs::set_permissions(&oversized, std::fs::Permissions::from_mode(0o600))?;
+        let oversized_config = Config::new_with_file_secrets(&oversized, &secrets)?;
+        assert!(oversized_config.load().is_err());
+
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn system_config_rejects_group_writable_source() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let file = NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), "active_provider: secret-sentinel\n").unwrap();
+        std::fs::set_permissions(file.path(), std::fs::Permissions::from_mode(0o620)).unwrap();
+
+        assert!(read_system_config_file(file.path()).is_err());
+    }
+
+    #[test]
+    fn corrupt_config_rejects_reads_and_writes_without_data_loss() -> Result<(), ConfigError> {
         let config_file = NamedTempFile::new().unwrap();
         let secrets_file = NamedTempFile::new().unwrap();
         let config = Config::new_with_file_secrets(config_file.path(), secrets_file.path())?;
 
         std::fs::write(config_file.path(), "invalid: yaml: content: [unclosed")?;
 
-        // Reads skip corrupt files gracefully
-        let values = config.all_values()?;
-        assert!(values.is_empty() || !values.contains_key("key1"));
-
-        // A write starts fresh (corrupt content is discarded)
-        config.set_param("recovery_key", "value")?;
-        let reloaded = config.all_values()?;
-        assert!(reloaded.contains_key("recovery_key"));
+        assert!(matches!(
+            config.all_values(),
+            Err(ConfigError::DeserializeError(_))
+        ));
+        assert!(matches!(
+            config.set_param("recovery_key", "value"),
+            Err(ConfigError::DeserializeError(_))
+        ));
+        assert_eq!(
+            std::fs::read_to_string(config_file.path())?,
+            "invalid: yaml: content: [unclosed"
+        );
 
         Ok(())
     }
@@ -2412,6 +2426,7 @@ mod tests {
             ("UNDECLARED_RUNTIME_SECRET", Some("environment-secret")),
         ]);
         let config = new_test_config();
+        config.set_param("persisted_param", "persisted").unwrap();
         config
             .install_runtime_overrides(
                 HashMap::from([(
@@ -2432,6 +2447,19 @@ mod tests {
         assert_eq!(
             config.get_secret::<String>("RUNTIME_SECRET").unwrap(),
             "memory-secret"
+        );
+        assert_eq!(
+            config.all_values().unwrap(),
+            HashMap::from([(
+                "runtime_param".to_string(),
+                Value::String("memory".to_string())
+            )])
+        );
+        assert_eq!(
+            config
+                .get_optional_persisted_param::<String>("persisted_param")
+                .unwrap(),
+            None
         );
         assert!(matches!(
             config.get_param::<String>("UNDECLARED_RUNTIME_PARAM"),
@@ -2478,6 +2506,38 @@ mod tests {
         let result = config.get_secrets("TEST_PRIMARY", &[]);
 
         assert!(matches!(result, Err(ConfigError::NotFound(_))));
+    }
+
+    #[test]
+    fn get_param_rejects_corrupt_configuration_layer() {
+        let config_file = NamedTempFile::new().unwrap();
+        let secrets_file = NamedTempFile::new().unwrap();
+        std::fs::write(config_file.path(), "invalid: yaml: content: [unclosed").unwrap();
+        let config =
+            Config::new_with_file_secrets(config_file.path(), secrets_file.path()).unwrap();
+
+        assert!(matches!(
+            config.get_param::<String>("PROVIDER_HOST"),
+            Err(ConfigError::DeserializeError(_))
+        ));
+        assert!(matches!(
+            config.get_optional_param::<String>("PROVIDER_HOST"),
+            Err(ConfigError::DeserializeError(_))
+        ));
+    }
+
+    #[test]
+    fn optional_secret_propagates_corrupt_storage() {
+        let config_file = NamedTempFile::new().unwrap();
+        let secrets_file = NamedTempFile::new().unwrap();
+        std::fs::write(secrets_file.path(), "not-json").unwrap();
+        let config =
+            Config::new_with_file_secrets(config_file.path(), secrets_file.path()).unwrap();
+
+        assert!(matches!(
+            config.get_optional_secret::<String>("PROVIDER_TOKEN"),
+            Err(ConfigError::DeserializeError(_))
+        ));
     }
 
     fn new_test_config() -> Config {
@@ -2604,7 +2664,8 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
-    fn test_existing_secrets_file_permissions_tightened_on_write() -> Result<(), ConfigError> {
+    fn test_existing_secrets_file_with_broad_permissions_rejected_and_new_file_is_0600(
+    ) -> Result<(), ConfigError> {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = TempDir::new().unwrap();
@@ -2614,11 +2675,18 @@ mod tests {
         std::fs::set_permissions(&secrets_path, std::fs::Permissions::from_mode(0o644))?;
 
         let config = Config::new_with_file_secrets(config_file.path(), &secrets_path)?;
-        config.set_secret("key", &"value")?;
+        let err = config.set_secret("key", &"value").unwrap_err();
+        assert!(
+            matches!(err, ConfigError::FileError(ref io) if io.kind() == std::io::ErrorKind::PermissionDenied),
+            "expected PermissionDenied for 0644 secrets file, got: {err:?}"
+        );
 
-        let value: String = config.get_secret("key")?;
+        let fresh_secrets_path = dir.path().join("fresh_secrets.yaml");
+        let fresh_config = Config::new_with_file_secrets(config_file.path(), &fresh_secrets_path)?;
+        fresh_config.set_secret("key", &"value")?;
+        let value: String = fresh_config.get_secret("key")?;
         assert_eq!(value, "value");
-        let mode = std::fs::metadata(&secrets_path)?.permissions().mode() & 0o777;
+        let mode = std::fs::metadata(&fresh_secrets_path)?.permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
 
         Ok(())
@@ -2773,12 +2841,12 @@ mod tests {
         // Base (system) config
         std::fs::write(
             base_file.path(),
-            "GOOSE_PROVIDER: openai\nGOOSE_MODEL: gpt-4\n",
+            "deployment_region: us-east-1\nrequest_timeout: 30\n",
         )
         .unwrap();
 
-        // User config overrides model
-        std::fs::write(user_file.path(), "GOOSE_MODEL: gpt-4o\n").unwrap();
+        // User config overrides one value.
+        std::fs::write(user_file.path(), "request_timeout: 60\n").unwrap();
 
         let config = Config::new_with_config_paths(
             vec![
@@ -2788,13 +2856,11 @@ mod tests {
             secrets_file.path(),
         )?;
 
-        // GOOSE_MODEL should be overridden by later config
-        let model: String = config.get_param("GOOSE_MODEL")?;
-        assert_eq!(model, "gpt-4o");
+        let timeout: u64 = config.get_param("request_timeout")?;
+        assert_eq!(timeout, 60);
 
-        // GOOSE_PROVIDER should still come from base
-        let provider: String = config.get_param("GOOSE_PROVIDER")?;
-        assert_eq!(provider, "openai");
+        let region: String = config.get_param("deployment_region")?;
+        assert_eq!(region, "us-east-1");
 
         Ok(())
     }
@@ -2893,6 +2959,7 @@ extensions:
 
     #[test]
     fn test_missing_config_path_is_skipped() -> Result<(), ConfigError> {
+        let missing_dir = TempDir::new().unwrap();
         let config_file = NamedTempFile::new().unwrap();
         let secrets_file = NamedTempFile::new().unwrap();
 
@@ -2900,7 +2967,7 @@ extensions:
 
         let config = Config::new_with_config_paths(
             vec![
-                PathBuf::from("/tmp/nonexistent_goose_config.yaml"),
+                missing_dir.path().join("nonexistent_goose_config.yaml"),
                 config_file.path().to_path_buf(),
             ],
             secrets_file.path(),
@@ -3040,12 +3107,15 @@ extensions:
     }
 
     #[test]
-    fn get_goose_context_limit_reads_quoted_yaml_value() {
+    fn get_goose_context_limit_rejects_quoted_yaml_value() {
         let _guard = env_lock::lock_env([("GOOSE_CONTEXT_LIMIT", None::<&str>)]);
         let config = new_test_config();
         config.set_param("GOOSE_CONTEXT_LIMIT", "200000").unwrap();
 
-        assert_eq!(config.get_goose_context_limit().unwrap(), Some(200_000));
+        assert!(matches!(
+            config.get_goose_context_limit().unwrap_err(),
+            ConfigError::DeserializeError(_)
+        ));
     }
 
     #[test]
@@ -3140,64 +3210,34 @@ extensions:
 
     #[test]
     fn get_goose_thinking_effort_reads_env() {
-        let _guard = env_lock::lock_env([
-            ("GOOSE_THINKING_EFFORT", Some("high")),
-            ("CLAUDE_THINKING_TYPE", None::<&str>),
-            ("CLAUDE_THINKING_ENABLED", None::<&str>),
-            ("GEMINI3_THINKING_LEVEL", None::<&str>),
-        ]);
+        let _guard = env_lock::lock_env([("GOOSE_THINKING_EFFORT", Some("high"))]);
         let config = new_test_config();
 
         assert_eq!(
-            config.get_goose_thinking_effort(),
+            config.get_goose_thinking_effort().unwrap(),
             Some(ThinkingEffort::High)
         );
     }
 
     #[test]
-    fn get_goose_thinking_effort_uses_legacy_claude_fallback() {
-        for value in ["enabled", "adaptive"] {
-            let _guard = env_lock::lock_env([
-                ("GOOSE_THINKING_EFFORT", None::<&str>),
-                ("CLAUDE_THINKING_TYPE", Some(value)),
-                ("CLAUDE_THINKING_ENABLED", None::<&str>),
-                ("GEMINI3_THINKING_LEVEL", None::<&str>),
-            ]);
-            let config = new_test_config();
-
-            assert_eq!(
-                config.get_goose_thinking_effort(),
-                Some(ThinkingEffort::High)
-            );
-        }
-    }
-
-    #[test]
-    fn get_goose_thinking_effort_uses_legacy_gemini3_fallback() {
-        let _guard = env_lock::lock_env([
-            ("GOOSE_THINKING_EFFORT", None::<&str>),
-            ("CLAUDE_THINKING_TYPE", None::<&str>),
-            ("CLAUDE_THINKING_ENABLED", None::<&str>),
-            ("GEMINI3_THINKING_LEVEL", Some("high")),
-        ]);
+    fn get_goose_thinking_effort_rejects_invalid_value() {
+        let _guard = env_lock::lock_env([("GOOSE_THINKING_EFFORT", None::<&str>)]);
         let config = new_test_config();
+        config
+            .set_param("GOOSE_THINKING_EFFORT", "unlimited")
+            .unwrap();
 
-        assert_eq!(
-            config.get_goose_thinking_effort(),
-            Some(ThinkingEffort::High)
-        );
+        assert!(config.get_goose_thinking_effort().is_err());
     }
 
     #[test]
-    fn legacy_gemini3_thinking_level_mapping() {
-        assert_eq!(
-            Config::legacy_gemini3_thinking_effort("low"),
-            Some(ThinkingEffort::Low)
-        );
-        assert_eq!(
-            Config::legacy_gemini3_thinking_effort("high"),
-            Some(ThinkingEffort::High)
-        );
-        assert_eq!(Config::legacy_gemini3_thinking_effort("auto"), None);
+    fn get_goose_disable_session_naming_defaults_false_under_runtime_boundary() {
+        let _guard = env_lock::lock_env([("GOOSE_DISABLE_SESSION_NAMING", None::<&str>)]);
+        let config = new_test_config();
+        config
+            .install_runtime_overrides(HashMap::new(), HashMap::new())
+            .unwrap();
+
+        assert!(!config.get_goose_disable_session_naming().unwrap());
     }
 }

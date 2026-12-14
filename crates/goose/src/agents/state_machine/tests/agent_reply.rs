@@ -1396,8 +1396,7 @@ async fn cancelling_the_parent_ends_a_waiting_subagent() -> Result<()> {
 fn openai_env_for(api: &DummyApi) -> env_lock::EnvGuard<'static> {
     env_lock::lock_env([
         ("OPENAI_API_KEY", Some("fake-openai-no-keyring".to_string())),
-        ("OPENAI_HOST", Some(api.uri())),
-        ("OPENAI_BASE_PATH", Some("chat/completions".to_string())),
+        ("OPENAI_BASE_URL", Some(api.chat_base_url())),
         ("OPENAI_CUSTOM_HEADERS", Some(String::new())),
     ])
 }

@@ -4,7 +4,7 @@ use anyhow::Result;
 use chrono::{DateTime, Utc};
 use rmcp::model::Role;
 use serde::Serialize;
-use sqlx::{AssertSqlSafe, Pool, Sqlite};
+use sqlx::{Pool, Postgres};
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, Serialize)]
@@ -48,7 +48,7 @@ type SessionMessageGroup = (
 );
 
 pub struct ChatHistorySearch<'a> {
-    pool: &'a Pool<Sqlite>,
+    pool: &'a Pool<Postgres>,
     query: &'a str,
     limit: usize,
     after_date: Option<DateTime<Utc>>,
@@ -59,7 +59,7 @@ pub struct ChatHistorySearch<'a> {
 
 impl<'a> ChatHistorySearch<'a> {
     pub fn new(
-        pool: &'a Pool<Sqlite>,
+        pool: &'a Pool<Postgres>,
         query: &'a str,
         limit: Option<usize>,
         after_date: Option<DateTime<Utc>>,
@@ -97,7 +97,8 @@ impl<'a> ChatHistorySearch<'a> {
 
     async fn fetch_rows(&self, keywords: &[String]) -> Result<Vec<SqlQueryRow>> {
         let sql = self.build_sql(keywords);
-        let mut query_builder = sqlx::query_as::<_, SqlQueryRow>(AssertSqlSafe(sql));
+        let mut query_builder =
+            sqlx::query_as::<_, SqlQueryRow>(crate::database::numbered_parameters(&sql));
 
         for keyword in keywords {
             query_builder = query_builder.bind(keyword);
@@ -135,7 +136,7 @@ impl<'a> ChatHistorySearch<'a> {
             r#"
             SELECT 
                 s.id as session_id,
-                s.description as session_description,
+                s.name as session_description,
                 s.working_dir as session_working_dir,
                 s.created_at as session_created_at,
                 m.role,
@@ -143,28 +144,20 @@ impl<'a> ChatHistorySearch<'a> {
                 m.timestamp
             FROM messages m
             INNER JOIN sessions s ON m.session_id = s.id
-            WHERE COALESCE(
-                CASE
-                    WHEN json_valid(m.metadata_json)
-                    THEN json_extract(m.metadata_json, '$.agentVisible')
-                END,
-                1
-            ) = 1
-            AND COALESCE(
-                CASE
-                    WHEN json_valid(m.metadata_json)
-                    THEN json_extract(m.metadata_json, '$.turnContext')
-                END,
-                0
-            ) = 0
+            WHERE COALESCE((m.metadata_json::jsonb ->> 'agentVisible')::boolean, true) = true
+            AND COALESCE((m.metadata_json::jsonb ->> 'turnContext')::boolean, false) = false
             AND EXISTS (
-                SELECT 1 FROM json_each(m.content_json) AS content
-                WHERE json_extract(content.value, '$.type') = 'text'
+                SELECT 1 FROM jsonb_array_elements(m.content_json::jsonb) AS content(value)
+                WHERE (content.value ->> 'type') = 'text'
                 AND (
-                    json_type(content.value, '$.annotations.audience') IS NULL
+                    COALESCE(jsonb_typeof(content.value #> '{annotations,audience}'), 'null') = 'null'
                     OR EXISTS (
                         SELECT 1
-                        FROM json_each(content.value, '$.annotations.audience') AS audience
+                        FROM jsonb_array_elements_text(
+                            CASE WHEN jsonb_typeof(content.value #> '{annotations,audience}') = 'array'
+                                THEN content.value #> '{annotations,audience}'
+                                ELSE '[]'::jsonb END
+                        ) AS audience(value)
                         WHERE audience.value = 'assistant'
                     )
                 )
@@ -176,7 +169,7 @@ impl<'a> ChatHistorySearch<'a> {
             if i > 0 {
                 sql.push_str(" OR ");
             }
-            sql.push_str("LOWER(json_extract(content.value, '$.text')) LIKE ?");
+            sql.push_str("lower(content.value ->> 'text') LIKE ?");
         }
 
         sql.push_str(
@@ -272,21 +265,9 @@ impl<'a> ChatHistorySearch<'a> {
         for session_id in session_messages.keys() {
             let count: i64 = sqlx::query_scalar(
                 r#"
-                SELECT COUNT(*) FROM messages m WHERE m.session_id = ?
-                AND COALESCE(
-                    CASE
-                        WHEN json_valid(m.metadata_json)
-                        THEN json_extract(m.metadata_json, '$.agentVisible')
-                    END,
-                    1
-                ) = 1
-                AND COALESCE(
-                    CASE
-                        WHEN json_valid(m.metadata_json)
-                        THEN json_extract(m.metadata_json, '$.turnContext')
-                    END,
-                    0
-                ) = 0
+                SELECT COUNT(*) FROM messages m WHERE m.session_id = $1
+                AND COALESCE((m.metadata_json::jsonb ->> 'agentVisible')::boolean, true) = true
+                AND COALESCE((m.metadata_json::jsonb ->> 'turnContext')::boolean, false) = false
                 "#,
             )
             .bind(session_id)
@@ -352,7 +333,6 @@ mod tests {
     use super::*;
     use crate::conversation::message::{Message, MessageContent, MessageMetadata};
     use rmcp::model::{Annotations, TextContent};
-    use sqlx::sqlite::SqlitePoolOptions;
 
     fn user_only_text(text: &str) -> MessageContent {
         MessageContent::Text(
@@ -361,11 +341,11 @@ mod tests {
         )
     }
 
-    async fn insert_message(pool: &Pool<Sqlite>, message: &Message, timestamp: DateTime<Utc>) {
+    async fn insert_message(pool: &Pool<Postgres>, message: &Message, timestamp: DateTime<Utc>) {
         sqlx::query(
             r#"
             INSERT INTO messages (session_id, role, content_json, timestamp, metadata_json)
-            VALUES ('session-1', ?, ?, ?, ?)
+            VALUES ('session-1', $1, $2, $3, $4)
             "#,
         )
         .bind(match message.role {
@@ -382,26 +362,25 @@ mod tests {
 
     #[tokio::test]
     async fn search_projects_audience_before_matching_and_limiting() {
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
+        let directory = tempfile::tempdir().unwrap();
+        let pool = crate::database::open(directory.path(), "recall-test", false)
             .await
             .unwrap();
-        sqlx::query(
+        sqlx::raw_sql(
             r#"
             CREATE TABLE sessions (
                 id TEXT PRIMARY KEY,
-                description TEXT NOT NULL,
+                name TEXT NOT NULL,
                 working_dir TEXT NOT NULL,
-                created_at TIMESTAMP NOT NULL,
+                created_at TIMESTAMPTZ NOT NULL,
                 session_type TEXT NOT NULL
             );
             CREATE TABLE messages (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
                 session_id TEXT NOT NULL,
                 role TEXT NOT NULL,
                 content_json TEXT NOT NULL,
-                timestamp TIMESTAMP NOT NULL,
+                timestamp TIMESTAMPTZ NOT NULL,
                 metadata_json TEXT
             );
             "#,
@@ -410,7 +389,7 @@ mod tests {
         .await
         .unwrap();
         sqlx::query(
-            "INSERT INTO sessions (id, description, working_dir, created_at, session_type) VALUES ('session-1', 'test', '/tmp', ?, 'user')",
+            "INSERT INTO sessions (id, name, working_dir, created_at, session_type) VALUES ('session-1', 'test', '/tmp', $1, 'user')",
         )
         .bind(Utc::now())
         .execute(&pool)

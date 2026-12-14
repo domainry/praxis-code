@@ -60,12 +60,10 @@ pub async fn from_env(
     tls_config: Option<crate::providers::api_client::TlsConfig>,
 ) -> Result<OllamaProvider> {
     let config = crate::config::Config::global();
-    let host: String = config
-        .get_param("OLLAMA_HOST")
-        .unwrap_or_else(|_| OLLAMA_HOST.to_string());
+    let host: String = config.get_param_or("OLLAMA_HOST", OLLAMA_HOST.to_string())?;
 
     let timeout: Duration =
-        Duration::from_secs(config.get_param("OLLAMA_TIMEOUT").unwrap_or(OLLAMA_TIMEOUT));
+        Duration::from_secs(config.get_param_or("OLLAMA_TIMEOUT", OLLAMA_TIMEOUT)?);
 
     let base = if host.starts_with("http://") || host.starts_with("https://") {
         host.clone()
@@ -103,6 +101,10 @@ pub fn from_custom_config(
     tls_config: Option<crate::providers::api_client::TlsConfig>,
 ) -> Result<OllamaProvider> {
     let auth_override = config.auth.clone();
+    let command_auth = auth_override
+        .as_ref()
+        .map(|auth_config| CommandAuthProvider::new(auth_config, "Authorization", "Bearer "))
+        .transpose()?;
     let request_builder = session_id_request_builder_with_header_override(
         config.session_id_header_override.as_deref(),
     )?;
@@ -111,10 +113,10 @@ pub fn from_custom_config(
             builder
                 .map_api_client(|api_client| {
                     let api_client = api_client.with_request_builder(request_builder);
-                    match auth_override {
-                        Some(auth_config) => api_client.with_auth(AuthMethod::Custom(Box::new(
-                            CommandAuthProvider::new(&auth_config, "Authorization", "Bearer "),
-                        ))),
+                    match command_auth {
+                        Some(command_auth) => {
+                            api_client.with_auth(AuthMethod::Custom(Box::new(command_auth)))
+                        }
                         None => api_client,
                     }
                 })
@@ -130,8 +132,8 @@ pub fn options_from_config() -> OllamaOptions {
         Ok(limit) if limit > 0 => Some(limit),
         Ok(_) => None,
         Err(crate::config::ConfigError::NotFound(_)) => None,
-        Err(e) => {
-            tracing::warn!("Invalid GOOSE_INPUT_LIMIT value: {}", e);
+        Err(_) => {
+            tracing::warn!("Invalid GOOSE_INPUT_LIMIT value");
             None
         }
     };

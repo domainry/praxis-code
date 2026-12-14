@@ -17,7 +17,6 @@ goose CLI follows consistent patterns for flag naming to make commands intuitive
 - **`--session-id`**: Used for session identifiers (e.g., `20251108_1`)
 - **`--schedule-id`**: Used for schedule job identifiers (e.g., `daily-report`)
 - **`-n, --name`**: Used for human-readable names
-- **`--path`**: Used for file paths (legacy support)
 - **`-o, --output`**: Used for output file paths
 - **`-r, --resume` or `-r, --regex`**: Context-dependent (resume for sessions, regex for filters)
 - **`-v, --verbose`**: Used for verbose output
@@ -193,18 +192,12 @@ After installing and reloading your shell, test completion by typing `goose ` an
 
 ### Session Management
 
-:::info Session Storage Migration
-Starting with version 1.10.0, goose uses a SQLite database (`sessions.db`) instead of individual `.jsonl` files.
-Your existing sessions are automatically imported to the database. Legacy `.jsonl` files remain on disk but are no longer managed by goose.
-:::
-
 #### session [options]
 Start or resume interactive chat sessions.
 
 **Basic Options:**
 - **`--session-id <session_id>`**: Specify a session by its ID (e.g., '20251108_1')
 - **`-n, --name <name>`**: Give the session a name
-- **`--path <path>`**: Legacy parameter for specifying session by file path
 - **`-r, --resume`**: Resume a previous session
 - **`--edit`**: Open the session's conversation in your editor (`$VISUAL` / `$EDITOR` / `vi`) as YAML. Edit, trim, or rewrite messages, then save and close to continue the session with the edited conversation. Must be used with `--resume`. Can be combined with `--fork` to create a new session from the edited result.
 - **`--fork`**: Create a new duplicate session with copied history. Must be used with `--resume`. Provide `--name` or `--session-id` to fork a specific session. Otherwise, forks the most recent session.
@@ -217,7 +210,7 @@ Start or resume interactive chat sessions.
 **Extension Options:**
 - **`--with-extension <command>`**: Add stdio extensions. Format: `[name:]ENV1=val1 command args...`. Without the optional `name:`, the extension is named after the command — which is the launcher, not the server, for anything started through one (`npx`, `python -m ...`, `uvx`). That name prefixes every tool the server exposes (`npx__search`), and extensions started by the same launcher would otherwise collide, so goose names colliding ones after their full command line instead. Give an explicit name to control it: `--with-extension "memory:npx -y @modelcontextprotocol/server-memory"` exposes `memory__search`.
 - **`--with-streamable-http-extension <url>`**: Add remote extensions over Streamable HTTP
-- **`--with-builtin <id>`**: Enable built-in extensions (e.g., 'developer', 'computercontroller')
+- **`--with-builtin <id>`**: Enable built-in extensions (e.g., 'developer', 'memory')
 
 **Usage:**
 ```bash
@@ -227,8 +220,6 @@ goose session -n my-project
 # Resume a previous session
 goose session --resume -n my-project
 goose session --resume --session-id 20251108_2
-goose session --resume --path ./session.json    # exported session
-goose session --resume --path ./session.jsonl   # legacy session storage
 
 # Fork a specific session by name
 goose session --resume --fork --name my-project
@@ -298,7 +289,6 @@ Remove one or more saved sessions.
 - **`--session-id <session_id>`**: Remove a specific session by its session ID
 - **`-n, --name <name>`**: Remove a specific session by its name
 - **`-r, --regex <pattern>`**: Remove sessions matching a regex pattern
-- **`--path <path>`**: Remove a specific session by its file path (legacy)
 
 **Usage:**
 ```bash
@@ -348,7 +338,6 @@ Export sessions in different formats for backup, sharing, migration, or document
 **Options:**
 - **`--session-id <session_id>`**: Export a specific session by ID
 - **`-n, --name <name>`**: Export a specific session by name
-- **`--path <path>`**: Export a specific session by file path (legacy)
 - **`-o, --output <file>`**: Save exported content to a file (default: stdout)
 - **`--format <format>`**: Output format: `markdown`, `json`, `yaml`. Default is `markdown`
 
@@ -372,8 +361,6 @@ goose session export -n my-session -o session.md
 goose session export --session-id 20251108_4 --format json
 goose session export -n my-session --format yaml
 
-# Export session by path (legacy)
-goose session export --path ./my-session.jsonl -o exported.md
 ```
 
 ---
@@ -384,7 +371,6 @@ Generate a comprehensive diagnostics JSON report for troubleshooting issues with
 **Options:**
 - **`--session-id <session_id>`**: Generate diagnostics for a specific session by ID
 - **`-n, --name <name>`**: Generate diagnostics for a specific session by name
-- **`--path <path>`**: Generate diagnostics for a specific session by file path (legacy)
 - **`-o, --output <file>`**: Save diagnostics report to a specific file path (default: `diagnostics_{session_id}.json`)
 
 **What's included:**
@@ -435,7 +421,6 @@ Execute commands from an instruction file or stdin. Check out the [full guide](/
 - **`-s, --interactive`**: Continue in interactive mode after processing initial input
 - **`-n, --name <name>`**: Name for this run session (e.g. `daily-tasks`)
 - **`-r, --resume`**: Resume from a previous run
-- **`--path <PATH>`**: Path for this run session (e.g. `./playground.jsonl`). Used for legacy file-based session storage.
 - **`--container <container_id>`**: Run extensions [inside a Docker container](/docs/tutorials/goose-in-docker#running-extensions-in-docker-containers).
 - **`--no-session`**: Run goose commands without creating or storing a session file
 
@@ -609,7 +594,7 @@ goose local-models delete user/repo:Q4_K_M
 Automate recipes by running them on a [schedule](/docs/guides/recipes/session-recipes.md#schedule-recipe).
 
 **Commands:**
-- `add <OPTIONS>`: Create a new scheduled job. Copies the current version of the recipe to `~/.local/share/goose/scheduled_recipes`
+- `add <OPTIONS>`: Create a new scheduled job. Copies the current version of the recipe to `~/.local/share/praxis-code/scheduled_recipes`
 - `list`: View all scheduled jobs
 - `remove`: Delete a scheduled job
 - `sessions`: List sessions created by a scheduled recipe

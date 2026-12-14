@@ -1,5 +1,4 @@
 use anyhow::{anyhow, Result};
-use std::fs;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone)]
@@ -29,6 +28,8 @@ pub fn read_recipe_file<P: AsRef<Path>>(recipe_path: P) -> Result<RecipeFile> {
     let content = crate::skills::read_source_file(&parent_dir, Path::new(file_name))
         .map_err(|e| anyhow!("Failed to read recipe file {}: {}", path.display(), e))?;
     let file_path = parent_dir.join(file_name);
+    crate::security::prompt_source::PromptSourcePolicy::inspect(Some(&file_path), &content)
+        .map_err(|_| anyhow!("Recipe file is not safe to place in model context"))?;
 
     Ok(RecipeFile {
         content,
@@ -65,9 +66,19 @@ fn convert_path_with_tilde_expansion(path: &Path) -> PathBuf {
 pub fn read_parameter_file_content<P: AsRef<Path>>(file_path: P) -> Result<String> {
     let raw_path = file_path.as_ref();
     let path = convert_path_with_tilde_expansion(raw_path);
-
-    let content = fs::read_to_string(&path)
-        .map_err(|e| anyhow!("Failed to read parameter file {}: {}", path.display(), e))?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .canonicalize()
+        .map_err(|_| anyhow!("Failed to resolve parameter file directory"))?;
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| anyhow!("Parameter file path has no file name"))?;
+    let content = crate::skills::read_source_file(&parent, Path::new(file_name))
+        .map_err(|_| anyhow!("Failed to read parameter file"))?;
+    crate::security::prompt_source::PromptSourcePolicy::inspect(Some(&path), &content)
+        .map_err(|_| anyhow!("Parameter file is not safe to place in model context"))?;
 
     Ok(content)
 }
@@ -93,12 +104,49 @@ mod tests {
 
     #[test]
     fn test_read_parameter_file_content_nonexistent_file() {
-        let result = read_parameter_file_content("/nonexistent/path/file.txt");
-        assert!(result.is_err());
-        assert!(result
+        let missing_dir_result = read_parameter_file_content("/nonexistent/path/file.txt");
+        assert!(missing_dir_result
+            .unwrap_err()
+            .to_string()
+            .contains("Failed to resolve parameter file directory"));
+
+        let temp_dir = TempDir::new().unwrap();
+        let missing_file_result = read_parameter_file_content(temp_dir.path().join("missing.txt"));
+        assert!(missing_file_result
             .unwrap_err()
             .to_string()
             .contains("Failed to read parameter file"));
+    }
+
+    #[test]
+    fn read_parameter_file_rejects_sensitive_path_and_credentials() {
+        let temp_dir = TempDir::new().unwrap();
+        let env_file = temp_dir.path().join(".env.production");
+        std::fs::write(&env_file, "API_TOKEN=production-token-value").unwrap();
+        let note_file = temp_dir.path().join("note.txt");
+        std::fs::write(
+            &note_file,
+            "OPENAI_API_KEY=sk-abcdefghijklmnopqrstuvwxyz012345",
+        )
+        .unwrap();
+
+        assert!(read_parameter_file_content(env_file).is_err());
+        assert!(read_parameter_file_content(note_file).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_parameter_file_rejects_links() {
+        let temp_dir = TempDir::new().unwrap();
+        let source = temp_dir.path().join("source.txt");
+        std::fs::write(&source, "sensitive file contents").unwrap();
+        let symbolic = temp_dir.path().join("symbolic.txt");
+        std::os::unix::fs::symlink(&source, &symbolic).unwrap();
+        let hard = temp_dir.path().join("hard.txt");
+        std::fs::hard_link(&source, &hard).unwrap();
+
+        assert!(read_parameter_file_content(symbolic).is_err());
+        assert!(read_parameter_file_content(hard).is_err());
     }
 
     #[cfg(unix)]

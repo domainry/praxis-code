@@ -764,20 +764,20 @@ const ADDITIONAL_USAGE_FIELDS: [&str; 1] = ["service_tier"];
 
 pub fn input_transformations(message_data: &Value) -> Option<Value> {
     let transformations = message_data.get(INPUT_TRANSFORMATIONS_FIELD)?.as_array()?;
-    let dropped: Vec<(&str, &str)> = transformations
+    let dropped_count = transformations
         .iter()
         .filter(|t| t.get("type").and_then(|v| v.as_str()) == Some("thinking_dropped"))
-        .map(|t| {
-            (
-                t.get("path").and_then(Value::as_str).unwrap_or(""),
-                t.get("reason").and_then(Value::as_str).unwrap_or(""),
-            )
-        })
-        .collect();
-    if !dropped.is_empty() {
-        tracing::warn!(?dropped, "API dropped thinking blocks from the request");
+        .count();
+    if dropped_count == 0 {
+        return None;
     }
-    Some(Value::Array(transformations.clone()))
+    tracing::warn!(
+        dropped_count,
+        "API dropped thinking blocks from the request"
+    );
+    Some(serde_json::json!({
+        "thinking_dropped_count": dropped_count,
+    }))
 }
 
 pub fn get_additional_data(data: &Value) -> Option<Map<String, Value>> {
@@ -1509,6 +1509,28 @@ mod tests {
     use crate::model::ModelConfig;
     use rmcp::object;
     use serde_json::json;
+
+    #[test]
+    fn input_transformations_expose_only_a_bounded_summary() {
+        let secret = "provider-transformation-secret-sentinel";
+        let message = json!({
+            INPUT_TRANSFORMATIONS_FIELD: [
+                {
+                    "type": "thinking_dropped",
+                    "path": format!("/messages/{secret}"),
+                    "reason": format!("authorization={secret}"),
+                },
+                {
+                    "type": "provider_owned_future_value",
+                    "payload": secret,
+                },
+            ],
+        });
+
+        let summary = input_transformations(&message).unwrap();
+        assert_eq!(summary, json!({ "thinking_dropped_count": 1 }));
+        assert!(!summary.to_string().contains(secret));
+    }
 
     /// Create a complete request payload for Anthropic's API
     fn create_request_with_default_options(

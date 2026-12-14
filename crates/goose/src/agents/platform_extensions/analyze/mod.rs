@@ -24,6 +24,9 @@ use std::path::{Path, PathBuf};
 use tokio_util::sync::CancellationToken;
 
 pub static EXTENSION_NAME: &str = "analyze";
+const MAX_ANALYZE_FILE_BYTES: usize = 1024 * 1024;
+const MAX_ANALYZE_FILES: usize = 4096;
+const MAX_ANALYZE_DEPTH: u32 = 32;
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct AnalyzeParams {
@@ -92,18 +95,35 @@ impl AnalyzeClient {
         serde_json::from_value(value).map_err(|e| format!("Failed to parse arguments: {e}"))
     }
 
-    fn resolve_path(path: &str, working_dir: Option<&Path>) -> PathBuf {
-        let p = PathBuf::from(path);
-        if p.is_absolute() {
-            p
-        } else if let Some(cwd) = working_dir {
-            cwd.join(p)
-        } else {
-            p
+    fn resolve_workspace_path(
+        path: &str,
+        working_dir: Option<&Path>,
+    ) -> Result<(PathBuf, PathBuf), String> {
+        let working_dir =
+            working_dir.ok_or_else(|| "working_dir is required for analyze".to_string())?;
+        if Path::new(path).is_absolute() {
+            return Err("Absolute paths are not allowed for analyze".to_string());
         }
+        let base = working_dir
+            .canonicalize()
+            .map_err(|_| "Working directory is unavailable".to_string())?;
+        let joined = base.join(path);
+        if std::fs::symlink_metadata(&joined)
+            .map(|metadata| metadata.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            return Err("Symbolic-link paths cannot be analyzed".to_string());
+        }
+        let resolved = joined
+            .canonicalize()
+            .map_err(|_| "Analyze path was not found".to_string())?;
+        if !resolved.starts_with(&base) {
+            return Err("Analyze path escapes the working directory".to_string());
+        }
+        Ok((base, resolved))
     }
 
-    fn analyze(&self, params: AnalyzeParams, path: PathBuf) -> CallToolResult {
+    fn analyze(&self, params: AnalyzeParams, base: &Path, path: PathBuf) -> CallToolResult {
         if !path.exists() {
             return CallToolResult::error(vec![ContentBlock::text(format!(
                 "Error: path not found: {}",
@@ -113,6 +133,7 @@ impl AnalyzeClient {
 
         if let Some(ref focus) = params.focus {
             self.focused_mode(
+                base,
                 &path,
                 focus,
                 params.follow_depth,
@@ -120,46 +141,73 @@ impl AnalyzeClient {
                 params.force,
             )
         } else if path.is_file() {
-            self.semantic_mode(&path, params.force)
+            self.semantic_mode(base, &path, params.force)
         } else {
-            self.structure_mode(&path, params.max_depth, params.force)
+            self.structure_mode(base, &path, params.max_depth, params.force)
         }
     }
 
     pub fn analyze_file(path: &Path) -> Option<FileAnalysis> {
-        let source = std::fs::read_to_string(path).ok()?;
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        let file_name = path.file_name()?;
+        let source = crate::skills::read_source_file_with_limit(
+            parent,
+            Path::new(file_name),
+            MAX_ANALYZE_FILE_BYTES,
+        )
+        .ok()?;
         let parser = Parser::new();
         parser.analyze_file(path, &source)
     }
 
+    fn analyze_file_confined(base: &Path, path: &Path) -> Option<FileAnalysis> {
+        let relative = path.strip_prefix(base).ok()?;
+        let source =
+            crate::skills::read_source_file_with_limit(base, relative, MAX_ANALYZE_FILE_BYTES)
+                .ok()?;
+        crate::security::prompt_source::PromptSourcePolicy::inspect(Some(relative), &source)
+            .ok()?;
+        Parser::new().analyze_file(path, &source)
+    }
+
     pub fn collect_files(dir: &Path, max_depth: u32) -> Vec<PathBuf> {
         let mut builder = WalkBuilder::new(dir);
-        if max_depth > 0 {
-            builder.max_depth(Some(max_depth as usize));
-        }
+        let max_depth = if max_depth == 0 {
+            MAX_ANALYZE_DEPTH
+        } else {
+            max_depth.min(MAX_ANALYZE_DEPTH)
+        };
+        builder.max_depth(Some(max_depth as usize));
         builder
             .build()
             .filter_map(|e| e.ok())
             .filter(|e| e.file_type().is_some_and(|ft| ft.is_file()))
             .map(|e| e.into_path())
+            .take(MAX_ANALYZE_FILES)
             .collect()
     }
 
-    fn structure_mode(&self, dir: &Path, max_depth: u32, force: bool) -> CallToolResult {
+    fn structure_mode(
+        &self,
+        base: &Path,
+        dir: &Path,
+        max_depth: u32,
+        force: bool,
+    ) -> CallToolResult {
         let files = Self::collect_files(dir, max_depth);
         let total_files = files.len();
 
         let analyses: Vec<FileAnalysis> = files
             .par_iter()
-            .filter_map(|f| Self::analyze_file(f))
+            .filter_map(|f| Self::analyze_file_confined(base, f))
             .collect();
 
         let output = format::format_structure(&analyses, dir, max_depth, total_files);
         Self::finish(output, force)
     }
 
-    fn semantic_mode(&self, path: &Path, force: bool) -> CallToolResult {
-        match Self::analyze_file(path) {
+    fn semantic_mode(&self, base: &Path, path: &Path, force: bool) -> CallToolResult {
+        match Self::analyze_file_confined(base, path) {
             Some(analysis) => {
                 let root = path.parent().unwrap_or(path);
                 let output = format::format_semantic(&analysis, root);
@@ -174,6 +222,7 @@ impl AnalyzeClient {
 
     fn focused_mode(
         &self,
+        base: &Path,
         path: &Path,
         symbol: &str,
         follow_depth: u32,
@@ -188,7 +237,7 @@ impl AnalyzeClient {
 
         let analyses: Vec<FileAnalysis> = files
             .par_iter()
-            .filter_map(|f| Self::analyze_file(f))
+            .filter_map(|f| Self::analyze_file_confined(base, f))
             .collect();
 
         let root = if path.is_file() {
@@ -238,10 +287,12 @@ impl PlatformExtension for AnalyzeClient {
         let working_dir = ctx.working_dir.as_deref();
         match name {
             "analyze" => match Self::parse_args::<AnalyzeParams>(arguments) {
-                Ok(params) => {
-                    let path = Self::resolve_path(&params.path, working_dir);
-                    Ok(self.analyze(params, path))
-                }
+                Ok(params) => match Self::resolve_workspace_path(&params.path, working_dir) {
+                    Ok((base, path)) => Ok(self.analyze(params, &base, path)),
+                    Err(error) => Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                        "Error: {error}"
+                    ))])),
+                },
                 Err(error) => Ok(CallToolResult::error(vec![ContentBlock::text(format!(
                     "Error: {error}"
                 ))])),
@@ -304,6 +355,7 @@ mod tests {
                 follow_depth: 2,
                 force: false,
             },
+            tmp.path(),
             tmp.path().to_path_buf(),
         );
         let out = text(&result);
@@ -350,6 +402,7 @@ fn helper() { validate(0); }
                 follow_depth: 2,
                 force: false,
             },
+            tmp.path(),
             file.clone(),
         );
         let out = text(&result);
@@ -384,6 +437,7 @@ fn helper() { validate(0); }
                 follow_depth: 2,
                 force: false,
             },
+            tmp.path(),
             tmp.path().to_path_buf(),
         );
         let out = text(&result);
@@ -407,6 +461,7 @@ fn helper() { validate(0); }
                 follow_depth: 2,
                 force: false,
             },
+            Path::new("/"),
             PathBuf::from("/no/such/path"),
         );
         assert_eq!(result.is_error, Some(true));
@@ -422,6 +477,7 @@ fn helper() { validate(0); }
                 follow_depth: 2,
                 force: false,
             },
+            tmp.path(),
             tmp.path().to_path_buf(),
         );
         assert!(text(&result).contains("0 files"));
@@ -430,5 +486,21 @@ fn helper() { validate(0); }
         let big = "x".repeat(60_000);
         assert!(format::check_size(&big, false).is_err());
         assert!(format::check_size(&big, true).is_ok());
+    }
+
+    #[test]
+    fn workspace_resolution_rejects_absolute_and_symbolic_link_paths() {
+        let workspace = tempdir().unwrap();
+        assert!(
+            AnalyzeClient::resolve_workspace_path("/etc/passwd", Some(workspace.path())).is_err()
+        );
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("/etc/passwd", workspace.path().join("outside")).unwrap();
+            assert!(
+                AnalyzeClient::resolve_workspace_path("outside", Some(workspace.path())).is_err()
+            );
+        }
     }
 }

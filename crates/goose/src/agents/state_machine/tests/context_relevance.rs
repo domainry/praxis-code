@@ -508,8 +508,8 @@ async fn failed_or_invalid_decisions_never_propose_omission() -> Result<()> {
     let note = &turns(&pipeline.run(["current goal"]).await?)[0];
     assert_eq!(note["status"], "provider_error");
     let error = note["error"].as_str().unwrap();
-    assert!(error.contains("synthetic failure"));
-    assert_eq!(error.chars().count(), 500);
+    assert_eq!(error, "The model provider rejected the request.");
+    assert!(!error.contains("synthetic failure"));
     assert!(note.get("observations").is_none());
 
     for probability in [f64::NAN, -0.1, 1.1] {
@@ -523,7 +523,7 @@ async fn failed_or_invalid_decisions_never_propose_omission() -> Result<()> {
     Ok(())
 }
 
-/// Runs the operation directly because a paused clock stalls the SQLite pool
+/// Runs the operation directly because a paused clock stalls the PostgreSQL pool
 /// that the pipeline depends on.
 #[tokio::test(start_paused = true)]
 async fn a_decision_that_never_answers_times_out() {
@@ -908,10 +908,10 @@ async fn opt_in_reports_setup_failures_and_skips_context_owning_providers() -> R
         dir.path().join("config.yaml"),
         dir.path().join("secrets.yaml"),
     )?;
-    assert!(context_relevance_provider(&config, compacting.provider()).is_none());
+    assert!(context_relevance_provider(&config, compacting.provider())?.is_none());
 
     config.set_param("GOOSE_CONTEXT_RELEVANCE_SHADOW", true)?;
-    let unavailable = context_relevance_provider(&config, compacting.provider()).unwrap();
+    let unavailable = context_relevance_provider(&config, compacting.provider())?.unwrap();
     let request = ContextRelevanceOperation::request(
         &Conversation::new_unvalidated([Message::user().with_text("goal")]),
         0,
@@ -919,10 +919,12 @@ async fn opt_in_reports_setup_failures_and_skips_context_owning_providers() -> R
         false,
     );
     let error = unavailable.create_decision(&request).await.unwrap_err();
-    assert!(error.to_string().contains("TYPESAFE_API_KEY"));
+    assert!(error
+        .to_string()
+        .contains("Context relevance provider is unavailable"));
 
     config.set_secret("TYPESAFE_API_KEY", &"test-key")?;
-    assert!(context_relevance_provider(&config, compacting.provider()).is_some());
-    assert!(context_relevance_provider(&config, context_owning.provider()).is_none());
+    assert!(context_relevance_provider(&config, compacting.provider())?.is_some());
+    assert!(context_relevance_provider(&config, context_owning.provider())?.is_none());
     Ok(())
 }

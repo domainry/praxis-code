@@ -24,8 +24,8 @@ Project agents are available when goose is working in that project:
 <project>/.agents/agents/
 ```
 
-:::note Compatibility paths
-goose also discovers agents from `.goose/agents/`, `.claude/agents/`, `~/.goose/agents/`, `~/.claude/agents/`, goose's platform-specific config agents directory, and project-local `.agents/agents/`. New shared agents should use `.agents/agents/` for project agents or `~/.agents/agents/` for global agents.
+:::note External agent sources
+Praxis Code also discovers Claude-compatible agents from `.claude/agents/` and `~/.claude/agents/`, plus its platform-specific config `agents` directory. Native shared agents use `.agents/agents/` for project agents or `~/.agents/agents/` for global agents.
 :::
 
 Create the directory if it does not already exist, then add a Markdown file for your agent:

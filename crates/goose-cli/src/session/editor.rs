@@ -2,6 +2,7 @@ use anyhow::{Context, Result};
 use goose::config::Config;
 use goose::conversation::message::Message;
 use goose::conversation::Conversation;
+use goose::subprocess::SubprocessExt;
 use std::fs;
 use std::io::Read;
 use std::io::Write;
@@ -148,6 +149,7 @@ fn launch_editor(editor_cmd: &str, file_path: &Path) -> Result<()> {
     }
 
     let mut cmd = Command::new(&parts[0]);
+    cmd.scrub_inherited_sensitive_environment();
     if let Ok(cwd) = std::env::current_dir() {
         cmd.current_dir(cwd);
     }

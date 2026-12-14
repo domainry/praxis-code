@@ -31,21 +31,19 @@ fn respond_to_unhandled_calls<'a>(
     for request in calls {
         match &request.tool_call {
             Ok(tool_call) => {
-                tracing::error!(tool_call_id = %request.id, tool_name = %tool_call.name, "tool call was not handled by any operation");
+                tracing::error!("Tool call was not handled by any operation");
                 add_error_response(
                     &mut tool_responses,
                     request,
                     &format!("Tool '{}' is not available.", tool_call.name),
                 );
             }
-            Err(error) => {
-                tracing::error!(tool_call_id = %request.id, %error, "tool call was not handled by any operation");
+            Err(_) => {
+                tracing::error!("Malformed tool call was not handled by any operation");
                 add_error_response(
                     &mut tool_responses,
                     request,
-                    &format!(
-                        "The tool call could not be parsed: {error}. Correct the arguments and try again."
-                    ),
+                    "The tool call could not be parsed. Correct the arguments and try again.",
                 );
             }
         }

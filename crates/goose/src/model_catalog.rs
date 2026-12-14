@@ -14,13 +14,13 @@ fn cache_dir() -> PathBuf {
 
 pub fn initialize() {
     let cache_dir = cache_dir();
-    if let Err(error) = load_cached_catalog(&cache_dir) {
-        tracing::warn!(%error, "ignoring invalid cached model catalog");
+    if load_cached_catalog(&cache_dir).is_err() {
+        tracing::warn!("Ignoring invalid cached model catalog");
     }
 
     let download = tokio::spawn(async move {
-        if let Err(error) = refresh(cache_dir).await {
-            tracing::warn!(%error, "failed to refresh remote model catalog");
+        if refresh(cache_dir).await.is_err() {
+            tracing::warn!("Failed to refresh remote model catalog");
         }
     });
     let _ = DOWNLOAD.set(download.map(|_| ()).boxed().shared());

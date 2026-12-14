@@ -17,7 +17,7 @@ use crate::errors::ProviderError;
 use crate::formats::openai::{extract_reasoning_effort, is_openai_responses_model};
 use crate::model::ModelConfig;
 use crate::openai::{OpenAiProvider, OpenAiProviderBuilder};
-use crate::openai_compatible::{handle_response_openai_compat, OpenAiCompatibleProvider};
+use crate::openai_compatible::{handle_response, OpenAiCompatibleProvider};
 
 pub const AZURE_FOUNDRY_PROVIDER_NAME: &str = "azure_foundry";
 pub const AZURE_FOUNDRY_DEFAULT_MODEL: &str = "Phi-4";
@@ -298,7 +298,7 @@ impl AzureFoundryProvider {
                 .response_get(&path)
                 .await
                 .map_err(|error| ProviderError::NetworkError(error.to_string()))?;
-            let json = handle_response_openai_compat(response).await?;
+            let json = handle_response(response).await?;
             if let Some(items) = json.get("value").and_then(|value| value.as_array()) {
                 for item in items {
                     let Some(name) = item.get("name").and_then(|value| value.as_str()) else {

@@ -25,10 +25,8 @@ impl AcpConnection {
                     .get_session(session_id, false)
                     .await
                     .map_err(|_| {
-                        agent_client_protocol::Error::resource_not_found(Some(
-                            session_id.to_string(),
-                        ))
-                        .data(format!("Session not found: {}", session_id))
+                        agent_client_protocol::Error::resource_not_found(None)
+                            .data("Session was not found")
                     })?
                     .working_dir,
             )
@@ -40,7 +38,7 @@ impl AcpConnection {
             available_commands:
                 crate::acp::response_builder::available_commands_for_optional_working_dir(
                     cwd.as_deref(),
-                ),
+                )?,
         })
     }
 }

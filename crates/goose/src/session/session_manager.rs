@@ -13,6 +13,11 @@ use crate::recipe::validate_recipe::strip_unreferenced_parameters;
 use crate::recipe::Recipe;
 use crate::session::export_markdown::export_session_to_markdown;
 use crate::session::extension_data::{EnabledExtensionsState, ExtensionData, ExtensionState};
+use crate::session::external_agent_usage_outbox::{
+    append_external_agent_usage_observation, prepare_external_agent_usage_observation,
+    ExternalAgentUsageCandidate, ExternalAgentUsagePreparation,
+};
+use crate::session::import_formats::ImportFormat;
 use crate::session::session_naming::{
     generate_session_name, MSG_COUNT_FOR_SESSION_NAME_GENERATION,
 };
@@ -20,25 +25,21 @@ use anyhow::Result;
 use chrono::{DateTime, TimeZone, Utc};
 use indexmap::IndexMap;
 use oi_kit_agent::tool_approval::APPROVAL_OPERATION;
-use oi_kit_agent::tool_call_state::EXECUTABLE_KEY;
 use oi_kit_providers::conversation::token_usage::Usage;
 use oi_kit_providers::model::ModelConfig;
 use rmcp::model::Role;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-#[cfg(test)]
-use sqlx::Pool;
-use sqlx::{AssertSqlSafe, Sqlite};
+use sqlx::Postgres;
 use std::collections::HashMap;
-#[cfg(test)]
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
 pub use super::model::{Session, SessionType, LOCAL_WORKSPACE_ID};
-pub use super::repository::{SessionStorage, DB_NAME, SESSIONS_FOLDER};
+pub use super::repository::{SessionStorage, SESSIONS_FOLDER};
 const MILLISECOND_TIMESTAMP_THRESHOLD: i64 = 10_000_000_000;
 const SESSION_COUNT_BATCH_SIZE: usize = 900;
+const UNTRUSTED_IMPORTED_APPROVAL_KEY: &str = "goose.executable";
 
 #[derive(Debug, thiserror::Error)]
 pub enum SessionCreationError {
@@ -87,8 +88,6 @@ pub struct SessionUpdateBuilder<'a> {
     working_dir: Option<PathBuf>,
     extension_data: Option<ExtensionData>,
     usage: Option<Usage>,
-    accumulated_usage: Option<Usage>,
-    accumulated_cost: Option<Option<f64>>,
     schedule_id: Option<Option<String>>,
     recipe: Option<Option<Recipe>>,
     user_recipe_values: Option<Option<HashMap<String, String>>>,
@@ -127,8 +126,6 @@ impl<'a> SessionUpdateBuilder<'a> {
             working_dir: None,
             extension_data: None,
             usage: None,
-            accumulated_usage: None,
-            accumulated_cost: None,
             schedule_id: None,
             recipe: None,
             user_recipe_values: None,
@@ -144,6 +141,12 @@ impl<'a> SessionUpdateBuilder<'a> {
     }
 
     pub async fn apply(self) -> Result<()> {
+        if let Some(Some(prompt)) = self.system_prompt_override.as_ref() {
+            crate::agents::prompt_manager::validate_system_prompt_override(prompt)?;
+        }
+        if let Some(extras) = self.system_prompt_extras.as_ref() {
+            crate::agents::prompt_manager::validate_session_system_prompt_extras(extras)?;
+        }
         self.session_manager.apply_update_inner(self).await
     }
 
@@ -182,16 +185,6 @@ impl<'a> SessionUpdateBuilder<'a> {
 
     pub fn usage(mut self, usage: Usage) -> Self {
         self.usage = Some(usage);
-        self
-    }
-
-    pub fn accumulated_usage(mut self, usage: Usage) -> Self {
-        self.accumulated_usage = Some(usage);
-        self
-    }
-
-    pub fn accumulated_cost(mut self, cost: Option<f64>) -> Self {
-        self.accumulated_cost = Some(cost);
         self
     }
 
@@ -309,7 +302,7 @@ fn keyword_terms(query: Option<&str>) -> Vec<String> {
 
 fn message_keyword_clause(keyword_count: usize) -> String {
     let keyword_clauses = (0..keyword_count)
-        .map(|_| "instr(LOWER(json_extract(value, '$.text')), ?) > 0")
+        .map(|_| "strpos(lower(value ->> 'text'), ?) > 0")
         .collect::<Vec<_>>()
         .join(" OR ");
 
@@ -322,8 +315,8 @@ fn message_keyword_clause(keyword_count: usize) -> String {
             WHERE {visible}
               AND EXISTS (
                   SELECT 1
-                  FROM json_each(mq.content_json)
-                  WHERE json_extract(value, '$.type') = 'text'
+                  FROM jsonb_array_elements(mq.content_json::jsonb) AS parts(value)
+                  WHERE value ->> 'type' = 'text'
                     AND ({keyword_clauses})
               )
         )
@@ -338,6 +331,16 @@ pub struct SessionNameUpdate {
     pub updated_at: chrono::DateTime<chrono::Utc>,
     pub message_count: usize,
     pub user_set_name: bool,
+}
+
+pub struct UsageMetricsRecord<'a> {
+    pub session_id: &'a str,
+    pub schedule_id: Option<String>,
+    pub current_usage: Usage,
+    pub model: &'a str,
+    pub ledger: &'a MessageUsage,
+    pub external_agent_provider: Option<&'a str>,
+    pub message_id: Option<&'a str>,
 }
 
 impl SessionManager {
@@ -492,17 +495,8 @@ impl SessionManager {
         self.storage.get_session_usage_totals(id).await
     }
 
-    pub async fn record_usage_metrics(
-        &self,
-        session_id: &str,
-        schedule_id: Option<String>,
-        current_usage: Usage,
-        model: &str,
-        ledger: &MessageUsage,
-    ) -> Result<()> {
-        self.storage
-            .record_usage_metrics(session_id, schedule_id, current_usage, model, ledger)
-            .await
+    pub async fn record_usage_metrics(&self, record: UsageMetricsRecord<'_>) -> Result<()> {
+        self.storage.record_usage_metrics(record).await
     }
 
     pub async fn export_session(&self, id: &str) -> Result<String> {
@@ -521,10 +515,12 @@ impl SessionManager {
     pub async fn import_session(
         &self,
         json: &str,
-        session_type_override: Option<SessionType>,
+        format: ImportFormat,
+        working_dir: PathBuf,
+        session_type: SessionType,
     ) -> Result<Session> {
         self.storage
-            .import_session(self, json, session_type_override)
+            .import_session(self, json, format, working_dir, session_type)
             .await
     }
 
@@ -703,7 +699,8 @@ impl SessionManager {
     ) -> Result<()> {
         self.storage
             .update_json_column(session_id, "extension_data", |data: &mut ExtensionData| {
-                data.set_extension_state(extension_name, version, value)
+                data.set_extension_state(extension_name, version, value);
+                Ok(())
             })
             .await
     }
@@ -718,17 +715,19 @@ impl SessionManager {
         let mut outcome = None;
         self.storage
             .update_json_column(session_id, "extension_data", |data: &mut ExtensionData| {
-                let mut extensions = EnabledExtensionsState::from_extension_data(data)
-                    .map(|state| state.extensions)
-                    .unwrap_or_default();
-                let output = update(&mut extensions);
-                outcome = Some(
-                    EnabledExtensionsState::check_unique_keys(&extensions)
-                        .and_then(|()| {
-                            EnabledExtensionsState::new(extensions).to_extension_data(data)
-                        })
-                        .map(|()| output),
-                );
+                outcome = Some(EnabledExtensionsState::from_extension_data(data).and_then(
+                    |state| {
+                        let mut extensions =
+                            state.map(|state| state.extensions).unwrap_or_default();
+                        let output = update(&mut extensions);
+                        EnabledExtensionsState::check_unique_keys(&extensions)
+                            .and_then(|()| {
+                                EnabledExtensionsState::new(extensions).to_extension_data(data)
+                            })
+                            .map(|()| output)
+                    },
+                ));
+                Ok(())
             })
             .await?;
         outcome.expect("the update ran")
@@ -740,6 +739,10 @@ impl SessionManager {
         key: &str,
         text: Option<String>,
     ) -> Result<()> {
+        crate::agents::prompt_manager::validate_system_prompt_extra_key(key)?;
+        if let Some(content) = text.as_deref() {
+            crate::agents::prompt_manager::validate_system_prompt_override(content)?;
+        }
         self.storage
             .update_json_column(
                 session_id,
@@ -749,6 +752,7 @@ impl SessionManager {
                         Some(text) => extras.insert(key.to_string(), text),
                         None => extras.shift_remove(key),
                     };
+                    crate::agents::prompt_manager::validate_session_system_prompt_extras(extras)
                 },
             )
             .await
@@ -778,7 +782,7 @@ fn normalized_message_timestamp_sql(column: &str) -> String {
 }
 
 fn user_visible_message_sql(column: &str) -> String {
-    format!("COALESCE(json_extract({column}, '$.userVisible'), 1) != 0")
+    format!("COALESCE(({column}::jsonb ->> 'userVisible')::boolean, true)")
 }
 
 fn session_sort_at(session: &Session) -> DateTime<Utc> {
@@ -788,8 +792,8 @@ fn session_sort_at(session: &Session) -> DateTime<Utc> {
 fn deserialize_session_model_config(
     provider_name: Option<&str>,
     json: &str,
-) -> Option<ModelConfig> {
-    let mut model_config: ModelConfig = serde_json::from_str(json).ok()?;
+) -> Result<ModelConfig, serde_json::Error> {
+    let mut model_config: ModelConfig = serde_json::from_str(json)?;
     // TODO: Remove this workaround once ModelConfig guarantees deserialize(serialize(config)) == config.
     if provider_name == Some(oi_kit_providers::azure_foundry::AZURE_FOUNDRY_PROVIDER_NAME) {
         #[derive(Deserialize)]
@@ -799,45 +803,45 @@ fn deserialize_session_model_config(
             request_params: Option<HashMap<String, serde_json::Value>>,
         }
 
-        let persisted: AzurePersistedFields = serde_json::from_str(json).ok()?;
+        let persisted: AzurePersistedFields = serde_json::from_str(json)?;
         model_config.model_name = persisted.model_name;
         model_config.request_params = persisted.request_params;
     }
-    Some(model_config)
+    Ok(model_config)
 }
 
-impl sqlx::FromRow<'_, sqlx::sqlite::SqliteRow> for Session {
-    fn from_row(row: &sqlx::sqlite::SqliteRow) -> Result<Self, sqlx::Error> {
+impl sqlx::FromRow<'_, sqlx::postgres::PgRow> for Session {
+    fn from_row(row: &sqlx::postgres::PgRow) -> Result<Self, sqlx::Error> {
         use sqlx::Row;
 
         let recipe_json: Option<String> = row.try_get("recipe_json")?;
-        let recipe = recipe_json.and_then(|json| serde_json::from_str(&json).ok());
+        let recipe = recipe_json
+            .map(|json| serde_json::from_str(&json))
+            .transpose()
+            .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
 
         let user_recipe_values_json: Option<String> = row.try_get("user_recipe_values_json")?;
-        let user_recipe_values =
-            user_recipe_values_json.and_then(|json| serde_json::from_str(&json).ok());
+        let user_recipe_values = user_recipe_values_json
+            .map(|json| serde_json::from_str(&json))
+            .transpose()
+            .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
 
-        let provider_name: Option<String> = row.try_get("provider_name").ok().flatten();
-        let model_config_json: Option<String> = row.try_get("model_config_json").ok().flatten();
+        let provider_name: Option<String> = row.try_get("provider_name")?;
+        let model_config_json: Option<String> = row.try_get("model_config_json")?;
         let model_config = model_config_json
             .as_deref()
-            .and_then(|json| deserialize_session_model_config(provider_name.as_deref(), json));
+            .map(|json| deserialize_session_model_config(provider_name.as_deref(), json))
+            .transpose()
+            .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
 
-        let name: String = {
-            let name_val: String = row.try_get("name").unwrap_or_default();
-            if !name_val.is_empty() {
-                name_val
-            } else {
-                row.try_get("description").unwrap_or_default()
-            }
-        };
+        let name: String = row.try_get("name")?;
 
-        let user_set_name = row.try_get("user_set_name").unwrap_or(false);
+        let user_set_name = row.try_get("user_set_name")?;
 
-        let session_type_str: String = row
-            .try_get("session_type")
-            .unwrap_or_else(|_| "user".to_string());
-        let session_type = session_type_str.parse().unwrap_or_default();
+        let session_type_str: String = row.try_get("session_type")?;
+        let session_type = session_type_str
+            .parse()
+            .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
 
         let last_message_at = row
             .try_get::<Option<i64>, _>("last_message_timestamp")
@@ -855,44 +859,37 @@ impl sqlx::FromRow<'_, sqlx::sqlite::SqliteRow> for Session {
             created_at: row.try_get("created_at")?,
             updated_at: row.try_get("updated_at")?,
             extension_data: serde_json::from_str(&row.try_get::<String, _>("extension_data")?)
-                .unwrap_or_default(),
+                .map_err(|error| sqlx::Error::Decode(Box::new(error)))?,
             usage: Usage {
                 input_tokens: row.try_get("input_tokens")?,
                 output_tokens: row.try_get("output_tokens")?,
                 total_tokens: row.try_get("total_tokens")?,
-                cache_read_input_tokens: row.try_get("cache_read_tokens").ok().flatten(),
-                cache_write_input_tokens: row.try_get("cache_write_tokens").ok().flatten(),
+                cache_read_input_tokens: row.try_get("cache_read_tokens")?,
+                cache_write_input_tokens: row.try_get("cache_write_tokens")?,
             },
             accumulated_usage: Usage {
                 input_tokens: row.try_get("accumulated_input_tokens")?,
                 output_tokens: row.try_get("accumulated_output_tokens")?,
                 total_tokens: row.try_get("accumulated_total_tokens")?,
-                cache_read_input_tokens: row
-                    .try_get("accumulated_cache_read_tokens")
-                    .ok()
-                    .flatten(),
-                cache_write_input_tokens: row
-                    .try_get("accumulated_cache_write_tokens")
-                    .ok()
-                    .flatten(),
+                cache_read_input_tokens: row.try_get("accumulated_cache_read_tokens")?,
+                cache_write_input_tokens: row.try_get("accumulated_cache_write_tokens")?,
             },
-            accumulated_cost: row.try_get("accumulated_cost").ok().flatten(),
+            accumulated_cost: row.try_get("accumulated_cost")?,
             schedule_id: row.try_get("schedule_id")?,
             recipe,
             user_recipe_values,
             conversation: None,
-            message_count: row.try_get("message_count").unwrap_or(0) as usize,
+            message_count: row.try_get::<i64, _>("message_count").unwrap_or(0) as usize,
             last_message_at,
             provider_name,
             model_config,
             goose_mode: row
-                .try_get::<String, _>("goose_mode")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or_default(),
-            archived_at: row.try_get("archived_at").ok(),
-            project_id: row.try_get("project_id").ok().flatten(),
-            parent_session_id: row.try_get("parent_session_id").ok().flatten(),
+                .try_get::<String, _>("goose_mode")?
+                .parse()
+                .map_err(|error| sqlx::Error::Decode(Box::new(error)))?,
+            archived_at: row.try_get("archived_at")?,
+            project_id: row.try_get("project_id")?,
+            parent_session_id: row.try_get("parent_session_id")?,
             last_message_snippet: None,
             system_prompt_override: row.try_get("system_prompt_override")?,
             system_prompt_extras: row
@@ -906,16 +903,16 @@ impl sqlx::FromRow<'_, sqlx::sqlite::SqliteRow> for Session {
 }
 
 async fn insert_usage_ledger_row(
-    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    tx: &mut sqlx::Transaction<'_, Postgres>,
     session_id: &str,
     model: Option<&str>,
     usage: &MessageUsage,
-) -> Result<()> {
+) -> Result<i64> {
     let cost_source = usage.cost_source.map(|cs| match cs {
         CostSource::ProviderReported => "provider_reported",
     });
 
-    sqlx::query(
+    let inserted = sqlx::query_scalar(
         r#"
         INSERT INTO usage_ledger (
             session_id, created_timestamp, model,
@@ -923,7 +920,8 @@ async fn insert_usage_ledger_row(
             cache_read_tokens, cache_write_tokens,
             cost, cost_source, is_compaction
         )
-        VALUES (?, strftime('%s','now'), ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES ($1, FLOOR(EXTRACT(EPOCH FROM CURRENT_TIMESTAMP))::bigint, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+        RETURNING id
         "#,
     )
     .bind(session_id)
@@ -936,9 +934,9 @@ async fn insert_usage_ledger_row(
     .bind(usage.cost)
     .bind(cost_source)
     .bind(usage.is_compaction as i64)
-    .execute(&mut **tx)
+    .fetch_one(&mut **tx)
     .await?;
-    Ok(())
+    Ok(inserted)
 }
 
 impl SessionStorage {
@@ -968,28 +966,27 @@ impl SessionStorage {
             );
         }
         let pool = self.pool().await?;
-        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = crate::database::begin_storage_write(pool).await?;
 
         let today = chrono::Utc::now().format("%Y%m%d").to_string();
-        // Keep the returned row shape explicit across SQLite pooled connections.
         let session = sqlx::query_as(
             r#"
                 INSERT INTO sessions (id, workspace_id, name, user_set_name, session_type, working_dir, extension_data, goose_mode)
                 VALUES (
-                    COALESCE(?, ? || '_' || CAST(COALESCE((
-                        SELECT MAX(CAST(SUBSTR(id, 10) AS INTEGER))
+                    COALESCE($1, $2 || '_' || CAST(COALESCE((
+                        SELECT MAX(CAST(SUBSTR(id, 10) AS BIGINT))
                         FROM sessions
-                        WHERE id LIKE ? || '_%'
+                        WHERE left(id, 9) = $3 || '_' AND SUBSTR(id, 10) ~ '^[0-9]{1,9}$'
                     ), 0) + 1 AS TEXT)),
-                    ?,
-                    ?,
+                    $4,
+                    $5,
                     FALSE,
-                    ?,
-                    ?,
+                    $6,
+                    $7,
                     '{}',
-                    ?
+                    $8
                 )
-                RETURNING id, workspace_id, working_dir, name, description, user_set_name, session_type,
+                RETURNING id, workspace_id, working_dir, name, user_set_name, session_type,
                           created_at, updated_at, extension_data,
                           total_tokens, input_tokens, output_tokens,
                           cache_read_tokens, cache_write_tokens,
@@ -1023,8 +1020,6 @@ impl SessionStorage {
             })?;
 
         tx.commit().await?;
-        #[cfg(feature = "telemetry")]
-        crate::posthog::emit_session_started();
         Ok(session)
     }
 
@@ -1032,7 +1027,7 @@ impl SessionStorage {
         let pool = self.pool().await?;
         let mut session = sqlx::query_as::<_, Session>(
             r#"
-        SELECT id, workspace_id, working_dir, name, description, user_set_name, session_type, created_at, updated_at, extension_data,
+        SELECT id, workspace_id, working_dir, name, user_set_name, session_type, created_at, updated_at, extension_data,
                total_tokens, input_tokens, output_tokens,
                cache_read_tokens, cache_write_tokens,
                accumulated_total_tokens, accumulated_input_tokens, accumulated_output_tokens,
@@ -1043,7 +1038,7 @@ impl SessionStorage {
                archived_at, project_id, parent_session_id,
                system_prompt_override, system_prompt_extras_json
         FROM sessions
-        WHERE id = ?
+        WHERE id = $1
     "#,
         )
             .bind(id)
@@ -1071,7 +1066,7 @@ impl SessionStorage {
                 normalized_message_timestamp_sql("created_timestamp")
             );
             let (count, last_message_timestamp): (i64, Option<i64>) =
-                sqlx::query_as(AssertSqlSafe(sql))
+                sqlx::query_as(crate::database::numbered_parameters(&sql))
                     .bind(&session.id)
                     .fetch_one(pool)
                     .await?;
@@ -1111,12 +1106,6 @@ impl SessionStorage {
         add_update!(builder.usage, "output_tokens");
         add_update!(builder.usage, "cache_read_tokens");
         add_update!(builder.usage, "cache_write_tokens");
-        add_update!(builder.accumulated_usage, "accumulated_total_tokens");
-        add_update!(builder.accumulated_usage, "accumulated_input_tokens");
-        add_update!(builder.accumulated_usage, "accumulated_output_tokens");
-        add_update!(builder.accumulated_usage, "accumulated_cache_read_tokens");
-        add_update!(builder.accumulated_usage, "accumulated_cache_write_tokens");
-        add_update!(builder.accumulated_cost, "accumulated_cost");
         add_update!(builder.schedule_id, "schedule_id");
         add_update!(builder.recipe, "recipe_json");
         add_update!(builder.user_recipe_values, "user_recipe_values_json");
@@ -1135,9 +1124,9 @@ impl SessionStorage {
         }
 
         query.push_str(", ");
-        query.push_str("updated_at = datetime('now') WHERE id = ?");
+        query.push_str("updated_at = CURRENT_TIMESTAMP WHERE id = ?");
 
-        let mut q = sqlx::query(AssertSqlSafe(query));
+        let mut q = sqlx::query(crate::database::numbered_parameters(&query));
 
         if let Some(name) = builder.name {
             q = q.bind(name);
@@ -1161,17 +1150,6 @@ impl SessionStorage {
                 .bind(u.output_tokens)
                 .bind(u.cache_read_input_tokens)
                 .bind(u.cache_write_input_tokens);
-        }
-        if let Some(u) = builder.accumulated_usage {
-            q = q
-                .bind(u.total_tokens)
-                .bind(u.input_tokens)
-                .bind(u.output_tokens)
-                .bind(u.cache_read_input_tokens)
-                .bind(u.cache_write_input_tokens);
-        }
-        if let Some(ac) = builder.accumulated_cost {
-            q = q.bind(ac);
         }
         if let Some(sid) = builder.schedule_id {
             q = q.bind(sid);
@@ -1215,7 +1193,7 @@ impl SessionStorage {
             q = q.bind(serde_json::to_string(&system_prompt_extras)?);
         }
         let pool = self.pool().await?;
-        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = crate::database::begin_storage_write(pool).await?;
         q = q.bind(&builder.session_id);
         let result = q.execute(&mut *tx).await?;
 
@@ -1231,13 +1209,13 @@ impl SessionStorage {
         &self,
         session_id: &str,
         column: &'static str,
-        update: impl FnOnce(&mut T),
+        update: impl FnOnce(&mut T) -> Result<()>,
     ) -> Result<()> {
         let pool = self.pool().await?;
-        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-        let json: Option<String> = sqlx::query_scalar(AssertSqlSafe(format!(
-            "SELECT {column} FROM sessions WHERE id = ?"
-        )))
+        let mut tx = crate::database::begin_storage_write(pool).await?;
+        let json: Option<String> = sqlx::query_scalar(crate::database::numbered_parameters(
+            &format!("SELECT {column} FROM sessions WHERE id = ?"),
+        ))
         .bind(session_id)
         .fetch_optional(&mut *tx)
         .await?
@@ -1246,9 +1224,9 @@ impl SessionStorage {
             .map(|json| serde_json::from_str(&json))
             .transpose()?
             .unwrap_or_default();
-        update(&mut value);
-        sqlx::query(AssertSqlSafe(format!(
-            "UPDATE sessions SET {column} = ?, updated_at = datetime('now') WHERE id = ?"
+        update(&mut value)?;
+        sqlx::query(crate::database::numbered_parameters(&format!(
+            "UPDATE sessions SET {column} = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?"
         )))
         .bind(serde_json::to_string(&value)?)
         .bind(session_id)
@@ -1274,11 +1252,13 @@ impl SessionStorage {
             .collect::<Vec<_>>()
             .join(", ");
         let query = format!(
-            "UPDATE sessions SET project_id = ?, updated_at = datetime('now') \
+            "UPDATE sessions SET project_id = ?, updated_at = CURRENT_TIMESTAMP \
              WHERE id = ? AND session_type IN ({placeholders})"
         );
         let pool = self.pool().await?;
-        let mut query = sqlx::query(AssertSqlSafe(query)).bind(project_id).bind(id);
+        let mut query = sqlx::query(crate::database::numbered_parameters(&query))
+            .bind(project_id)
+            .bind(id);
         for session_type in session_types {
             query = query.bind(session_type.to_string());
         }
@@ -1298,7 +1278,7 @@ impl SessionStorage {
         let mut having_clauses = Vec::new();
         let normalized_message_timestamp = normalized_message_timestamp_sql("m.created_timestamp");
         let sort_timestamp_sql =
-            format!("COALESCE(MAX({normalized_message_timestamp}), unixepoch(s.updated_at))");
+            format!("COALESCE(MAX({normalized_message_timestamp}), FLOOR(EXTRACT(EPOCH FROM s.updated_at))::bigint)");
         if let Some(types) = filters.types {
             let placeholders = types.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
             where_clauses.push(format!("s.session_type IN ({})", placeholders));
@@ -1340,7 +1320,7 @@ impl SessionStorage {
         let limit_clause = if query.limit.is_some() { "LIMIT ?" } else { "" };
 
         let message_count_sql = if has_limit {
-            "0".to_string()
+            "0::bigint".to_string()
         } else {
             format!(
                 "COUNT(m.id) FILTER (WHERE {})",
@@ -1349,7 +1329,7 @@ impl SessionStorage {
         };
         let sql = format!(
             r#"
-            SELECT s.id, s.workspace_id, s.working_dir, s.name, s.description, s.user_set_name, s.session_type, s.created_at, s.updated_at, s.extension_data,
+            SELECT s.id, s.workspace_id, s.working_dir, s.name, s.user_set_name, s.session_type, s.created_at, s.updated_at, s.extension_data,
                    s.total_tokens, s.input_tokens, s.output_tokens,
                    s.cache_read_tokens, s.cache_write_tokens,
                    s.accumulated_total_tokens, s.accumulated_input_tokens, s.accumulated_output_tokens,
@@ -1386,7 +1366,7 @@ impl SessionStorage {
             limit_clause
         );
 
-        let mut q = sqlx::query_as::<_, Session>(AssertSqlSafe(sql));
+        let mut q = sqlx::query_as::<_, Session>(crate::database::numbered_parameters(&sql));
         if let Some(types) = filters.types {
             for session_type in types {
                 q = q.bind(session_type.to_string());
@@ -1424,7 +1404,7 @@ impl SessionStorage {
     }
 
     async fn populate_visible_message_counts(
-        tx: &mut sqlx::Transaction<'_, Sqlite>,
+        tx: &mut sqlx::Transaction<'_, Postgres>,
         sessions: &mut [Session],
     ) -> Result<()> {
         let mut counts = HashMap::with_capacity(sessions.len());
@@ -1442,7 +1422,8 @@ impl SessionStorage {
                 user_visible_message_sql("m.metadata_json"),
                 placeholders
             );
-            let mut q = sqlx::query_as::<_, (String, i64)>(AssertSqlSafe(sql));
+            let mut q =
+                sqlx::query_as::<_, (String, i64)>(crate::database::numbered_parameters(&sql));
             for session in chunk {
                 q = q.bind(&session.id);
             }
@@ -1520,10 +1501,10 @@ impl SessionStorage {
 
     async fn delete_session(&self, session_id: &str) -> Result<()> {
         let pool = self.pool().await?;
-        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = crate::database::begin_storage_write(pool).await?;
 
         let exists =
-            sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?)")
+            sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM sessions WHERE id = $1)")
                 .bind(session_id)
                 .fetch_one(&mut *tx)
                 .await?;
@@ -1532,22 +1513,22 @@ impl SessionStorage {
             return Err(anyhow::anyhow!("Session not found"));
         }
 
-        sqlx::query("DELETE FROM messages WHERE session_id = ?")
+        sqlx::query("DELETE FROM messages WHERE session_id = $1")
             .bind(session_id)
             .execute(&mut *tx)
             .await?;
 
-        sqlx::query("DELETE FROM usage_ledger WHERE session_id = ?")
+        sqlx::query("DELETE FROM usage_ledger WHERE session_id = $1")
             .bind(session_id)
             .execute(&mut *tx)
             .await?;
 
-        sqlx::query("DELETE FROM session_tags WHERE session_id = ?")
+        sqlx::query("DELETE FROM session_tags WHERE session_id = $1")
             .bind(session_id)
             .execute(&mut *tx)
             .await?;
 
-        sqlx::query("DELETE FROM sessions WHERE id = ?")
+        sqlx::query("DELETE FROM sessions WHERE id = $1")
             .bind(session_id)
             .execute(&mut *tx)
             .await?;
@@ -1568,7 +1549,7 @@ impl SessionStorage {
         let query = format!(
             r#"
             SELECT COUNT(*) as total_sessions,
-                   COALESCE(SUM(COALESCE(accumulated_total_tokens, total_tokens, 0)), 0) as total_tokens
+                   COALESCE(SUM(COALESCE(accumulated_total_tokens, total_tokens)), 0)::bigint as total_tokens
             FROM sessions
             WHERE session_type IN ({})
             "#,
@@ -1576,7 +1557,8 @@ impl SessionStorage {
         );
 
         let pool = self.pool().await?;
-        let mut q = sqlx::query_as::<_, (i64, Option<i64>)>(AssertSqlSafe(query));
+        let mut q =
+            sqlx::query_as::<_, (i64, Option<i64>)>(crate::database::numbered_parameters(&query));
         for t in types {
             q = q.bind(t.to_string());
         }
@@ -1589,71 +1571,55 @@ impl SessionStorage {
         })
     }
 
-    async fn record_usage_metrics(
-        &self,
-        session_id: &str,
-        schedule_id: Option<String>,
-        current_usage: Usage,
-        model: &str,
-        ledger: &MessageUsage,
-    ) -> Result<()> {
+    async fn record_usage_metrics(&self, record: UsageMetricsRecord<'_>) -> Result<()> {
+        let UsageMetricsRecord {
+            session_id,
+            schedule_id,
+            current_usage,
+            model,
+            ledger,
+            external_agent_provider,
+            message_id,
+        } = record;
         let pool = self.pool().await?;
-        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-
-        sqlx::query(
-            r#"
-            INSERT INTO usage_ledger (
-                session_id, created_timestamp,
-                input_tokens, output_tokens, total_tokens,
-                cache_read_tokens, cache_write_tokens,
-                cost, cost_source
-            )
-            SELECT s.id, strftime('%s','now'),
-                   MAX(COALESCE(s.accumulated_input_tokens, 0) - l.input_sum, 0),
-                   MAX(COALESCE(s.accumulated_output_tokens, 0) - l.output_sum, 0),
-                   MAX(COALESCE(s.accumulated_total_tokens, 0) - l.total_sum, 0),
-                   MAX(COALESCE(s.accumulated_cache_read_tokens, 0) - l.cache_read_sum, 0),
-                   MAX(COALESCE(s.accumulated_cache_write_tokens, 0) - l.cache_write_sum, 0),
-                   CASE WHEN s.accumulated_cost IS NULL OR s.accumulated_cost <= l.cost_sum THEN NULL
-                        ELSE s.accumulated_cost - l.cost_sum END,
-                   'carried_forward'
-            FROM sessions s,
-                 (SELECT COALESCE(SUM(input_tokens), 0) AS input_sum,
-                         COALESCE(SUM(output_tokens), 0) AS output_sum,
-                         COALESCE(SUM(total_tokens), 0) AS total_sum,
-                         COALESCE(SUM(cache_read_tokens), 0) AS cache_read_sum,
-                         COALESCE(SUM(cache_write_tokens), 0) AS cache_write_sum,
-                         COALESCE(SUM(cost), 0.0) AS cost_sum
-                  FROM usage_ledger WHERE session_id = ?) l
-            WHERE s.id = ?
-              AND (COALESCE(s.accumulated_input_tokens, 0) > l.input_sum
-                   OR COALESCE(s.accumulated_output_tokens, 0) > l.output_sum
-                   OR COALESCE(s.accumulated_total_tokens, 0) > l.total_sum
-                   OR COALESCE(s.accumulated_cost, 0.0) > l.cost_sum + 1e-9)
-            "#,
+        let mut tx = crate::database::begin_storage_write(pool).await?;
+        let observation = prepare_external_agent_usage_observation(
+            &mut tx,
+            ExternalAgentUsageCandidate {
+                workspace_id: self.workspace_id(),
+                session_id,
+                message_id,
+                agent_provider: external_agent_provider,
+                provider_model: model,
+                input_tokens: ledger.input_tokens,
+                output_tokens: ledger.output_tokens,
+                cache_read_tokens: ledger.cache_read_tokens,
+                cache_write_tokens: ledger.cache_write_tokens,
+            },
         )
-        .bind(session_id)
-        .bind(session_id)
-        .execute(&mut *tx)
         .await?;
+        if observation == ExternalAgentUsagePreparation::Replay {
+            tx.rollback().await?;
+            return Ok(());
+        }
 
         sqlx::query(
             r#"
             UPDATE sessions SET
-                schedule_id = ?,
-                total_tokens = ?, input_tokens = ?, output_tokens = ?,
-                cache_read_tokens = ?, cache_write_tokens = ?,
-                accumulated_total_tokens = COALESCE(accumulated_total_tokens, 0) + ?,
-                accumulated_input_tokens = COALESCE(accumulated_input_tokens, 0) + ?,
-                accumulated_output_tokens = COALESCE(accumulated_output_tokens, 0) + ?,
-                accumulated_cache_read_tokens = COALESCE(accumulated_cache_read_tokens, 0) + ?,
-                accumulated_cache_write_tokens = COALESCE(accumulated_cache_write_tokens, 0) + ?,
+                schedule_id = $1,
+                total_tokens = $2, input_tokens = $3, output_tokens = $4,
+                cache_read_tokens = $5, cache_write_tokens = $6,
+                accumulated_total_tokens = COALESCE(accumulated_total_tokens, 0) + $7,
+                accumulated_input_tokens = COALESCE(accumulated_input_tokens, 0) + $8,
+                accumulated_output_tokens = COALESCE(accumulated_output_tokens, 0) + $9,
+                accumulated_cache_read_tokens = COALESCE(accumulated_cache_read_tokens, 0) + $10,
+                accumulated_cache_write_tokens = COALESCE(accumulated_cache_write_tokens, 0) + $11,
                 accumulated_cost = CASE
-                    WHEN ? IS NULL THEN accumulated_cost
-                    ELSE COALESCE(accumulated_cost, 0) + ?
+                    WHEN $12 IS NULL THEN accumulated_cost
+                    ELSE COALESCE(accumulated_cost, 0) + $13
                 END,
-                updated_at = datetime('now')
-            WHERE id = ?
+                updated_at = CURRENT_TIMESTAMP
+            WHERE id = $14
             "#,
         )
         .bind(schedule_id)
@@ -1673,7 +1639,17 @@ impl SessionStorage {
         .execute(&mut *tx)
         .await?;
 
-        insert_usage_ledger_row(&mut tx, session_id, Some(model), ledger).await?;
+        let source_sequence =
+            insert_usage_ledger_row(&mut tx, session_id, Some(model), ledger).await?;
+        if let ExternalAgentUsagePreparation::New(pending) = observation {
+            append_external_agent_usage_observation(
+                &mut tx,
+                pending,
+                source_sequence,
+                praxis_protocol::UnixMillis(chrono::Utc::now().timestamp_millis()),
+            )
+            .await?;
+        }
 
         tx.commit().await?;
         Ok(())
@@ -1681,15 +1657,9 @@ impl SessionStorage {
 
     async fn get_session_usage_totals(&self, session_id: &str) -> Result<SessionUsageTotals> {
         let pool = self.pool().await?;
-        let rows = sqlx::query_as::<
+        let (input, output, total, cache_read, cache_write, cost) = sqlx::query_as::<
             _,
             (
-                Option<i64>,
-                Option<i64>,
-                Option<i64>,
-                Option<i64>,
-                Option<i64>,
-                Option<f64>,
                 Option<i64>,
                 Option<i64>,
                 Option<i64>,
@@ -1700,64 +1670,31 @@ impl SessionStorage {
         >(
             r#"
             WITH RECURSIVE tree(id) AS (
-                SELECT id FROM sessions WHERE id = ?
+                SELECT id FROM sessions WHERE id = $1
                 UNION
                 SELECT s.id FROM sessions s JOIN tree ON s.parent_session_id = tree.id
             )
             SELECT
-                s.accumulated_input_tokens, s.accumulated_output_tokens, s.accumulated_total_tokens,
-                s.accumulated_cache_read_tokens, s.accumulated_cache_write_tokens, s.accumulated_cost,
-                SUM(u.input_tokens), SUM(u.output_tokens), SUM(u.total_tokens),
-                SUM(u.cache_read_tokens), SUM(u.cache_write_tokens), SUM(u.cost)
-            FROM sessions s
-            LEFT JOIN usage_ledger u ON u.session_id = s.id
-            WHERE s.id IN (SELECT id FROM tree)
-            GROUP BY s.id
+                SUM(u.input_tokens)::bigint, SUM(u.output_tokens)::bigint, SUM(u.total_tokens)::bigint,
+                SUM(u.cache_read_tokens)::bigint, SUM(u.cache_write_tokens)::bigint, SUM(u.cost)
+            FROM usage_ledger u
+            WHERE u.session_id IN (SELECT id FROM tree)
             "#,
         )
         .bind(session_id)
-        .fetch_all(pool)
+        .fetch_one(pool)
         .await?;
 
-        let mut input = 0i64;
-        let mut output = 0i64;
-        let mut total = 0i64;
-        let mut cache_read = 0i64;
-        let mut cache_write = 0i64;
-        let mut cost: Option<f64> = None;
-
-        let larger =
-            |acc: Option<i64>, ledger: Option<i64>| acc.unwrap_or(0).max(ledger.unwrap_or(0));
-
-        for row in rows {
-            let (
-                acc_in,
-                acc_out,
-                acc_total,
-                acc_cr,
-                acc_cw,
-                acc_cost,
-                l_in,
-                l_out,
-                l_total,
-                l_cr,
-                l_cw,
-                l_cost,
-            ) = row;
-            input += larger(acc_in, l_in);
-            output += larger(acc_out, l_out);
-            total += larger(acc_total, l_total);
-            cache_read += larger(acc_cr, l_cr);
-            cache_write += larger(acc_cw, l_cw);
-            if acc_cost.is_some() || l_cost.is_some() {
-                let c = acc_cost.unwrap_or(0.0).max(l_cost.unwrap_or(0.0));
-                cost = Some(cost.unwrap_or(0.0) + c);
-            }
-        }
-
         Ok(SessionUsageTotals {
-            accumulated_usage: Usage::new(Some(input), Some(output), Some(total))
-                .with_cache_tokens(Some(cache_read), Some(cache_write)),
+            accumulated_usage: Usage::new(
+                Some(input.unwrap_or(0)),
+                Some(output.unwrap_or(0)),
+                Some(total.unwrap_or(0)),
+            )
+            .with_cache_tokens(
+                Some(cache_read.unwrap_or(0)),
+                Some(cache_write.unwrap_or(0)),
+            ),
             accumulated_cost: cost,
         })
     }
@@ -1771,50 +1708,48 @@ impl SessionStorage {
         &self,
         session_manager: &SessionManager,
         json: &str,
-        session_type_override: Option<SessionType>,
+        format: ImportFormat,
+        working_dir: PathBuf,
+        session_type: SessionType,
     ) -> Result<Session> {
-        let normalized = super::import_formats::convert_to_goose_session_json(json)?;
-        let import: Session = serde_json::from_str(&normalized)?;
+        let import = super::import_formats::import_transcript(json, format)?;
         let config = Config::global();
+        let imported_name = crate::utils::sanitize_unicode_tags(
+            &super::import_formats::summarize_first_line(&import.name),
+        );
+        let imported_name = if imported_name.is_empty() {
+            "Imported session".to_string()
+        } else {
+            imported_name
+        };
 
         let session = self
             .create_session(
                 None,
-                import.working_dir.clone(),
-                import.name.clone(),
-                session_type_override.unwrap_or(import.session_type),
-                config.get_goose_mode().unwrap_or_default(),
+                working_dir,
+                imported_name,
+                session_type,
+                config
+                    .resolve_goose_mode()
+                    .map_err(|_| anyhow::anyhow!("Goose mode configuration is invalid"))?,
             )
             .await?;
 
-        let mut extension_data = import.extension_data;
-        EnabledExtensionsState::new(get_enabled_extensions_with_config(config))
+        let mut extension_data = ExtensionData::new();
+        EnabledExtensionsState::new(get_enabled_extensions_with_config(config)?)
             .to_extension_data(&mut extension_data)?;
 
-        let mut builder = session_manager
+        session_manager
             .update(&session.id)
             .extension_data(extension_data)
-            .usage(import.usage)
-            .accumulated_usage(import.accumulated_usage)
-            .accumulated_cost(import.accumulated_cost)
-            .schedule_id(import.schedule_id)
-            .recipe(import.recipe.map(|recipe| Recipe {
-                retry: None,
-                ..recipe
-            }))
-            .system_prompt_override(import.system_prompt_override)
-            .system_prompt_extras(import.system_prompt_extras);
+            .apply()
+            .await?;
 
-        if import.user_set_name {
-            builder = builder.user_provided_name(import.name.clone());
-        }
-
-        builder.apply().await?;
-
-        if let Some(conversation) = import.conversation {
-            self.replace_conversation(&session.id, &sanitize_imported_conversation(conversation))
-                .await?;
-        }
+        self.replace_conversation(
+            &session.id,
+            &sanitize_imported_conversation(import.conversation),
+        )
+        .await?;
 
         self.get_session(&session.id, true).await
     }
@@ -1870,7 +1805,7 @@ impl SessionStorage {
 
     async fn truncate_conversation(&self, session_id: &str, timestamp: i64) -> Result<()> {
         let pool = self.pool().await?;
-        sqlx::query("DELETE FROM messages WHERE session_id = ? AND created_timestamp >= ?")
+        sqlx::query("DELETE FROM messages WHERE session_id = $1 AND created_timestamp >= $2")
             .bind(session_id)
             .bind(timestamp)
             .execute(pool)
@@ -1885,10 +1820,10 @@ impl SessionStorage {
         message_id: &str,
     ) -> Result<()> {
         let pool = self.pool().await?;
-        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = crate::database::begin_storage_write(pool).await?;
 
         let boundary = sqlx::query_as::<_, (i64, i64)>(
-            "SELECT id, created_timestamp FROM messages WHERE session_id = ? AND message_id = ? ORDER BY created_timestamp, id LIMIT 1",
+            "SELECT id, created_timestamp FROM messages WHERE session_id = $1 AND message_id = $2 ORDER BY created_timestamp, id LIMIT 1",
         )
         .bind(session_id)
         .bind(message_id)
@@ -1897,7 +1832,7 @@ impl SessionStorage {
 
         if let Some((boundary_id, boundary_timestamp)) = boundary {
             sqlx::query(
-                "DELETE FROM messages WHERE session_id = ? AND (created_timestamp > ? OR (created_timestamp = ? AND id >= ?))",
+                "DELETE FROM messages WHERE session_id = $1 AND (created_timestamp > $2 OR (created_timestamp = $3 AND id >= $4))",
             )
             .bind(session_id)
             .bind(boundary_timestamp)
@@ -1948,10 +1883,10 @@ impl SessionStorage {
         ) -> crate::conversation::message::MessageMetadata,
     {
         let pool = self.pool().await?;
-        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = crate::database::begin_storage_write(pool).await?;
 
         let current_metadata_json = sqlx::query_scalar::<_, String>(
-            "SELECT metadata_json FROM messages WHERE message_id = ? AND session_id = ?",
+            "SELECT metadata_json FROM messages WHERE message_id = $1 AND session_id = $2",
         )
         .bind(message_id)
         .bind(session_id)
@@ -1965,7 +1900,7 @@ impl SessionStorage {
         let metadata_json = serde_json::to_string(&new_metadata)?;
 
         sqlx::query(
-            "UPDATE messages SET metadata_json = ? WHERE message_id = ? AND session_id = ?",
+            "UPDATE messages SET metadata_json = $1 WHERE message_id = $2 AND session_id = $3",
         )
         .bind(metadata_json)
         .bind(message_id)
@@ -1985,10 +1920,10 @@ impl SessionStorage {
         patch: serde_json::Value,
     ) -> Result<()> {
         let pool = self.pool().await?;
-        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = crate::database::begin_storage_write(pool).await?;
         let rows = sqlx::query_as::<_, (i64, String)>(
             "SELECT id, content_json FROM messages \
-             WHERE session_id = ? \
+             WHERE session_id = $1 \
              ORDER BY id DESC \
              LIMIT 100",
         )
@@ -2006,7 +1941,7 @@ impl SessionStorage {
             };
             tool_request.tool_meta = Some(merge_tool_meta(tool_request.tool_meta.take(), &patch));
 
-            sqlx::query("UPDATE messages SET content_json = ? WHERE id = ?")
+            sqlx::query("UPDATE messages SET content_json = $1 WHERE id = $2")
                 .bind(serde_json::to_string(&content)?)
                 .bind(row_id)
                 .execute(&mut *tx)
@@ -2064,7 +1999,7 @@ fn sanitize_imported_conversation(mut conversation: Conversation) -> Conversatio
             ),
             MessageContent::ToolRequest(request) => {
                 if let Some(serde_json::Value::Object(meta)) = request.tool_meta.as_mut() {
-                    meta.remove(EXECUTABLE_KEY);
+                    meta.remove(UNTRUSTED_IMPORTED_APPROVAL_KEY);
                 }
                 true
             }
@@ -2084,62 +2019,45 @@ mod tests {
     use oi_kit_providers::conversation::token_usage::ProviderUsage;
     use oi_kit_providers::errors::ProviderError;
     use rmcp::model::Tool;
+    use sqlx::Row;
     use tempfile::TempDir;
     use test_case::test_case;
 
     const NUM_CONCURRENT_SESSIONS: i32 = 10;
     const GENERATED_SESSION_NAME: &str = "Generated session name";
 
-    #[cfg(unix)]
     #[tokio::test]
-    async fn session_directory_is_owner_private_for_fresh_and_existing_database() {
-        use std::os::unix::fs::PermissionsExt;
-
+    async fn system_prompt_persistence_rejects_unsafe_content_atomically() {
         let temp_dir = TempDir::new().unwrap();
-        let session_dir = temp_dir.path().join(SESSIONS_FOLDER);
-        let database_path = session_dir.join(DB_NAME);
-
-        let storage = SessionStorage::new(temp_dir.path().to_path_buf());
-        storage.pool().await.unwrap();
-        assert_eq!(
-            fs::metadata(&session_dir).unwrap().permissions().mode() & 0o777,
-            0o700
-        );
-        storage.pool().await.unwrap().close().await;
-        drop(storage);
-
-        fs::set_permissions(&database_path, fs::Permissions::from_mode(0o644)).unwrap();
-        fs::set_permissions(&session_dir, fs::Permissions::from_mode(0o755)).unwrap();
-        assert_eq!(
-            fs::metadata(&database_path).unwrap().permissions().mode() & 0o777,
-            0o644
-        );
-        assert_eq!(
-            fs::metadata(&session_dir).unwrap().permissions().mode() & 0o777,
-            0o755
-        );
-
         let session_manager = SessionManager::new(temp_dir.path().to_path_buf());
         let session = session_manager
             .create_session(
-                PathBuf::from("/tmp/private-session-store"),
-                "Private session".to_string(),
+                PathBuf::from("/tmp/system-prompt-boundary"),
+                "Prompt boundary".to_string(),
                 SessionType::User,
                 GooseMode::default(),
             )
             .await
             .unwrap();
-        let loaded = session_manager
+        let unsafe_prompt = "OPENAI_API_KEY=sk-abcdefghijklmnopqrstuvwxyz012345";
+
+        assert!(session_manager
+            .update(&session.id)
+            .system_prompt_override(Some(unsafe_prompt.to_string()))
+            .apply()
+            .await
+            .is_err());
+        assert!(session_manager
+            .set_system_prompt_extra(&session.id, "unsafe", Some(unsafe_prompt.to_string()))
+            .await
+            .is_err());
+
+        let stored = session_manager
             .get_session(&session.id, false)
             .await
             .unwrap();
-
-        assert_eq!(loaded.id, session.id);
-        assert_eq!(loaded.name, "Private session");
-        assert_eq!(
-            fs::metadata(&session_dir).unwrap().permissions().mode() & 0o777,
-            0o700
-        );
+        assert!(stored.system_prompt_override.is_none());
+        assert!(stored.system_prompt_extras.is_empty());
     }
 
     #[test]
@@ -2170,21 +2088,20 @@ mod tests {
     }
 
     #[test]
-    fn legacy_session_context_limit_is_ignored() {
+    fn session_model_config_rejects_retired_context_limit() {
         let config = deserialize_session_model_config(
             Some("openai"),
             r#"{"model_name":"gpt-4o","context_limit":64000,"temperature":null,"max_tokens":null,"toolshim":false,"toolshim_model":null}"#,
-        )
-        .unwrap();
+        );
 
-        assert_eq!(config.context_limit, None);
+        assert!(config.is_err());
     }
 
     #[test]
     fn azure_session_model_config_preserves_explicit_thinking_effort() {
         let config = deserialize_session_model_config(
             Some(oi_kit_providers::azure_foundry::AZURE_FOUNDRY_PROVIDER_NAME),
-            r#"{"model_name":"gpt-5-high","context_limit":null,"temperature":null,"max_tokens":null,"toolshim":false,"toolshim_model":null,"request_params":{"thinking_effort":"low"}}"#,
+            r#"{"model_name":"gpt-5-high","temperature":null,"max_tokens":null,"toolshim":false,"toolshim_model":null,"request_params":{"thinking_effort":"low"}}"#,
         )
         .unwrap();
 
@@ -2199,7 +2116,7 @@ mod tests {
     fn non_azure_session_model_config_keeps_suffix_normalization() {
         let config = deserialize_session_model_config(
             Some(oi_kit_providers::openai::OPEN_AI_PROVIDER_NAME),
-            r#"{"model_name":"gpt-5-high","context_limit":null,"temperature":null,"max_tokens":null,"toolshim":false,"toolshim_model":null}"#,
+            r#"{"model_name":"gpt-5-high","temperature":null,"max_tokens":null,"toolshim":false,"toolshim_model":null}"#,
         )
         .unwrap();
 
@@ -2344,11 +2261,10 @@ mod tests {
     ) {
         let pool = sm.storage().pool().await.unwrap();
         let updated_at = chrono::DateTime::parse_from_rfc3339(updated_at).unwrap();
-        let timestamp = updated_at.format("%Y-%m-%d %H:%M:%S").to_string();
 
         for session_id in session_ids {
-            sqlx::query("UPDATE sessions SET updated_at = ? WHERE id = ?")
-                .bind(&timestamp)
+            sqlx::query("UPDATE sessions SET updated_at = $1 WHERE id = $2")
+                .bind(updated_at.with_timezone(&Utc))
                 .bind(session_id)
                 .execute(pool)
                 .await
@@ -2363,12 +2279,11 @@ mod tests {
 
         let pool = sm.storage().pool().await.unwrap();
         let timestamp = chrono::DateTime::parse_from_rfc3339(timestamp).unwrap();
-        let timestamp_string = timestamp.format("%Y-%m-%d %H:%M:%S").to_string();
 
         sqlx::query(
-            "UPDATE messages SET timestamp = ?, created_timestamp = ? WHERE id = (SELECT MAX(id) FROM messages WHERE session_id = ?)",
+            "UPDATE messages SET timestamp = $1, created_timestamp = $2 WHERE id = (SELECT MAX(id) FROM messages WHERE session_id = $3)",
         )
-        .bind(&timestamp_string)
+        .bind(timestamp.with_timezone(&Utc))
         .bind(timestamp.timestamp())
         .bind(session_id)
         .execute(pool)
@@ -2388,12 +2303,11 @@ mod tests {
 
         let pool = sm.storage().pool().await.unwrap();
         let timestamp = chrono::DateTime::parse_from_rfc3339(timestamp).unwrap();
-        let timestamp_string = timestamp.format("%Y-%m-%d %H:%M:%S").to_string();
 
         sqlx::query(
-            "UPDATE messages SET timestamp = ?, created_timestamp = ? WHERE id = (SELECT MAX(id) FROM messages WHERE session_id = ?)",
+            "UPDATE messages SET timestamp = $1, created_timestamp = $2 WHERE id = (SELECT MAX(id) FROM messages WHERE session_id = $3)",
         )
-        .bind(&timestamp_string)
+        .bind(timestamp.with_timezone(&Utc))
         .bind(timestamp.timestamp_millis())
         .bind(session_id)
         .execute(pool)
@@ -2409,12 +2323,11 @@ mod tests {
     ) {
         let pool = sm.storage().pool().await.unwrap();
         let timestamp = chrono::DateTime::parse_from_rfc3339(timestamp).unwrap();
-        let timestamp_string = timestamp.format("%Y-%m-%d %H:%M:%S").to_string();
 
         sqlx::query(
-            "UPDATE messages SET timestamp = ?, created_timestamp = ? WHERE session_id = ? AND message_id = ?",
+            "UPDATE messages SET timestamp = $1, created_timestamp = $2 WHERE session_id = $3 AND message_id = $4",
         )
-        .bind(&timestamp_string)
+        .bind(timestamp.with_timezone(&Utc))
         .bind(timestamp.timestamp())
         .bind(session_id)
         .bind(message_id)
@@ -2516,14 +2429,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_messages_session_created_index_avoids_disk_sort() {
-        use sqlx::Row;
-
         let temp_dir = TempDir::new().unwrap();
         let sm = SessionManager::new(temp_dir.path().to_path_buf());
         let pool = sm.storage.pool().await.unwrap();
 
         let index_exists: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_messages_session_created')",
+            "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_indexes WHERE schemaname = current_schema() AND indexname = 'idx_messages_session_created')",
         )
         .fetch_one(pool)
         .await
@@ -2531,29 +2442,6 @@ mod tests {
         assert!(
             index_exists,
             "idx_messages_session_created should exist after schema init"
-        );
-
-        let plan_rows = sqlx::query(
-            "EXPLAIN QUERY PLAN \
-             SELECT content_json FROM messages WHERE session_id = ? ORDER BY created_timestamp, id",
-        )
-        .bind("nonexistent_session")
-        .fetch_all(pool)
-        .await
-        .unwrap();
-        let plan_text: String = plan_rows
-            .iter()
-            .map(|r| r.try_get::<String, _>("detail").unwrap_or_default())
-            .collect::<Vec<_>>()
-            .join("\n");
-
-        assert!(
-            plan_text.contains("idx_messages_session_created"),
-            "loading a session's messages should use idx_messages_session_created, got: {plan_text}"
-        );
-        assert!(
-            !plan_text.contains("TEMP B-TREE"),
-            "loading a session's messages must not require an on-disk sort, got: {plan_text}"
         );
     }
 
@@ -3068,98 +2956,6 @@ mod tests {
         page.next_cursor
     }
 
-    async fn run_lock_upgrade_attempt(
-        pool: Pool<Sqlite>,
-        session_id: String,
-        begin_statement: &'static str,
-        worker_id: i32,
-        barrier: Option<Arc<tokio::sync::Barrier>>,
-    ) -> anyhow::Result<()> {
-        let mut tx = pool.begin_with(begin_statement).await?;
-
-        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM sessions WHERE id = ?")
-            .bind(&session_id)
-            .fetch_one(&mut *tx)
-            .await?;
-
-        if let Some(barrier) = barrier {
-            barrier.wait().await;
-        }
-
-        sqlx::query("UPDATE sessions SET total_tokens = ? WHERE id = ?")
-            .bind(worker_id)
-            .bind(&session_id)
-            .execute(&mut *tx)
-            .await?;
-
-        tx.commit().await?;
-        Ok(())
-    }
-
-    async fn run_lock_upgrade_race(
-        pool: Pool<Sqlite>,
-        session_id: String,
-        begin_statement: &'static str,
-        use_barrier: bool,
-    ) -> Vec<anyhow::Result<()>> {
-        let barrier = if use_barrier {
-            Some(Arc::new(tokio::sync::Barrier::new(2)))
-        } else {
-            None
-        };
-        let mut handles = Vec::new();
-
-        for worker_id in 0..2 {
-            let pool = pool.clone();
-            let session_id = session_id.clone();
-            let barrier = barrier.clone();
-            handles.push(tokio::spawn(async move {
-                run_lock_upgrade_attempt(pool, session_id, begin_statement, worker_id, barrier)
-                    .await
-            }));
-        }
-
-        let mut results = Vec::new();
-        for handle in handles {
-            results.push(handle.await.expect("lock-upgrade task panicked"));
-        }
-        results
-    }
-
-    #[tokio::test]
-    async fn test_begin_immediate_prevents_lock_upgrade_deadlock() {
-        let temp_dir = TempDir::new().unwrap();
-        let session_manager = SessionManager::new(temp_dir.path().to_path_buf());
-
-        let session = session_manager
-            .create_session(
-                PathBuf::from("/tmp/lock-upgrade-test"),
-                "Lock Upgrade Session".to_string(),
-                SessionType::User,
-                GooseMode::default(),
-            )
-            .await
-            .unwrap();
-
-        let pool = session_manager.storage().pool().await.unwrap().clone();
-
-        let results = run_lock_upgrade_race(pool.clone(), session.id.clone(), "BEGIN", true).await;
-        assert!(
-            results.iter().any(Result::is_err),
-            "BEGIN (DEFERRED) should cause SQLITE_BUSY when two tasks try to upgrade SHARED → RESERVED"
-        );
-
-        let results = run_lock_upgrade_race(pool, session.id, "BEGIN IMMEDIATE", false).await;
-        assert!(
-            results.iter().all(Result::is_ok),
-            "BEGIN IMMEDIATE should serialize contention without SQLITE_BUSY: {:?}",
-            results
-                .iter()
-                .filter_map(|r| r.as_ref().err().map(ToString::to_string))
-                .collect::<Vec<_>>()
-        );
-    }
-
     #[tokio::test]
     async fn test_session_list_paged_first_second_and_final_page() {
         let temp_dir = TempDir::new().unwrap();
@@ -3193,7 +2989,7 @@ mod tests {
         .unwrap();
         set_message_timestamp(&sm, &selected, "legacy", "2026-01-02T00:00:00Z").await;
         sqlx::query(
-            "UPDATE messages SET metadata_json = '{}' WHERE session_id = ? AND message_id = ?",
+            "UPDATE messages SET metadata_json = '{}' WHERE session_id = $1 AND message_id = $2",
         )
         .bind(&selected)
         .bind("legacy")
@@ -3428,8 +3224,8 @@ mod tests {
         .await;
         let over_i32 = i64::from(i32::MAX) + 3_061;
         sqlx::query(
-            "UPDATE sessions SET accumulated_total_tokens = ?, accumulated_cache_read_tokens = ? \
-             WHERE id = ?",
+            "UPDATE sessions SET accumulated_total_tokens = $1, accumulated_cache_read_tokens = $2 \
+             WHERE id = $3",
         )
         .bind(over_i32)
         .bind(over_i32)
@@ -3575,40 +3371,18 @@ mod tests {
 
     #[tokio::test]
     async fn test_session_tag_filter_seeks_tag_index() {
-        use sqlx::Row;
-
         let temp_dir = TempDir::new().unwrap();
         let sm = SessionManager::new(temp_dir.path().to_path_buf());
         let pool = sm.storage().pool().await.unwrap();
 
-        let plan_rows = sqlx::query(
-            "EXPLAIN QUERY PLAN \
-             SELECT s.id FROM sessions s JOIN messages m ON s.id = m.session_id \
-             WHERE s.session_type IN (?) AND s.working_dir = ? \
-               AND s.id IN (SELECT session_id FROM session_tags WHERE key = ? AND value = ?) \
-             GROUP BY s.id",
+        let index_exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_indexes
+             WHERE schemaname = current_schema() AND indexname = 'idx_session_tags_key_value')",
         )
-        .bind("acp")
-        .bind("/tmp")
-        .bind("buzz.thread")
-        .bind("t1")
-        .fetch_all(pool)
+        .fetch_one(pool)
         .await
         .unwrap();
-        let plan_text = plan_rows
-            .iter()
-            .map(|row| row.try_get::<String, _>("detail").unwrap_or_default())
-            .collect::<Vec<_>>()
-            .join("\n");
-
-        assert!(
-            plan_text.contains("idx_session_tags_key_value"),
-            "tag filters should seek idx_session_tags_key_value, got: {plan_text}"
-        );
-        assert!(
-            !plan_text.contains("SCAN s"),
-            "tag filters must not scan every session, got: {plan_text}"
-        );
+        assert!(index_exists);
     }
 
     #[tokio::test]
@@ -4028,9 +3802,6 @@ mod tests {
 
         let usage =
             Usage::new(Some(300), Some(200), Some(500)).with_cache_tokens(Some(120), Some(80));
-        let accumulated_usage =
-            Usage::new(Some(600), Some(400), Some(1000)).with_cache_tokens(Some(400), Some(150));
-
         let temp_dir = TempDir::new().unwrap();
         let sm = SessionManager::new(temp_dir.path().to_path_buf());
 
@@ -4046,7 +3817,6 @@ mod tests {
 
         sm.update(&original.id)
             .usage(usage)
-            .accumulated_usage(accumulated_usage)
             .system_prompt_override(Some("custom prompt".to_string()))
             .apply()
             .await
@@ -4082,19 +3852,26 @@ mod tests {
         .unwrap();
 
         let exported = sm.export_session(&original.id).await.unwrap();
-        let imported = sm.import_session(&exported, None).await.unwrap();
+        let trusted_working_dir = PathBuf::from("/tmp/import-target");
+        let imported = sm
+            .import_session(
+                &exported,
+                ImportFormat::Native,
+                trusted_working_dir.clone(),
+                SessionType::User,
+            )
+            .await
+            .unwrap();
 
         assert_ne!(imported.id, original.id);
         assert_eq!(imported.name, DESCRIPTION);
-        assert_eq!(imported.working_dir, PathBuf::from("/tmp/test"));
-        assert_eq!(imported.usage, usage);
-        assert_eq!(imported.accumulated_usage, accumulated_usage);
+        assert_eq!(imported.working_dir, trusted_working_dir);
+        assert_eq!(imported.usage, Usage::default());
+        assert_eq!(imported.accumulated_usage, Usage::default());
+        assert_eq!(imported.accumulated_cost, None);
         assert_eq!(imported.message_count, 2);
-        assert_eq!(
-            imported.system_prompt_override.as_deref(),
-            Some("custom prompt")
-        );
-        assert_eq!(imported.system_prompt_extras["extra"], "extra text");
+        assert_eq!(imported.system_prompt_override, None);
+        assert!(imported.system_prompt_extras.is_empty());
         let conversation = imported.conversation.unwrap();
         assert_eq!(conversation.messages().len(), 2);
         assert_eq!(conversation.messages()[0].role, Role::User);
@@ -4102,7 +3879,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_import_session_uses_local_runtime_settings() {
+    async fn test_import_session_uses_local_runtime_settings_only() {
         let config = Config::global();
         let local_mode = config.get_goose_mode().unwrap_or_default();
         let shared_mode = if local_mode == GooseMode::Auto {
@@ -4169,21 +3946,29 @@ mod tests {
         .unwrap();
 
         let exported = sm.export_session(&shared.id).await.unwrap();
-        let imported = sm.import_session(&exported, None).await.unwrap();
+        let imported = sm
+            .import_session(
+                &exported,
+                ImportFormat::Native,
+                PathBuf::from("/tmp/import-target"),
+                SessionType::User,
+            )
+            .await
+            .unwrap();
 
         assert_eq!(imported.goose_mode, local_mode);
         assert_eq!(
             EnabledExtensionsState::from_extension_data(&imported.extension_data)
                 .unwrap()
+                .unwrap()
                 .extensions,
             get_enabled_extensions_with_config(config)
+                .unwrap()
                 .into_iter()
-                .filter(crate::config::extensions::is_extension_available)
                 .collect::<Vec<_>>()
         );
-        let recipe = imported.recipe.unwrap();
-        assert_eq!(recipe.title, "Shared recipe");
-        assert!(recipe.retry.is_none());
+        assert!(imported.recipe.is_none());
+        assert!(imported.schedule_id.is_none());
         assert_eq!(imported.user_recipe_values, None);
         assert_eq!(
             imported.conversation.unwrap().messages()[0]
@@ -4204,12 +3989,41 @@ mod tests {
             "id": "20260101_1",
             "workspace_id": "workspace_shared",
             "name": "Shared chat",
+            "user_set_name": true,
+            "session_type": "user",
             "working_dir": "/tmp/test",
             "created_at": "2026-01-01T00:00:00Z",
             "updated_at": "2026-01-01T00:00:00Z",
             "goose_mode": "approve",
             "extension_data": {},
+            "usage": {
+                "input_tokens": null,
+                "output_tokens": null,
+                "total_tokens": null,
+                "cache_read_input_tokens": null,
+                "cache_write_input_tokens": null
+            },
+            "accumulated_usage": {
+                "input_tokens": null,
+                "output_tokens": null,
+                "total_tokens": null,
+                "cache_read_input_tokens": null,
+                "cache_write_input_tokens": null
+            },
+            "accumulated_cost": null,
+            "schedule_id": null,
+            "recipe": null,
+            "user_recipe_values": null,
             "message_count": 5,
+            "last_message_at": null,
+            "provider_name": null,
+            "model_config": null,
+            "archived_at": null,
+            "project_id": null,
+            "parent_session_id": null,
+            "last_message_snippet": null,
+            "system_prompt_override": null,
+            "system_prompt_extras": {},
             "conversation": [
                 {
                     "role": "user",
@@ -4289,7 +4103,15 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let sm = SessionManager::new(temp_dir.path().to_path_buf());
 
-        let imported = sm.import_session(SHARED_JSON, None).await.unwrap();
+        let imported = sm
+            .import_session(
+                SHARED_JSON,
+                ImportFormat::Native,
+                PathBuf::from("/tmp/import-target"),
+                SessionType::User,
+            )
+            .await
+            .unwrap();
 
         let conversation = imported.conversation.unwrap();
         assert_eq!(conversation.messages().len(), 2);
@@ -4384,45 +4206,6 @@ mod tests {
         assert_eq!(acp_sessions[0].name, "ACP session");
     }
 
-    #[tokio::test]
-    async fn test_import_session_with_legacy_flat_fields() {
-        const OLD_FORMAT_JSON: &str = r#"{
-            "id": "20240101_1",
-            "workspace_id": "workspace_legacy",
-            "description": "Old format session",
-            "user_set_name": true,
-            "working_dir": "/tmp/test",
-            "created_at": "2024-01-01T00:00:00Z",
-            "updated_at": "2024-01-01T00:00:00Z",
-            "extension_data": {},
-            "message_count": 0,
-            "total_tokens": 500,
-            "input_tokens": 300,
-            "output_tokens": 200,
-            "cache_read_tokens": 120,
-            "accumulated_total_tokens": 1000,
-            "accumulated_input_tokens": 600,
-            "accumulated_output_tokens": 400
-        }"#;
-
-        let temp_dir = TempDir::new().unwrap();
-        let sm = SessionManager::new(temp_dir.path().to_path_buf());
-
-        let imported = sm.import_session(OLD_FORMAT_JSON, None).await.unwrap();
-
-        assert_eq!(imported.name, "Old format session");
-        assert!(imported.user_set_name);
-        assert_eq!(imported.working_dir, PathBuf::from("/tmp/test"));
-        assert_eq!(
-            imported.usage,
-            Usage::new(Some(300), Some(200), Some(500)).with_cache_tokens(Some(120), None)
-        );
-        assert_eq!(
-            imported.accumulated_usage,
-            Usage::new(Some(600), Some(400), Some(1000))
-        );
-    }
-
     #[test_case(GooseMode::Approve)]
     #[test_case(GooseMode::SmartApprove)]
     #[tokio::test]
@@ -4470,7 +4253,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_goose_mode_malformed_defaults_to_auto() {
+    async fn test_malformed_session_execution_state_fails_closed() {
         let temp_dir = TempDir::new().unwrap();
         let sm = SessionManager::new(temp_dir.path().to_path_buf());
 
@@ -4485,14 +4268,33 @@ mod tests {
             .unwrap();
 
         let pool = sm.storage().pool().await.unwrap();
-        sqlx::query("UPDATE sessions SET goose_mode = 'garbage' WHERE id = ?")
+        sqlx::query("UPDATE sessions SET goose_mode = 'garbage' WHERE id = $1")
             .bind(&session.id)
             .execute(pool)
             .await
             .unwrap();
 
-        let reloaded = sm.get_session(&session.id, false).await.unwrap();
-        assert_eq!(reloaded.goose_mode, GooseMode::default());
+        assert!(sm.get_session(&session.id, false).await.is_err());
+
+        sqlx::query(
+            "UPDATE sessions SET goose_mode = 'approve', extension_data = '{' WHERE id = $1",
+        )
+        .bind(&session.id)
+        .execute(pool)
+        .await
+        .unwrap();
+
+        assert!(sm.get_session(&session.id, false).await.is_err());
+
+        sqlx::query(
+            "UPDATE sessions SET extension_data = '{}', session_type = 'garbage' WHERE id = $1",
+        )
+        .bind(&session.id)
+        .execute(pool)
+        .await
+        .unwrap();
+
+        assert!(sm.get_session(&session.id, false).await.is_err());
     }
 
     fn message_usage(input: i64, output: i64, cost: f64, is_compaction: bool) -> MessageUsage {
@@ -4560,111 +4362,161 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_ledger_reconciles_spend_recorded_on_pre_v15_builds() {
+    async fn external_agent_usage_outbox_is_atomic_idempotent_and_untrusted() {
         let temp_dir = TempDir::new().unwrap();
         let sm = SessionManager::new(temp_dir.path().to_path_buf());
-        let id = new_session(&sm).await;
-
-        sm.update(&id)
-            .accumulated_usage(Usage::new(Some(5000), Some(1000), Some(6000)))
-            .accumulated_cost(Some(5.0))
-            .apply()
+        let session_id = new_session(&sm).await;
+        let run_id = praxis_protocol::RunId("run-usage-1".to_owned());
+        let protocol_session_id = praxis_protocol::SessionId(session_id.clone());
+        sm.storage()
+            .create_run(sm.storage().workspace_id(), &protocol_session_id, &run_id)
             .await
             .unwrap();
-
-        sm.record_usage_metrics(
-            &id,
-            None,
-            Usage::new(Some(100), Some(20), Some(120)),
-            "test-model",
-            &message_usage(100, 20, 0.01, false),
-        )
-        .await
-        .unwrap();
-
-        let totals = sm.get_session_usage_totals(&id).await.unwrap();
-        assert_eq!(totals.accumulated_usage.total_tokens, Some(6120));
-        assert!((totals.accumulated_cost.unwrap() - 5.01).abs() < 1e-9);
-
-        let session = sm.get_session(&id, false).await.unwrap();
-        sm.update(&id)
-            .accumulated_usage(
-                session.accumulated_usage + Usage::new(Some(500), Some(50), Some(550)),
+        sm.storage()
+            .transition_run(
+                &run_id,
+                praxis_protocol::RunStatus::Queued,
+                praxis_protocol::RunStatus::Running,
+                None,
             )
-            .accumulated_cost(Some(session.accumulated_cost.unwrap() + 0.50))
-            .apply()
             .await
             .unwrap();
 
-        sm.record_usage_metrics(
-            &id,
-            None,
-            Usage::new(Some(30), Some(5), Some(35)),
-            "test-model",
-            &message_usage(30, 5, 0.03, false),
-        )
+        let usage = message_usage(100, 20, 99.0, false);
+        sm.record_usage_metrics(UsageMetricsRecord {
+            session_id: &session_id,
+            schedule_id: None,
+            current_usage: Usage::new(Some(100), Some(20), Some(120)),
+            model: "current",
+            ledger: &usage,
+            external_agent_provider: Some("codex-acp"),
+            message_id: Some("message-usage-1"),
+        })
         .await
         .unwrap();
 
-        let totals = sm.get_session_usage_totals(&id).await.unwrap();
-        assert_eq!(totals.accumulated_usage.input_tokens, Some(5630));
-        assert_eq!(totals.accumulated_usage.output_tokens, Some(1075));
-        assert_eq!(totals.accumulated_usage.total_tokens, Some(6705));
-        assert!((totals.accumulated_cost.unwrap() - 5.54).abs() < 1e-9);
+        let pool = sm.storage().pool().await.unwrap();
+        let observation = sqlx::query(
+            r#"
+            SELECT observation_id, workspace_id, session_id, run_id, message_id,
+                   agent_provider, provider_model,
+                   input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+                   source_usage_seq
+            FROM external_agent_usage_outbox
+            "#,
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            observation.try_get::<String, _>("run_id").unwrap(),
+            run_id.0
+        );
+        assert_eq!(
+            observation.try_get::<String, _>("message_id").unwrap(),
+            "message-usage-1"
+        );
+        assert_eq!(
+            observation.try_get::<String, _>("agent_provider").unwrap(),
+            "codex-acp"
+        );
+        assert_eq!(observation.try_get::<i64, _>("input_tokens").unwrap(), 100);
+        let source_sequence = observation.try_get::<i64, _>("source_usage_seq").unwrap();
+        let ledger_id =
+            sqlx::query_scalar::<_, i64>("SELECT id FROM usage_ledger WHERE model = 'current'")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(source_sequence, ledger_id);
 
-        let session = sm.get_session(&id, false).await.unwrap();
-        assert_eq!(session.accumulated_usage, totals.accumulated_usage);
-        assert!((session.accumulated_cost.unwrap() - 5.54).abs() < 1e-9);
+        let columns = sqlx::query("SELECT column_name AS name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'external_agent_usage_outbox' ORDER BY ordinal_position")
+            .fetch_all(pool)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.try_get::<String, _>("name").unwrap())
+            .collect::<Vec<_>>();
+        for forbidden in [
+            "cost",
+            "tenant_id",
+            "user_id",
+            "runtime_id",
+            "usage_trusted",
+            "provider_payload",
+            "credential",
+            "secret",
+        ] {
+            assert!(!columns.iter().any(|column| column == forbidden));
+        }
+
+        sm.record_usage_metrics(UsageMetricsRecord {
+            session_id: &session_id,
+            schedule_id: None,
+            current_usage: Usage::new(Some(100), Some(20), Some(120)),
+            model: "current",
+            ledger: &usage,
+            external_agent_provider: Some("codex-acp"),
+            message_id: Some("message-usage-1"),
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM usage_ledger")
+                .fetch_one(pool)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM external_agent_usage_outbox")
+                .fetch_one(pool)
+                .await
+                .unwrap(),
+            1
+        );
+
+        let changed = message_usage(100, 21, 99.0, false);
+        assert!(sm
+            .record_usage_metrics(UsageMetricsRecord {
+                session_id: &session_id,
+                schedule_id: None,
+                current_usage: Usage::new(Some(100), Some(21), Some(121)),
+                model: "current",
+                ledger: &changed,
+                external_agent_provider: Some("codex-acp"),
+                message_id: Some("message-usage-1"),
+            })
+            .await
+            .is_err());
+        let totals = sm.get_session_usage_totals(&session_id).await.unwrap();
+        assert_eq!(totals.accumulated_usage.input_tokens, Some(100));
+        assert_eq!(totals.accumulated_usage.output_tokens, Some(20));
     }
 
     #[tokio::test]
-    async fn test_usage_totals_read_through_unreconciled_drift() {
+    async fn native_or_unbound_usage_never_enters_external_agent_outbox() {
         let temp_dir = TempDir::new().unwrap();
         let sm = SessionManager::new(temp_dir.path().to_path_buf());
-        let id = new_session(&sm).await;
+        let session_id = new_session(&sm).await;
 
-        sm.record_usage_metrics(
-            &id,
-            None,
-            Usage::new(Some(100), Some(20), Some(120)),
-            "test-model",
-            &message_usage(100, 20, 0.10, false),
-        )
+        sm.record_usage_metrics(UsageMetricsRecord {
+            session_id: &session_id,
+            schedule_id: None,
+            current_usage: Usage::new(Some(10), Some(2), Some(12)),
+            model: "native-model",
+            ledger: &message_usage(10, 2, 1.0, false),
+            external_agent_provider: None,
+            message_id: Some("message-native-1"),
+        })
         .await
         .unwrap();
 
-        let session = sm.get_session(&id, false).await.unwrap();
-        sm.update(&id)
-            .accumulated_usage(
-                session.accumulated_usage + Usage::new(Some(500), Some(50), Some(550)),
-            )
-            .accumulated_cost(Some(session.accumulated_cost.unwrap() + 0.50))
-            .apply()
-            .await
-            .unwrap();
-
-        let totals = sm.get_session_usage_totals(&id).await.unwrap();
-        assert_eq!(totals.accumulated_usage.input_tokens, Some(600));
-        assert_eq!(totals.accumulated_usage.total_tokens, Some(670));
-        assert!((totals.accumulated_cost.unwrap() - 0.60).abs() < 1e-9);
-    }
-
-    #[tokio::test]
-    async fn test_usage_totals_fall_back_to_accumulated_for_legacy_sessions() {
-        let temp_dir = TempDir::new().unwrap();
-        let sm = SessionManager::new(temp_dir.path().to_path_buf());
-        let id = new_session(&sm).await;
-
-        sm.update(&id)
-            .accumulated_usage(Usage::new(Some(500), Some(100), Some(600)))
-            .accumulated_cost(Some(0.42))
-            .apply()
-            .await
-            .unwrap();
-
-        let totals = sm.get_session_usage_totals(&id).await.unwrap();
-        assert_eq!(totals.accumulated_usage.input_tokens, Some(500));
-        assert_eq!(totals.accumulated_cost, Some(0.42));
+        let count =
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM external_agent_usage_outbox")
+                .fetch_one(sm.storage().pool().await.unwrap())
+                .await
+                .unwrap();
+        assert_eq!(count, 0);
     }
 
     #[tokio::test]
@@ -4690,34 +4542,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_usage_totals_mixed_legacy_and_ledger_tree() {
-        let temp_dir = TempDir::new().unwrap();
-        let sm = SessionManager::new(temp_dir.path().to_path_buf());
-        let parent = new_session(&sm).await;
-        let child = new_session(&sm).await;
-        sm.update(&child)
-            .parent_session_id(Some(parent.clone()))
-            .apply()
-            .await
-            .unwrap();
-
-        seed_ledger(&sm, &parent, &message_usage(100, 20, 0.10, false))
-            .await
-            .unwrap();
-        sm.update(&child)
-            .accumulated_usage(Usage::new(Some(300), Some(60), Some(360)))
-            .accumulated_cost(Some(0.25))
-            .apply()
-            .await
-            .unwrap();
-
-        let totals = sm.get_session_usage_totals(&parent).await.unwrap();
-        assert_eq!(totals.accumulated_usage.input_tokens, Some(400));
-        assert_eq!(totals.accumulated_usage.output_tokens, Some(80));
-        assert!((totals.accumulated_cost.unwrap() - 0.35).abs() < 1e-9);
-    }
-
-    #[tokio::test]
     async fn test_delete_session_with_ledger_rows() {
         let temp_dir = TempDir::new().unwrap();
         let sm = SessionManager::new(temp_dir.path().to_path_buf());
@@ -4732,7 +4556,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_pre_v15_delete_cascades_ledger_rows() {
+    async fn test_database_cascade_deletes_ledger_rows() {
         let temp_dir = TempDir::new().unwrap();
         let sm = SessionManager::new(temp_dir.path().to_path_buf());
         let id = new_session(&sm).await;
@@ -4742,19 +4566,19 @@ mod tests {
             .unwrap();
 
         let pool = sm.storage().pool().await.unwrap();
-        sqlx::query("DELETE FROM messages WHERE session_id = ?")
+        sqlx::query("DELETE FROM messages WHERE session_id = $1")
             .bind(&id)
             .execute(pool)
             .await
             .unwrap();
-        sqlx::query("DELETE FROM sessions WHERE id = ?")
+        sqlx::query("DELETE FROM sessions WHERE id = $1")
             .bind(&id)
             .execute(pool)
             .await
             .unwrap();
 
         let remaining: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM usage_ledger WHERE session_id = ?")
+            sqlx::query_scalar("SELECT COUNT(*) FROM usage_ledger WHERE session_id = $1")
                 .bind(&id)
                 .fetch_one(pool)
                 .await

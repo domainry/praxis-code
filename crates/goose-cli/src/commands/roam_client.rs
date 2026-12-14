@@ -66,7 +66,7 @@ pub async fn run_interactive(stream: RoamingClientStream, agent_label: String) -
                 .build_session(cwd)
                 .block_task()
                 .run_until(async |mut session| {
-                    tracing::debug!(session_id = ?session.session_id(), "roam client: session created");
+                    tracing::debug!("roam client: session created");
                     let mut stdin = BufReader::new(tokio::io::stdin()).lines();
                     loop {
                         eprint!("› ");
@@ -85,16 +85,16 @@ pub async fn run_interactive(stream: RoamingClientStream, agent_label: String) -
                         session.send_prompt(line)?;
                         // Drain updates until the turn completes; chunks are
                         // rendered live via the notification handler above.
-                        if let Err(error) = session.read_to_string().await {
-                            eprintln!("\nturn failed: {}", error.message);
+                        if session.read_to_string().await.is_err() {
+                            eprintln!("\nturn failed");
                         }
                         println!();
                     }
                     Ok(())
                 })
                 .await;
-            if let Err(e) = &result {
-                tracing::warn!("roam client: session ended with error: {e:?}");
+            if result.is_err() {
+                tracing::warn!("roam client: session ended with error");
             }
             result
         })

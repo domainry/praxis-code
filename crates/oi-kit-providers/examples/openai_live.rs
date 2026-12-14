@@ -21,8 +21,12 @@ async fn primary_websocket(client: &OpenAiLiveClient) -> Result<()> {
     connected.close().await
 }
 
-fn main() {
-    let _ = OpenAiLiveClient::from_env;
+fn main() -> Result<()> {
+    let api_key = std::env::args()
+        .nth(1)
+        .ok_or_else(|| anyhow::anyhow!("usage: openai_live <api-key>"))?;
+    let _client = OpenAiLiveClient::new(api_key);
     #[cfg(feature = "live-websocket")]
     let _ = primary_websocket;
+    Ok(())
 }

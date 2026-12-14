@@ -2,6 +2,7 @@ use crate::api_client::{ApiClient, AuthMethod};
 use crate::base::MessageStream;
 use crate::conversation::message::Message;
 use crate::errors::ProviderError;
+use crate::http_status::read_json_response;
 use crate::openai_compatible::handle_status;
 use crate::retry::ProviderRetry;
 
@@ -120,7 +121,7 @@ impl Provider for GoogleProvider {
 
         loop {
             let response = self.api_client.request(&path).response_get().await?;
-            let json: Value = handle_status(response).await?.json().await?;
+            let json: Value = read_json_response(handle_status(response).await?).await?;
             let page_models = json
                 .get("models")
                 .and_then(Value::as_array)
@@ -172,8 +173,8 @@ impl Provider for GoogleProvider {
         let response = self
             .with_retry(|| async { self.post_stream(model_config, &payload).await })
             .await
-            .inspect_err(|e| {
-                let _ = log.error(e);
+            .inspect_err(|_| {
+                let _ = log.request_failed();
             })?;
 
         let stream = response.bytes_stream().map_err(io::Error::other);

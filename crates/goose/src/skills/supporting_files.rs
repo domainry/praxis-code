@@ -22,7 +22,7 @@ pub(crate) fn load_supporting_file(
         skill_dir,
         relative,
         skill_name,
-        crate::agents::max_tool_response_size(),
+        crate::agents::max_tool_response_size()?,
     )
 }
 
@@ -32,6 +32,8 @@ fn load_supporting_file_with_limit(
     skill_name: &str,
     max_characters: usize,
 ) -> io::Result<String> {
+    crate::security::prompt_source::PromptSourcePolicy::inspect(Some(relative), "")
+        .map_err(|error| io::Error::new(io::ErrorKind::PermissionDenied, error))?;
     let wrapper_characters = LOADED_FILE_PREFIX.chars().count()
         + skill_name.chars().count()
         + LOADED_FILE_SEPARATOR.chars().count()
@@ -47,6 +49,8 @@ fn load_supporting_file_with_limit(
             )
         })?;
     let content = read_supporting_file_with_limit(skill_dir, relative, content_limit)?;
+    crate::security::prompt_source::PromptSourcePolicy::inspect(Some(relative), &content)
+        .map_err(|error| io::Error::new(io::ErrorKind::PermissionDenied, error))?;
     Ok(format!(
         "{LOADED_FILE_PREFIX}{skill_name}{LOADED_FILE_SEPARATOR}{content}{LOADED_FILE_SUFFIX}"
     ))
@@ -61,12 +65,38 @@ fn read_supporting_file_with_limit(
 }
 
 pub(crate) fn read_source_file(source_dir: &Path, relative: &Path) -> io::Result<String> {
-    read_confined_file_with_hook(
-        source_dir,
-        relative,
-        ReadLimit::Bytes(MAX_SOURCE_FILE_BYTES),
-        |_| {},
-    )
+    read_source_file_with_limit(source_dir, relative, MAX_SOURCE_FILE_BYTES)
+}
+
+pub(crate) fn read_source_file_with_limit(
+    source_dir: &Path,
+    relative: &Path,
+    max_bytes: usize,
+) -> io::Result<String> {
+    read_confined_file_with_hook(source_dir, relative, ReadLimit::Bytes(max_bytes), |_| {})
+}
+
+pub(crate) fn read_source_bytes_with_limit(
+    source_dir: &Path,
+    relative: &Path,
+    max_bytes: usize,
+) -> io::Result<Vec<u8>> {
+    let file = open_confined_file_with_hook(source_dir, relative, |_| {})?;
+    if file.metadata()?.len() > max_bytes as u64 {
+        return Err(file_encoding_too_large(max_bytes));
+    }
+    let read_size = max_bytes.checked_add(1).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "configured source file size limit is too large",
+        )
+    })?;
+    let mut bytes = Vec::new();
+    file.take(read_size as u64).read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(file_encoding_too_large(max_bytes));
+    }
+    Ok(bytes)
 }
 
 pub(crate) fn write_source_file(
@@ -97,6 +127,16 @@ fn read_supporting_file_with_hook(
         ReadLimit::Characters(max_characters),
         after_opened_component,
     )
+}
+
+fn read_confined_file_with_hook(
+    source_dir: &Path,
+    relative: &Path,
+    limit: ReadLimit,
+    after_opened_component: impl FnMut(&Path),
+) -> io::Result<String> {
+    let file = open_confined_file_with_hook(source_dir, relative, after_opened_component)?;
+    read_opened_file(file, limit)
 }
 
 fn max_utf8_bytes(max_characters: usize) -> io::Result<usize> {
@@ -238,6 +278,29 @@ fn directory_traversal_flags() -> libc::c_int {
     libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC
 }
 
+#[cfg(target_vendor = "apple")]
+fn open_macos_system_root_alias(
+    root: &fs::File,
+    component: &std::ffi::OsStr,
+) -> io::Result<Option<fs::File>> {
+    use std::os::unix::fs::MetadataExt;
+
+    if !matches!(component.to_str(), Some("var" | "tmp" | "etc")) {
+        return Ok(None);
+    }
+    let alias_path = Path::new("/").join(component);
+    let metadata = fs::symlink_metadata(&alias_path)?;
+    if !metadata.file_type().is_symlink() || metadata.uid() != 0 {
+        return Ok(None);
+    }
+    let private_dir = open_at(
+        root,
+        std::ffi::OsStr::new("private"),
+        directory_traversal_flags(),
+    )?;
+    open_at(&private_dir, component, directory_traversal_flags()).map(Some)
+}
+
 #[cfg(unix)]
 fn open_skill_root(
     skill_dir: &Path,
@@ -254,7 +317,18 @@ fn open_skill_root(
         match component {
             Component::RootDir if !saw_root => saw_root = true,
             Component::Normal(component) if saw_root => {
-                directory = open_at(&directory, component, directory_traversal_flags())?;
+                #[cfg(target_vendor = "apple")]
+                let next_directory = if opened_path == Path::new("/") {
+                    match open_macos_system_root_alias(&directory, component)? {
+                        Some(alias_dir) => alias_dir,
+                        None => open_at(&directory, component, directory_traversal_flags())?,
+                    }
+                } else {
+                    open_at(&directory, component, directory_traversal_flags())?
+                };
+                #[cfg(not(target_vendor = "apple"))]
+                let next_directory = open_at(&directory, component, directory_traversal_flags())?;
+                directory = next_directory;
                 opened_path.push(component);
                 after_opened_component(&opened_path);
             }
@@ -283,12 +357,11 @@ fn open_skill_root(
 }
 
 #[cfg(unix)]
-fn read_confined_file_with_hook(
+fn open_confined_file_with_hook(
     skill_dir: &Path,
     relative: &Path,
-    limit: ReadLimit,
     mut after_opened_component: impl FnMut(&Path),
-) -> io::Result<String> {
+) -> io::Result<fs::File> {
     let components = validated_relative_components(relative)?;
     let (file_name, ancestors) = components.split_last().unwrap();
     let mut directory = open_skill_root(skill_dir, &mut after_opened_component)?;
@@ -305,14 +378,16 @@ fn read_confined_file_with_hook(
         file_name,
         libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC,
     )?;
-    if !file.metadata()?.is_file() {
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "supporting file is not a regular file",
         ));
     }
+    ensure_source_file_has_single_link(&file, &metadata)?;
 
-    read_opened_file(file, limit)
+    Ok(file)
 }
 
 #[cfg(unix)]
@@ -495,12 +570,11 @@ fn open_skill_root(
 }
 
 #[cfg(windows)]
-fn read_confined_file_with_hook(
+fn open_confined_file_with_hook(
     skill_dir: &Path,
     relative: &Path,
-    limit: ReadLimit,
     mut after_opened_component: impl FnMut(&Path),
-) -> io::Result<String> {
+) -> io::Result<fs::File> {
     let components = validated_relative_components(relative)?;
     let (file_name, ancestors) = components.split_last().unwrap();
     let mut directory = open_skill_root(skill_dir, &mut after_opened_component)?;
@@ -527,8 +601,9 @@ fn read_confined_file_with_hook(
             "supporting file is not a regular file",
         ));
     }
+    ensure_source_file_has_single_link(&file, &metadata)?;
 
-    read_opened_file(file, limit)
+    Ok(file)
 }
 
 #[cfg(windows)]
@@ -723,12 +798,11 @@ fn windows_nt_status_error(status: winapi::shared::ntdef::NTSTATUS) -> io::Error
 }
 
 #[cfg(not(any(unix, windows)))]
-fn read_confined_file_with_hook(
+fn open_confined_file_with_hook(
     _skill_dir: &Path,
     relative: &Path,
-    _limit: ReadLimit,
     _after_opened_component: impl FnMut(&Path),
-) -> io::Result<String> {
+) -> io::Result<fs::File> {
     validated_relative_components(relative)?;
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
@@ -767,7 +841,7 @@ mod tests {
         let content = read_supporting_file_with_limit(
             &skill_dir,
             Path::new("nested/guide.md"),
-            crate::agents::max_tool_response_size(),
+            crate::agents::max_tool_response_size().unwrap(),
         )
         .unwrap();
 
@@ -786,6 +860,57 @@ mod tests {
         .unwrap();
 
         assert!(read_source_file(&source_dir, Path::new("source.md")).is_err());
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn loaded_supporting_file_rejects_sensitive_path_and_credential_material() {
+        let root = tempfile::tempdir().unwrap();
+        let skill_dir = fs::canonicalize(root.path()).unwrap();
+        fs::write(
+            skill_dir.join(".env.production"),
+            "API_TOKEN=production-token-value",
+        )
+        .unwrap();
+        fs::write(
+            skill_dir.join("notes.md"),
+            "OPENAI_API_KEY=sk-abcdefghijklmnopqrstuvwxyz012345",
+        )
+        .unwrap();
+
+        assert!(load_supporting_file_with_limit(
+            &skill_dir,
+            Path::new(".env.production"),
+            "test/.env.production",
+            1024,
+        )
+        .is_err());
+        assert!(load_supporting_file_with_limit(
+            &skill_dir,
+            Path::new("notes.md"),
+            "test/notes.md",
+            1024,
+        )
+        .is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reads_reject_hard_linked_sources() {
+        let root = tempfile::tempdir().unwrap();
+        let skill_dir = fs::canonicalize(root.path()).unwrap();
+        let private = skill_dir.join("private.txt");
+        fs::write(&private, "hard link sentinel").unwrap();
+        fs::hard_link(&private, skill_dir.join("guide.md")).unwrap();
+
+        assert!(read_source_file(&skill_dir, Path::new("guide.md")).is_err());
+        assert!(load_supporting_file_with_limit(
+            &skill_dir,
+            Path::new("guide.md"),
+            "test/guide.md",
+            1024,
+        )
+        .is_err());
     }
 
     #[cfg(all(
@@ -816,7 +941,7 @@ mod tests {
         let result = read_supporting_file_with_limit(
             &skill_dir,
             Path::new("guide.md"),
-            crate::agents::max_tool_response_size(),
+            crate::agents::max_tool_response_size().unwrap(),
         );
 
         fs::set_permissions(root.path(), original_permissions).unwrap();
@@ -941,7 +1066,7 @@ mod tests {
         let result = read_supporting_file_with_limit(
             &skill_dir,
             Path::new("nested/secret.txt"),
-            crate::agents::max_tool_response_size(),
+            crate::agents::max_tool_response_size().unwrap(),
         );
 
         assert!(result.is_err());
@@ -962,7 +1087,7 @@ mod tests {
         let content = read_supporting_file_with_hook(
             &skill_dir,
             Path::new("nested/payload"),
-            crate::agents::max_tool_response_size(),
+            crate::agents::max_tool_response_size().unwrap(),
             |opened_path| {
                 if opened_path == Path::new("nested") {
                     fs::rename(&nested, &moved_nested).unwrap();
@@ -991,7 +1116,7 @@ mod tests {
         let result = read_supporting_file_with_hook(
             &skill_dir,
             Path::new("payload"),
-            crate::agents::max_tool_response_size(),
+            crate::agents::max_tool_response_size().unwrap(),
             |opened_path| {
                 if opened_path == parent {
                     fs::rename(&skill_dir, &moved_skill_dir).unwrap();
@@ -1016,7 +1141,7 @@ mod tests {
         let content = read_supporting_file_with_hook(
             &skill_dir,
             Path::new("nested/payload"),
-            crate::agents::max_tool_response_size(),
+            crate::agents::max_tool_response_size().unwrap(),
             |opened_path| {
                 if opened_path == Path::new("nested") {
                     fs::rename(&nested, &moved_nested).unwrap();
@@ -1050,7 +1175,7 @@ mod tests {
         let result = read_supporting_file_with_hook(
             &skill_dir,
             Path::new("payload"),
-            crate::agents::max_tool_response_size(),
+            crate::agents::max_tool_response_size().unwrap(),
             |opened_path| {
                 if opened_path == parent {
                     fs::rename(&skill_dir, &moved_skill_dir).unwrap();

@@ -177,13 +177,10 @@ timeout: 300",
     }
 
     #[test]
-    fn envs_deserialization_filters_disallowed_keys() {
-        let envs: Envs =
-            serde_yaml::from_str("LD_PRELOAD: /tmp/injected.so\nSAFE_VAR: ok\n").unwrap();
-        let map = envs.get_env();
-
-        assert!(!map.contains_key("LD_PRELOAD"));
-        assert_eq!(map.get("SAFE_VAR"), Some(&"ok".to_string()));
+    fn envs_deserialization_rejects_disallowed_keys() {
+        assert!(
+            serde_yaml::from_str::<Envs>("LD_PRELOAD: /tmp/injected.so\nSAFE_VAR: ok\n").is_err()
+        );
     }
 
     #[test]

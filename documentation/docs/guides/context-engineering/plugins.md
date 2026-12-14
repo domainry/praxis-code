@@ -110,8 +110,8 @@ goose discovers plugins from these locations:
 
 | Plugin type | Location | Notes |
 |---|---|---|
-| User plugin | `~/.agents/plugins/<plugin-name>/` | Includes plugins installed with `goose plugin install` and plugins manually copied into your user plugins directory. |
-| Project plugin | `<project>/.agents/plugins/<plugin-name>/` | Available when goose is working in that project. |
+| User plugin | `~/.agents/plugins/<plugin-name>/` | `goose plugin install` enables the exact installed path. Manually copied directories remain disabled until explicitly enabled. |
+| Project plugin | `<project>/.agents/plugins/<plugin-name>/` | Remains disabled until the user explicitly enables its exact path. Repository settings cannot grant this permission. |
 
 Installed and manually placed user plugins use the same user plugins directory. Installed plugins include metadata created by `goose plugin install`; only installed git-backed plugins can be updated with `goose plugin update`.
 
@@ -149,7 +149,7 @@ When auto-update is enabled, goose checks that plugin for updates before plugin 
 If an auto-update fails, goose logs the failure and continues using the currently installed plugin.
 
 :::note
-Auto-update is available for git-backed plugins installed with `goose plugin install --auto-update`. Plugins copied manually into `.agents/plugins/` are discovered, but they are not managed by the plugin update command.
+Auto-update is available for git-backed plugins installed with `goose plugin install --auto-update`. Plugins copied manually into `.agents/plugins/` are neither enabled nor managed by the plugin update command.
 :::
 
 ## Update a Plugin Manually
@@ -168,29 +168,21 @@ goose plugin update my-plugin
 
 The update command fetches the plugin from its original git source, replaces the installed copy, and preserves whether auto-update was enabled for that plugin.
 
-## Disable a Plugin
+## Enable or Disable a Plugin
 
-To disable a plugin globally, add its name to `disabledPlugins` in your user goose settings file:
+`goose plugin install` enables the path it installs. For a reviewed plugin that you copied manually, including a project plugin, enable the exact directory:
 
-```json title="~/.config/goose/settings.json"
-{
-  "disabledPlugins": ["my-plugin"]
-}
+```bash
+goose plugin enable .agents/plugins/my-plugin
 ```
 
-For project-specific settings, use:
+Disable that exact plugin path with:
 
-```text
-<project>/.config/goose/settings.json
+```bash
+goose plugin disable .agents/plugins/my-plugin
 ```
 
-For local-only project settings that should not be shared with teammates, use:
-
-```text
-<project>/.config/goose/settings.local.json
-```
-
-A disabled plugin is skipped during plugin discovery, so its skills are not loaded and its hooks do not run.
+Plugin authorization is stored outside the repository by normalized absolute path. A committed settings file, a newly discovered directory, a same-name plugin at another path, or moving a repository cannot grant or reuse that authorization. Disabled and unknown plugins are skipped, so their skills are not loaded and their hooks do not run.
 
 ## Plugin Formats
 

@@ -1,5 +1,6 @@
 use anyhow::Result;
 use goose::providers::utils::init_goose_request_log;
+use std::ffi::OsStr;
 use std::sync::OnceLock;
 
 // Used to ensure we only set up tracing once
@@ -7,17 +8,24 @@ static INIT: OnceLock<Result<()>> = OnceLock::new();
 
 /// Sets up the logging infrastructure for the CLI.
 /// Logs go to a JSON file only (no console output).
-pub fn setup_logging(name: Option<&str>) -> &'static Result<()> {
+pub fn setup_logging(
+    name: Option<&str>,
+    enable_request_log: bool,
+    managed_runtime: bool,
+) -> &'static Result<()> {
     INIT.get_or_init(|| {
         use tracing_subscriber::util::SubscriberInitExt;
 
-        init_goose_request_log()?;
+        if enable_request_log {
+            init_goose_request_log()?;
+        }
         let config = goose::logging::LoggingConfig {
             component: "cli",
             name,
             extra_directives: &["goose_cli=info"],
             console: false,
             json: true,
+            managed_runtime,
         };
         let subscriber = goose::logging::build_logging_subscriber(&config)?;
 
@@ -28,10 +36,37 @@ pub fn setup_logging(name: Option<&str>) -> &'static Result<()> {
     })
 }
 
+pub fn request_logs_enabled_for_invocation<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    if !cfg!(unix) {
+        return false;
+    }
+    let mut args = args.into_iter();
+    let _binary = args.next();
+    !args
+        .next()
+        .is_some_and(|command| command.as_ref() == OsStr::new("runtime"))
+}
+
+pub fn is_managed_runtime_invocation<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let mut args = args.into_iter();
+    let _binary = args.next();
+    args.next()
+        .is_some_and(|command| command.as_ref() == OsStr::new("runtime"))
+}
+
 #[cfg(test)]
 mod tests {
-    use goose::tracing::langfuse_layer;
+    use super::{is_managed_runtime_invocation, request_logs_enabled_for_invocation};
     use std::env;
+    use std::ffi::OsString;
     use tempfile::TempDir;
 
     fn setup_temp_home() -> TempDir {
@@ -45,6 +80,26 @@ mod tests {
     }
 
     #[test]
+    fn praxis_runtime_does_not_enable_full_llm_request_logs() {
+        assert!(!request_logs_enabled_for_invocation([
+            OsString::from("goose"),
+            OsString::from("runtime"),
+        ]));
+        assert_eq!(
+            request_logs_enabled_for_invocation([OsString::from("goose"), OsString::from("acp"),]),
+            cfg!(unix)
+        );
+        assert!(is_managed_runtime_invocation([
+            OsString::from("goose"),
+            OsString::from("runtime"),
+        ]));
+        assert!(!is_managed_runtime_invocation([
+            OsString::from("goose"),
+            OsString::from("acp"),
+        ]));
+    }
+
+    #[test]
     fn test_log_directory_creation() {
         let _temp_dir = setup_temp_home();
         let log_dir = goose::logging::prepare_log_directory("cli", true).unwrap();
@@ -52,54 +107,11 @@ mod tests {
         assert!(log_dir.is_dir());
 
         let path_components: Vec<_> = log_dir.components().collect();
-        assert!(path_components.iter().any(|c| c.as_os_str() == "goose"));
+        assert!(path_components
+            .iter()
+            .any(|c| c.as_os_str() == "praxis-code"));
         assert!(path_components.iter().any(|c| c.as_os_str() == "logs"));
         assert!(path_components.iter().any(|c| c.as_os_str() == "cli"));
-    }
-
-    #[tokio::test]
-    async fn test_langfuse_layer_creation() {
-        let _temp_dir = setup_temp_home();
-
-        let original_vars = [
-            ("LANGFUSE_PUBLIC_KEY", env::var("LANGFUSE_PUBLIC_KEY").ok()),
-            ("LANGFUSE_SECRET_KEY", env::var("LANGFUSE_SECRET_KEY").ok()),
-            ("LANGFUSE_URL", env::var("LANGFUSE_URL").ok()),
-            (
-                "LANGFUSE_INIT_PROJECT_PUBLIC_KEY",
-                env::var("LANGFUSE_INIT_PROJECT_PUBLIC_KEY").ok(),
-            ),
-            (
-                "LANGFUSE_INIT_PROJECT_SECRET_KEY",
-                env::var("LANGFUSE_INIT_PROJECT_SECRET_KEY").ok(),
-            ),
-        ];
-
-        for (var, _) in &original_vars {
-            env::remove_var(var);
-        }
-
-        assert!(langfuse_layer::create_langfuse_observer().is_none());
-
-        env::set_var("LANGFUSE_PUBLIC_KEY", "test_public_key");
-        env::set_var("LANGFUSE_SECRET_KEY", "test_secret_key");
-        assert!(langfuse_layer::create_langfuse_observer().is_some());
-
-        env::remove_var("LANGFUSE_PUBLIC_KEY");
-        env::remove_var("LANGFUSE_SECRET_KEY");
-        env::set_var("LANGFUSE_INIT_PROJECT_PUBLIC_KEY", "test_public_key");
-        env::set_var("LANGFUSE_INIT_PROJECT_SECRET_KEY", "test_secret_key");
-        assert!(langfuse_layer::create_langfuse_observer().is_some());
-
-        env::remove_var("LANGFUSE_INIT_PROJECT_PUBLIC_KEY");
-        assert!(langfuse_layer::create_langfuse_observer().is_none());
-
-        for (var, value) in original_vars {
-            match value {
-                Some(val) => env::set_var(var, val),
-                None => env::remove_var(var),
-            }
-        }
     }
 
     #[tokio::test]
@@ -113,6 +125,7 @@ mod tests {
             extra_directives: &["goose_cli=info"],
             console: false,
             json: true,
+            managed_runtime: false,
         };
         assert!(goose::logging::build_logging_subscriber(&config).is_ok());
     }

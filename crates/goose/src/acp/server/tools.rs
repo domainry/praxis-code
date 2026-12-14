@@ -71,6 +71,7 @@ impl AcpConnection {
     ) -> Result<GooseToolCallResponse, agent_client_protocol::Error> {
         let session_id = &req.session_id;
         self.open_session(&req.session_id).await?;
+        let permission_manager = self.permission_manager();
         let snapshot = self
             .services
             .current_tools(session_id)
@@ -106,41 +107,40 @@ impl AcpConnection {
             params
         };
 
-        let session = self
-            .services
-            .session_manager
-            .get_session(session_id, false)
-            .await
-            .map_err(|_| {
-                agent_client_protocol::Error::resource_not_found(Some(session_id.to_string()))
-                    .data(format!("Session not found: {}", session_id))
-            })?;
-        if session.goose_mode != GooseMode::Auto {
+        if permission_manager.get_user_permission(&tool.name) != Some(PermissionLevel::AlwaysAllow)
+        {
             return Err(agent_client_protocol::Error::invalid_params()
-                .data("app tool calls require auto mode"));
+                .data("app tool calls require explicit always-allow permission"));
         }
 
         let tool_result = snapshot
-            .call(
+            .call_for_app(
                 tool_call,
+                &req.extension_name,
                 crate::agents::extension_manager::CallRequest::default(),
                 CancellationToken::new(),
                 &self.services,
             )
             .await
-            .map_err(|e| agent_client_protocol::Error::internal_error().data(e.to_string()))?;
+            .map_err(|_| {
+                agent_client_protocol::Error::internal_error()
+                    .data("Tool call could not be started")
+            })?;
 
         let result = tool_result
             .result
             .await
-            .map_err(|e| agent_client_protocol::Error::internal_error().data(e.to_string()))?;
+            .map_err(|_| agent_client_protocol::Error::internal_error().data("Tool call failed"))?;
 
         let content = result
             .content
             .into_iter()
             .map(serde_json::to_value)
             .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| agent_client_protocol::Error::internal_error().data(e.to_string()))?;
+            .map_err(|_| {
+                agent_client_protocol::Error::internal_error()
+                    .data("Tool result could not be encoded")
+            })?;
 
         Ok(GooseToolCallResponse {
             content,

@@ -769,82 +769,6 @@ pub struct DefaultsSaveRequest {
 #[serde(rename_all = "camelCase")]
 pub struct DefaultsClearRequest {}
 
-/// Sources that onboarding knows how to discover and import.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum OnboardingImportSourceKind {
-    #[default]
-    GooseConfig,
-    ClaudeDesktop,
-}
-
-#[derive(Debug, Default, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct OnboardingImportCounts {
-    pub providers: u32,
-    pub extensions: u32,
-    pub sessions: u32,
-    pub skills: u32,
-    pub projects: u32,
-    pub preferences: u32,
-}
-
-#[derive(Debug, Default, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct OnboardingImportCandidate {
-    pub id: String,
-    pub source_kind: OnboardingImportSourceKind,
-    pub display_name: String,
-    pub path: String,
-    pub counts: OnboardingImportCounts,
-    #[serde(default)]
-    pub warnings: Vec<String>,
-}
-
-/// Scan for existing goose and compatible app data that onboarding can import.
-#[derive(Debug, Default, Clone, Serialize, Deserialize, JsonSchema, JsonRpcRequest)]
-#[request(
-    method = "_goose/unstable/onboarding/import/scan",
-    response = OnboardingImportScanResponse
-)]
-#[serde(rename_all = "camelCase")]
-pub struct OnboardingImportScanRequest {
-    /// Empty means all supported import sources.
-    #[serde(default)]
-    pub sources: Vec<OnboardingImportSourceKind>,
-}
-
-#[derive(Debug, Default, Clone, Serialize, Deserialize, JsonSchema, JsonRpcResponse)]
-#[serde(rename_all = "camelCase")]
-pub struct OnboardingImportScanResponse {
-    pub candidates: Vec<OnboardingImportCandidate>,
-}
-
-/// Import selected onboarding candidates.
-#[derive(Debug, Default, Clone, Serialize, Deserialize, JsonSchema, JsonRpcRequest)]
-#[request(
-    method = "_goose/unstable/onboarding/import/apply",
-    response = OnboardingImportApplyResponse
-)]
-#[serde(rename_all = "camelCase")]
-pub struct OnboardingImportApplyRequest {
-    #[serde(default)]
-    pub candidate_ids: Vec<String>,
-    #[serde(default)]
-    pub enable_imported_extensions: bool,
-}
-
-#[derive(Debug, Default, Clone, Serialize, Deserialize, JsonSchema, JsonRpcResponse)]
-#[serde(rename_all = "camelCase")]
-pub struct OnboardingImportApplyResponse {
-    pub imported: OnboardingImportCounts,
-    pub skipped: OnboardingImportCounts,
-    #[serde(default)]
-    pub warnings: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub provider_defaults: Option<DefaultsReadResponse>,
-}
-
 /// Return list-style metadata for a single session without loading the conversation.
 #[derive(Debug, Default, Clone, Serialize, Deserialize, JsonSchema, JsonRpcRequest)]
 #[request(
@@ -998,12 +922,36 @@ pub struct ExportSessionResponse {
     pub data: String,
 }
 
-/// Import a session from a serialized session JSON string.
-#[derive(Debug, Default, Clone, Serialize, Deserialize, JsonSchema, JsonRpcRequest)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionImportFormat {
+    #[default]
+    Native,
+    ClaudeCode,
+    Codex,
+    Pi,
+}
+
+/// Import a transcript into a new session using an explicit source format and
+/// caller-selected working directory.
+#[derive(Default, Clone, Serialize, Deserialize, JsonSchema, JsonRpcRequest)]
 #[request(method = "_goose/unstable/session/import", response = ImportSessionResponse)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ImportSessionRequest {
     pub input: String,
+    pub format: SessionImportFormat,
+    pub working_dir: String,
+}
+
+impl std::fmt::Debug for ImportSessionRequest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ImportSessionRequest")
+            .field("input", &"[REDACTED]")
+            .field("format", &self.format)
+            .field("working_dir", &"[REDACTED]")
+            .finish()
+    }
 }
 
 /// Import session response — metadata about the newly created session.
@@ -2509,6 +2457,25 @@ mod tests {
             serde_json::from_str(r#"{"sessionId":"abc","format":"markdown"}"#).unwrap();
 
         assert_eq!(req.format, SessionExportFormat::Markdown);
+    }
+
+    #[test]
+    fn import_session_request_requires_explicit_trust_context() {
+        let request: ImportSessionRequest = serde_json::from_str(
+            r#"{"input":"LLM_TOKEN_SECRET","format":"native","workingDir":"/private/workspace"}"#,
+        )
+        .unwrap();
+        assert_eq!(request.format, SessionImportFormat::Native);
+        assert_eq!(request.working_dir, "/private/workspace");
+        let debug = format!("{request:?}");
+        assert!(!debug.contains("LLM_TOKEN_SECRET"));
+        assert!(!debug.contains("/private/workspace"));
+
+        assert!(serde_json::from_str::<ImportSessionRequest>(r#"{"input":"{}"}"#).is_err());
+        assert!(serde_json::from_str::<ImportSessionRequest>(
+            r#"{"input":"{}","format":"native","workingDir":"/workspace","cwd":"/tmp"}"#
+        )
+        .is_err());
     }
 
     #[test]

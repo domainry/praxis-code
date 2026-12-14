@@ -212,14 +212,6 @@ impl OpenAiLiveClient {
         }
     }
 
-    pub fn from_env() -> Result<Self> {
-        let key = std::env::var("OPENAI_API_KEY").context("OPENAI_API_KEY is not set")?;
-        if key.trim().is_empty() {
-            bail!("OPENAI_API_KEY is empty");
-        }
-        Ok(Self::new(key))
-    }
-
     pub fn with_http_endpoint(mut self, endpoint: impl Into<String>) -> Self {
         self.http_endpoint = endpoint.into();
         self

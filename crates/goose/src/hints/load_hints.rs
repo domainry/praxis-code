@@ -10,16 +10,18 @@ use crate::hints::import_files::read_referenced_files;
 pub const GOOSE_HINTS_FILENAME: &str = ".goosehints";
 pub const AGENTS_MD_FILENAME: &str = "AGENTS.md";
 
-pub fn get_context_filenames() -> Vec<String> {
+pub fn get_context_filenames() -> Result<Vec<String>, crate::config::ConfigError> {
     use crate::config::Config;
 
     Config::global()
-        .get_param::<Vec<String>>("CONTEXT_FILE_NAMES")
-        .unwrap_or_else(|_| {
-            vec![
-                GOOSE_HINTS_FILENAME.to_string(),
-                AGENTS_MD_FILENAME.to_string(),
-            ]
+        .get_optional_param::<Vec<String>>("CONTEXT_FILE_NAMES")
+        .map(|filenames| {
+            filenames.unwrap_or_else(|| {
+                vec![
+                    GOOSE_HINTS_FILENAME.to_string(),
+                    AGENTS_MD_FILENAME.to_string(),
+                ]
+            })
         })
 }
 
@@ -31,12 +33,12 @@ pub struct SubdirectoryHintTracker {
 }
 
 impl SubdirectoryHintTracker {
-    pub fn new() -> Self {
-        Self {
+    pub fn new() -> Result<Self, crate::config::ConfigError> {
+        Ok(Self {
             loaded_dirs: HashSet::new(),
             pending_dirs: Vec::new(),
-            hints_filenames: get_context_filenames(),
-        }
+            hints_filenames: get_context_filenames()?,
+        })
     }
 
     pub fn record_tool_arguments(
@@ -338,9 +340,10 @@ mod tests {
     #[serial_test::serial]
     fn test_global_agents_md_in_agents_home() {
         let root = TempDir::new().unwrap();
-        std::env::set_var("GOOSE_PATH_ROOT", root.path());
+        let canonical_root = root.path().canonicalize().unwrap();
+        let _guard = env_lock::lock_env([("GOOSE_PATH_ROOT", canonical_root.to_str())]);
 
-        let agents_home = root.path().join(".agents");
+        let agents_home = canonical_root.join(".agents");
         fs::create_dir_all(&agents_home).unwrap();
         fs::write(
             agents_home.join(AGENTS_MD_FILENAME),
@@ -359,8 +362,6 @@ mod tests {
             &gitignore,
         );
 
-        std::env::remove_var("GOOSE_PATH_ROOT");
-
         assert!(hints.contains("Global Hints"));
         assert!(hints.contains("Global agents home instructions"));
     }
@@ -369,9 +370,10 @@ mod tests {
     #[serial_test::serial]
     fn test_global_agents_md_imports_not_filtered_by_project_gitignore() {
         let root = TempDir::new().unwrap();
-        std::env::set_var("GOOSE_PATH_ROOT", root.path());
+        let canonical_root = root.path().canonicalize().unwrap();
+        let _guard = env_lock::lock_env([("GOOSE_PATH_ROOT", canonical_root.to_str())]);
 
-        let agents_home = root.path().join(".agents");
+        let agents_home = canonical_root.join(".agents");
         fs::create_dir_all(&agents_home).unwrap();
         fs::write(agents_home.join("policy.md"), "Imported policy content").unwrap();
         fs::write(
@@ -394,8 +396,6 @@ mod tests {
             &gitignore,
         );
 
-        std::env::remove_var("GOOSE_PATH_ROOT");
-
         assert!(hints.contains("Imported policy content"));
     }
 
@@ -403,9 +403,10 @@ mod tests {
     #[serial_test::serial]
     fn test_global_agents_md_skipped_when_not_in_context_file_names() {
         let root = TempDir::new().unwrap();
-        std::env::set_var("GOOSE_PATH_ROOT", root.path());
+        let canonical_root = root.path().canonicalize().unwrap();
+        let _guard = env_lock::lock_env([("GOOSE_PATH_ROOT", canonical_root.to_str())]);
 
-        let agents_home = root.path().join(".agents");
+        let agents_home = canonical_root.join(".agents");
         fs::create_dir_all(&agents_home).unwrap();
         fs::write(
             agents_home.join(AGENTS_MD_FILENAME),
@@ -420,8 +421,6 @@ mod tests {
             &[GOOSE_HINTS_FILENAME.to_string()],
             &gitignore,
         );
-
-        std::env::remove_var("GOOSE_PATH_ROOT");
 
         assert!(!hints.contains("Global agents home instructions"));
     }
@@ -774,7 +773,7 @@ End of hints"#;
         let wd = temp_dir.path().join("project");
         let src = wd.join("src");
         fs::create_dir_all(&src).unwrap();
-        let mut tracker = SubdirectoryHintTracker::new();
+        let mut tracker = SubdirectoryHintTracker::new().unwrap();
         let args: serde_json::Map<String, serde_json::Value> =
             serde_json::from_str(r#"{"path": "src/main.rs"}"#).unwrap();
         tracker.record_tool_arguments(&Some(args), &wd);
@@ -789,7 +788,7 @@ End of hints"#;
         let wd = temp_dir.path().join("project");
         let nested = wd.join("nested");
         fs::create_dir_all(&nested).unwrap();
-        let mut tracker = SubdirectoryHintTracker::new();
+        let mut tracker = SubdirectoryHintTracker::new().unwrap();
         let args: serde_json::Map<String, serde_json::Value> =
             serde_json::from_str(r#"{"command": "cat nested/doc.md"}"#).unwrap();
         tracker.record_tool_arguments(&Some(args), &wd);
@@ -806,7 +805,7 @@ End of hints"#;
         let wd = temp_dir.path().join("project");
         let src = wd.join("src");
         fs::create_dir_all(&src).unwrap();
-        let mut tracker = SubdirectoryHintTracker::new();
+        let mut tracker = SubdirectoryHintTracker::new().unwrap();
         let args: serde_json::Map<String, serde_json::Value> =
             serde_json::from_str(r#"{"command": "grep -rn pattern src/lib.rs"}"#).unwrap();
         tracker.record_tool_arguments(&Some(args), &wd);
@@ -827,7 +826,7 @@ End of hints"#;
         )
         .unwrap();
 
-        let mut tracker = SubdirectoryHintTracker::new();
+        let mut tracker = SubdirectoryHintTracker::new().unwrap();
         let args: serde_json::Map<String, serde_json::Value> =
             serde_json::from_str(r#"{"path": "nested/foo.rs"}"#).unwrap();
         tracker.record_tool_arguments(&Some(args), &project_root);
@@ -845,7 +844,7 @@ End of hints"#;
         fs::create_dir_all(&subdir).unwrap();
         fs::write(subdir.join(GOOSE_HINTS_FILENAME), "nested hints").unwrap();
 
-        let mut tracker = SubdirectoryHintTracker::new();
+        let mut tracker = SubdirectoryHintTracker::new().unwrap();
         let args: serde_json::Map<String, serde_json::Value> =
             serde_json::from_str(r#"{"path": "nested/foo.rs"}"#).unwrap();
         tracker.record_tool_arguments(&Some(args.clone()), &project_root);
@@ -867,7 +866,7 @@ End of hints"#;
         fs::create_dir_all(&outside).unwrap();
         fs::write(outside.join(GOOSE_HINTS_FILENAME), "outside hints").unwrap();
 
-        let mut tracker = SubdirectoryHintTracker::new();
+        let mut tracker = SubdirectoryHintTracker::new().unwrap();
         let args: serde_json::Map<String, serde_json::Value> =
             serde_json::from_str(r#"{"path": "nested/../../outside/file.rs"}"#).unwrap();
         tracker.record_tool_arguments(&Some(args), &project_root);
@@ -888,7 +887,7 @@ End of hints"#;
         fs::write(outside.join(GOOSE_HINTS_FILENAME), "outside hints").unwrap();
         symlink(&outside, project_root.join("alias")).unwrap();
 
-        let mut tracker = SubdirectoryHintTracker::new();
+        let mut tracker = SubdirectoryHintTracker::new().unwrap();
         let args: serde_json::Map<String, serde_json::Value> =
             serde_json::from_str(r#"{"path": "alias/file.rs"}"#).unwrap();
         tracker.record_tool_arguments(&Some(args), &project_root);
@@ -908,7 +907,7 @@ End of hints"#;
         fs::write(real.join(GOOSE_HINTS_FILENAME), "real hints").unwrap();
         symlink(&real, project_root.join("alias")).unwrap();
 
-        let mut tracker = SubdirectoryHintTracker::new();
+        let mut tracker = SubdirectoryHintTracker::new().unwrap();
         let alias_args: serde_json::Map<String, serde_json::Value> =
             serde_json::from_str(r#"{"path": "alias/file.rs"}"#).unwrap();
         tracker.record_tool_arguments(&Some(alias_args), &project_root);
@@ -929,7 +928,7 @@ End of hints"#;
         let project_root = temp_dir.path().join("project");
         fs::create_dir_all(&project_root).unwrap();
 
-        let mut tracker = SubdirectoryHintTracker::new();
+        let mut tracker = SubdirectoryHintTracker::new().unwrap();
         let args: serde_json::Map<String, serde_json::Value> =
             serde_json::from_str(r#"{"path": "future/file.rs"}"#).unwrap();
         tracker.record_tool_arguments(&Some(args.clone()), &project_root);

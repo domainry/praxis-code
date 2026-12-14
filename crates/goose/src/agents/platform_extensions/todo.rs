@@ -66,12 +66,15 @@ impl TodoClient {
             .to_string();
 
         let char_count = content.chars().count();
-        let max_chars = std::env::var("GOOSE_TODO_MAX_CHARS")
-            .ok()
-            .and_then(|s| s.parse().ok())
+        let max_chars = crate::config::Config::global()
+            .get_optional_param::<usize>("GOOSE_TODO_MAX_CHARS")
+            .map_err(|_| "Todo size limit configuration is invalid".to_string())?
             .unwrap_or(50_000);
+        if !(1..=100_000).contains(&max_chars) {
+            return Err("Todo size limit is outside the supported range".to_string());
+        }
 
-        if max_chars > 0 && char_count > max_chars {
+        if char_count > max_chars {
             return Err(format!(
                 "Todo list too large: {} chars (max: {})",
                 char_count, max_chars

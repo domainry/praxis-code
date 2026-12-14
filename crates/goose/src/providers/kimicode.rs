@@ -5,6 +5,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use futures::TryStreamExt;
 use oi_kit_providers::formats::anthropic::AnthropicFormatOptions;
+use oi_kit_providers::http_status::read_json_response;
 use reqwest::header::{HeaderMap, HeaderValue};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -15,17 +16,21 @@ use tokio::pin;
 use tokio_util::io::StreamReader;
 use uuid::Uuid;
 
-use super::api_client::RequestBuilderDecorator;
+use super::api_client::{ApiClient, RequestBuilderDecorator};
 use super::base::{
     ConfigKey, MessageStream, Provider, ProviderDef, ProviderMetadata,
-    DEFAULT_CONNECT_TIMEOUT_SECS, DEFAULT_PROVIDER_TIMEOUT_SECS,
+    DEFAULT_PROVIDER_TIMEOUT_SECS,
 };
 use super::formats::anthropic::{create_request, response_to_streaming_message};
 use super::oauth_device_flow::{
     refresh_device_flow_token, run_device_flow, DeviceFlowConfig, DeviceFlowTokenRefreshError,
     DeviceFlowTokens, RequestEncoding,
 };
+use super::oauth_transport::{client_for_endpoints, validate_oauth_credential};
 use super::openai_compatible::handle_status;
+use super::private_file::{
+    read_private_credential_file, read_private_credential_file_async, write_private_file,
+};
 use super::retry::ProviderRetry;
 use crate::conversation::message::Message;
 use futures::future::BoxFuture;
@@ -62,11 +67,43 @@ const DEFAULT_TOKEN_LIFETIME_SECS: i64 = 3600;
 
 // ── Token persistence ────────────────────────────────────────────────────────
 
-#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+const TOKEN_CACHE_VERSION: u32 = 1;
+
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
+#[serde(deny_unknown_fields)]
 struct KimiToken {
     access_token: String,
     refresh_token: String,
     expires_at: DateTime<Utc>,
+}
+
+impl std::fmt::Debug for KimiToken {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("KimiToken")
+            .field("access_token", &"[REDACTED]")
+            .field("refresh_token", &"[REDACTED]")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredKimiToken {
+    version: u32,
+    token: KimiToken,
+}
+
+fn decode_cached_token(raw: &str) -> Result<KimiToken> {
+    let stored: StoredKimiToken = serde_json::from_str(raw)?;
+    anyhow::ensure!(
+        stored.version == TOKEN_CACHE_VERSION,
+        "unsupported Kimi Code token cache version"
+    );
+    validate_oauth_credential(&stored.token.access_token)?;
+    validate_oauth_credential(&stored.token.refresh_token)?;
+    Ok(stored.token)
 }
 
 /// Normalize helper output into the on-disk `KimiToken` shape. When the helper
@@ -87,16 +124,25 @@ fn tokens_to_kimi(tokens: DeviceFlowTokens, prior_refresh: Option<&str>) -> Kimi
     }
 }
 
-#[derive(Debug)]
 struct TokenCache {
     path: std::path::PathBuf,
 }
 
+impl std::fmt::Debug for TokenCache {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("TokenCache")
+            .field("path", &"[REDACTED]")
+            .finish()
+    }
+}
+
 pub(crate) fn has_configured_token() -> bool {
-    std::fs::read_to_string(TokenCache::new().path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<KimiToken>(&raw).ok())
-        .is_some()
+    match read_private_credential_file(&TokenCache::new().path) {
+        Ok(raw) => decode_cached_token(&raw).is_ok(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => true,
+    }
 }
 
 impl TokenCache {
@@ -106,31 +152,23 @@ impl TokenCache {
         }
     }
 
-    async fn load(&self) -> Option<KimiToken> {
-        let raw = tokio::fs::read_to_string(&self.path).await.ok()?;
-        match serde_json::from_str(&raw) {
-            Ok(token) => Some(token),
-            Err(e) => {
-                tracing::warn!(
-                    "kimicode token cache at {:?} is corrupted ({}); ignoring and re-authenticating",
-                    self.path,
-                    e
-                );
-                None
-            }
-        }
+    async fn load(&self) -> Result<Option<KimiToken>> {
+        let raw = match read_private_credential_file_async(self.path.clone()).await {
+            Ok(raw) => raw,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(anyhow::anyhow!("Kimi token cache could not be loaded")),
+        };
+        decode_cached_token(&raw).map(Some)
     }
 
     async fn save(&self, token: &KimiToken) -> Result<()> {
-        if let Some(parent) = self.path.parent() {
-            tokio::fs::create_dir_all(parent).await?;
-        }
-        tokio::fs::write(&self.path, serde_json::to_string(token)?).await?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            tokio::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o600)).await?;
-        }
+        validate_oauth_credential(&token.access_token)?;
+        validate_oauth_credential(&token.refresh_token)?;
+        let contents = serde_json::to_string(&StoredKimiToken {
+            version: TOKEN_CACHE_VERSION,
+            token: token.clone(),
+        })?;
+        write_private_file(&self.path, &contents)?;
         Ok(())
     }
 
@@ -149,6 +187,8 @@ impl TokenCache {
 pub struct KimiCodeProvider {
     #[serde(skip)]
     client: Client,
+    #[serde(skip)]
+    oauth_client: Client,
     #[serde(skip)]
     token_cache: TokenCache,
     #[serde(skip)]
@@ -171,15 +211,14 @@ impl KimiCodeProvider {
     }
 
     pub async fn from_env(
-        _tls_config: Option<crate::providers::api_client::TlsConfig>,
+        tls_config: Option<crate::providers::api_client::TlsConfig>,
     ) -> Result<Self> {
-        let client = Client::builder()
-            .connect_timeout(StdDuration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS))
-            .read_timeout(StdDuration::from_secs(DEFAULT_PROVIDER_TIMEOUT_SECS))
-            .build()?;
+        let oauth_client = client_for_endpoints(&[KIMI_AUTH_HOST], tls_config.as_ref())?;
+        let client = ApiClient::http_client(tls_config.as_ref())?;
         let device_id = Self::get_or_create_device_id().await?;
         Ok(Self {
             client,
+            oauth_client,
             token_cache: TokenCache::new(),
             cached_token: tokio::sync::Mutex::new(None),
             device_id,
@@ -196,18 +235,25 @@ impl KimiCodeProvider {
 
     async fn get_or_create_device_id() -> Result<String> {
         let path = Paths::in_config_dir("kimicode/device_id");
-        if let Ok(raw) = tokio::fs::read_to_string(&path).await {
-            let id = raw.trim().to_string();
-            if Self::is_valid_device_id(&id) {
+        match read_private_credential_file_async(path.clone()).await {
+            Ok(raw) => {
+                let id = raw.trim().to_string();
+                anyhow::ensure!(
+                    Self::is_valid_device_id(&id),
+                    "Kimi Code device ID is invalid"
+                );
                 return Ok(id);
             }
-            tracing::warn!("kimicode device_id at {:?} is invalid; regenerating", path);
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(anyhow::anyhow!("Kimi device identity could not be loaded")),
         }
         let id = Uuid::new_v4().to_string().replace('-', "");
-        if let Some(parent) = path.parent() {
-            tokio::fs::create_dir_all(parent).await?;
-        }
-        tokio::fs::write(&path, &id).await?;
+        let write_path = path.clone();
+        let write_id = id.clone();
+        tokio::task::spawn_blocking(move || write_private_file(&write_path, &write_id))
+            .await
+            .map_err(|_| anyhow::anyhow!("Kimi device identity could not be saved"))?
+            .map_err(|_| anyhow::anyhow!("Kimi device identity could not be saved"))?;
         Ok(id)
     }
 
@@ -241,7 +287,11 @@ impl KimiCodeProvider {
             return Ok(usable);
         }
 
-        if let Some(token) = self.token_cache.load().await {
+        if let Some(token) = self.token_cache.load().await.map_err(|_| {
+            ProviderError::ExecutionError(
+                "Kimi Code credential cache could not be loaded".to_string(),
+            )
+        })? {
             let usable = self.use_or_refresh(token).await?;
             *guard = Some(usable.clone());
             return Ok(usable);
@@ -260,16 +310,22 @@ impl KimiCodeProvider {
             match self.do_refresh_token(&token.refresh_token).await {
                 Ok(refreshed) => {
                     tracing::debug!("kimicode: token refreshed");
-                    if let Err(e) = self.token_cache.save(&refreshed).await {
-                        tracing::warn!("failed to persist refreshed kimicode token: {}", e);
-                    }
+                    self.token_cache.save(&refreshed).await.map_err(|_| {
+                        ProviderError::ExecutionError(
+                            "Kimi Code refreshed credential could not be saved".to_string(),
+                        )
+                    })?;
                     return Ok(refreshed);
                 }
                 Err(error) => {
-                    tracing::debug!("kimicode: token refresh failed: {}", error);
+                    tracing::debug!("kimicode: token refresh failed");
                     if !reloaded {
                         reloaded = true;
-                        if let Some(persisted) = self.token_cache.load().await {
+                        if let Some(persisted) = self.token_cache.load().await.map_err(|_| {
+                            ProviderError::ExecutionError(
+                                "Kimi Code credential cache could not be loaded".to_string(),
+                            )
+                        })? {
                             if persisted != token {
                                 token = persisted;
                                 continue;
@@ -297,7 +353,7 @@ impl KimiCodeProvider {
             extra_headers: self.kimi_headers(),
             encoding: RequestEncoding::Form,
         };
-        let tokens = run_device_flow(&self.client, &cfg).await?;
+        let tokens = run_device_flow(&self.oauth_client, &cfg).await?;
         Ok(tokens_to_kimi(tokens, None))
     }
 
@@ -311,7 +367,7 @@ impl KimiCodeProvider {
             extra_headers: self.kimi_headers(),
             encoding: RequestEncoding::Form,
         };
-        let tokens = refresh_device_flow_token(&self.client, &cfg, refresh_token).await?;
+        let tokens = refresh_device_flow_token(&self.oauth_client, &cfg, refresh_token).await?;
         // RFC 6749 §6: the server MAY omit `refresh_token` from a refresh
         // response, in which case the client should keep reusing the prior one.
         Ok(tokens_to_kimi(tokens, Some(refresh_token)))
@@ -349,9 +405,12 @@ fn kimi_refresh_error(error: anyhow::Error) -> ProviderError {
             .find_map(|cause| cause.downcast_ref::<reqwest::Error>())
             .and_then(reqwest::Error::status)
     });
-    let details = error.to_string();
+    let details = match status {
+        Some(status) => format!("kimicode token refresh failed ({status})"),
+        None => "kimicode token refresh failed".to_string(),
+    };
 
-    if refresh_error.and_then(|error| error.error.as_deref()) == Some("invalid_grant") {
+    if refresh_error.is_some_and(|error| error.invalid_grant) {
         return ProviderError::Authentication(details);
     }
 
@@ -362,7 +421,7 @@ fn kimi_refresh_error(error: anyhow::Error) -> ProviderError {
         },
         Some(status) if status.is_server_error() => ProviderError::ServerError(details),
         Some(_) => ProviderError::RequestFailed(details),
-        _ => ProviderError::from(error),
+        _ => ProviderError::RequestFailed(details),
     }
 }
 
@@ -442,8 +501,8 @@ impl Provider for KimiCodeProvider {
                 handle_status(resp).await
             })
             .await
-            .inspect_err(|e| {
-                let _ = log.error(e);
+            .inspect_err(|_| {
+                let _ = log.request_failed();
             })?;
 
         let stream = response.bytes_stream().map_err(io::Error::other);
@@ -489,8 +548,8 @@ impl Provider for KimiCodeProvider {
             .map_err(|e| ProviderError::RequestFailed(e.to_string()))?;
         let resp = handle_status(resp).await?;
 
-        let parsed: ModelsResp = resp.json().await.map_err(|e| {
-            ProviderError::RequestFailed(format!("/v1/models body is not valid JSON: {}", e))
+        let parsed: ModelsResp = read_json_response(resp).await.map_err(|_| {
+            ProviderError::RequestFailed("Kimi models response is invalid".to_string())
         })?;
         let mut models: Vec<String> = parsed.data.into_iter().map(|m| m.id).collect();
         models.sort();
@@ -528,6 +587,7 @@ mod tests {
     fn test_provider(server_uri: &str, device_id: &str) -> KimiCodeProvider {
         KimiCodeProvider {
             client: Client::new(),
+            oauth_client: Client::new(),
             token_cache: TokenCache {
                 path: std::env::temp_dir()
                     .join(format!("goose-kimicode-test-{}.json", Uuid::new_v4())),
@@ -555,6 +615,54 @@ mod tests {
         assert_eq!(decoded.access_token, token.access_token);
         assert_eq!(decoded.refresh_token, token.refresh_token);
         assert_eq!(decoded.expires_at.timestamp(), token.expires_at.timestamp());
+    }
+
+    #[test]
+    fn kimi_token_debug_redacts_credentials() {
+        let token = KimiToken {
+            access_token: "access-secret".to_string(),
+            refresh_token: "refresh-secret".to_string(),
+            expires_at: Utc::now() + Duration::seconds(3600),
+        };
+        let debug = format!("{token:?}");
+        assert!(!debug.contains("access-secret"));
+        assert!(!debug.contains("refresh-secret"));
+    }
+
+    #[tokio::test]
+    async fn corrupt_token_cache_is_not_treated_as_signed_out() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut provider = test_provider("http://localhost", "abc");
+        provider.token_cache.path = directory.path().join("token.json");
+        write_private_file(&provider.token_cache.path, "{}").unwrap();
+
+        let error = provider.ensure_token().await.unwrap_err();
+        assert!(matches!(error, ProviderError::ExecutionError(_)));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn token_cache_replaces_loose_file_with_owner_only_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("token.json");
+        tokio::fs::write(&path, "{}").await.unwrap();
+        tokio::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
+            .await
+            .unwrap();
+        let cache = TokenCache { path: path.clone() };
+        cache
+            .save(&KimiToken {
+                access_token: "access".to_string(),
+                refresh_token: "refresh".to_string(),
+                expires_at: Utc::now() + Duration::seconds(3600),
+            })
+            .await
+            .unwrap();
+
+        let mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
     }
 
     // ── Headers ───────────────────────────────────────────────────────────────

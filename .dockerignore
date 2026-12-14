@@ -95,3 +95,8 @@ ehthumbs.db
 # Session files
 *.jsonl
 sessions/
+.praxis-runtime/
+**/.praxis-runtime/
+.praxis/state/
+**/.praxis/state/
+*.dsn

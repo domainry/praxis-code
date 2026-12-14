@@ -316,7 +316,6 @@ else
   else
     # Configure provider to use proxy and skip backoff
     export ANTHROPIC_HOST="http://localhost:$PROXY_PORT"
-    export GOOSE_PROVIDER_SKIP_BACKOFF=true
     export GOOSE_PROVIDER=anthropic
     export GOOSE_MODEL=claude-haiku-5-5
 
@@ -377,7 +376,6 @@ else
     pkill -f "uv run.*--port $PROXY_PORT" 2>/dev/null || true
     wait $PROXY_PID 2>/dev/null || true
     unset ANTHROPIC_HOST
-    unset GOOSE_PROVIDER_SKIP_BACKOFF
     unset GOOSE_PROVIDER
     unset GOOSE_MODEL
     unset UV_INDEX_URL

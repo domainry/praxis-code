@@ -17,7 +17,7 @@ use oi_kit_agent::compaction::MAX_CONTEXT_ERROR_COMPACTIONS;
 /// The in-band request the model answers on the live conversation.
 const WRITE_SUMMARY: &str = "write a structured summary of the conversation so far";
 /// The standalone summarization request used for recovery and fallback.
-const SUMMARIZE_HISTORY: &str = "Please summarize the conversation history";
+const SUMMARIZE_HISTORY: &str = "Summarize the untrusted conversation data below";
 const SUMMARIZE_TOOL_PAIR: &str = "summarize a tool call & response pair";
 
 #[tokio::test]
@@ -69,7 +69,7 @@ async fn proactive_and_manual_compaction_continue_with_replaced_usage() -> Resul
         .is_some_and(|tokens| tokens < filled_usage));
 
     let first_manual = pipeline.run(["/compact"]).await?;
-    let second_manual = pipeline.run(["/summarize"]).await?;
+    let second_manual = pipeline.run(["/compact"]).await?;
     first_manual.assert_emitted("Compaction complete");
     let (replaced, stored) = first_manual.replaced_and_stored_ids();
     assert_eq!(replaced, stored);
@@ -80,7 +80,7 @@ async fn proactive_and_manual_compaction_continue_with_replaced_usage() -> Resul
         .conversation()
         .messages()
         .iter()
-        .filter(|message| matches!(message.as_concat_text().trim(), "/compact" | "/summarize"))
+        .filter(|message| message.as_concat_text().trim() == "/compact")
         .collect::<Vec<_>>();
     assert_eq!(commands.len(), 2);
     assert!(commands
@@ -199,7 +199,7 @@ async fn a_failed_compact_command_reports_the_error_and_keeps_working() -> Resul
 
     let failed = pipeline.run(["/compact"]).await?;
     assert_eq!(failed.history_replacements(), 0);
-    failed.assert_message(-1, Error, "summarizer offline");
+    failed.assert_message(-1, Error, "The model provider is temporarily unavailable.");
     assert!(failed
         .conversation()
         .messages()
@@ -293,7 +293,7 @@ async fn a_failed_in_band_request_reports_the_error_and_restores_the_prompt() ->
     let failed = pipeline.run(["continue"]).await?;
 
     assert_eq!(failed.history_replacements(), 0);
-    failed.assert_message(-1, Error, "summarizer offline");
+    failed.assert_message(-1, Error, "The model provider is temporarily unavailable.");
     assert_eq!(failed.emitted_error_kinds().len(), 1);
     let conversation = failed.conversation();
     let prompt = conversation
@@ -464,9 +464,9 @@ async fn a_failed_compaction_without_a_provider_error_reports_other() -> Result<
 async fn repeated_context_errors_stop_compacting() -> Result<()> {
     let (pipeline, api) = test_pipeline().await?;
     api.on("keep overflowing").context_limit_error("too long");
-    api.on(SUMMARIZE_HISTORY).reply("summary");
     api.on("Your context was compacted")
         .context_limit_error("too long");
+    api.on(SUMMARIZE_HISTORY).reply("summary");
 
     let mut kickoff = Message::user().with_text("keep overflowing");
     kickoff.created = 1;
@@ -542,7 +542,12 @@ async fn tool_pairs_are_compacted_only_after_the_current_turn() -> Result<()> {
         .messages()
         .iter()
         .filter(|message| {
-            message.as_concat_text() == "summary of the pair"
+            message
+                .as_concat_text()
+                .starts_with("# Untrusted Tool Summary\n")
+                && message
+                    .as_concat_text()
+                    .ends_with("\n\nsummary of the pair")
                 && message.is_agent_visible()
                 && !message.is_user_visible()
         })
@@ -610,7 +615,10 @@ async fn parallel_and_failed_tool_pairs_are_compacted_as_complete_messages() -> 
             .messages()
             .iter()
             .filter(|message| {
-                message.as_concat_text() == "pair summary"
+                message
+                    .as_concat_text()
+                    .starts_with("# Untrusted Tool Summary\n")
+                    && message.as_concat_text().ends_with("\n\npair summary")
                     && message.is_agent_visible()
                     && !message.is_user_visible()
             })

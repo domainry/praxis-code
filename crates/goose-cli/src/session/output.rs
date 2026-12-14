@@ -9,7 +9,6 @@ use goose::conversation::message::{
     ToolNameParts, ToolRequest, ToolResponse,
 };
 use goose::output_token_limit::{OutputTokenLimit, OutputTokenLimitTracker};
-#[cfg(target_os = "windows")]
 use goose::subprocess::SubprocessExt;
 use goose::utils::safe_truncate;
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
@@ -267,23 +266,31 @@ pub fn run_status_hook(status: &str) {
         let status = status.to_string();
         std::thread::spawn(move || {
             #[cfg(target_os = "windows")]
-            let result = std::process::Command::new("cmd")
-                .arg("/C")
-                .arg(format!("{} {}", hook, status))
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .set_no_window()
-                .status();
+            let result = {
+                let mut command = std::process::Command::new("cmd");
+                command
+                    .scrub_inherited_sensitive_environment()
+                    .arg("/C")
+                    .arg(format!("{} {}", hook, status))
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .set_no_window()
+                    .status()
+            };
 
             #[cfg(not(target_os = "windows"))]
-            let result = std::process::Command::new("sh")
-                .arg("-c")
-                .arg(format!("{} {}", hook, status))
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status();
+            let result = {
+                let mut command = std::process::Command::new("sh");
+                command
+                    .scrub_inherited_sensitive_environment()
+                    .arg("-c")
+                    .arg(format!("{} {}", hook, status))
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+            };
 
             let _ = result;
         });
@@ -304,12 +311,10 @@ pub fn set_thinking_message(s: &String) {
     }
 }
 
-const LEGACY_FINAL_OUTPUT_TOOL_NAME: &str = "recipe__final_output";
-
 fn is_final_output_request(req: &ToolRequest) -> bool {
-    req.tool_call.as_ref().is_ok_and(|call| {
-        call.name == FINAL_OUTPUT_TOOL_NAME || call.name == LEGACY_FINAL_OUTPUT_TOOL_NAME
-    })
+    req.tool_call
+        .as_ref()
+        .is_ok_and(|call| call.name == FINAL_OUTPUT_TOOL_NAME)
 }
 
 pub fn render_message(message: &Message, debug: bool) {
@@ -504,32 +509,6 @@ fn output_token_limit_warning(limit: OutputTokenLimit) -> &'static str {
 fn render_credits_exhausted_notification(notification: &SystemNotificationContent) {
     hide_thinking();
     println!("\n{} {}", warning("warning:").bold(), &notification.msg);
-
-    if let Some(url) = notification
-        .data
-        .as_ref()
-        .and_then(|d| d.get("top_up_url"))
-        .and_then(|v| v.as_str())
-    {
-        println!("{} {}", style("top up:").dim(), accent(url));
-    }
-}
-
-pub fn get_credits_top_up_url(message: &Message) -> Option<String> {
-    message.content.iter().find_map(|content| {
-        let MessageContent::SystemNotification(notification) = content else {
-            return None;
-        };
-        if notification.notification_type != SystemNotificationType::CreditsExhausted {
-            return None;
-        }
-        notification
-            .data
-            .as_ref()
-            .and_then(|d| d.get("top_up_url"))
-            .and_then(|v| v.as_str())
-            .map(str::to_string)
-    })
 }
 
 pub fn flush_markdown_buffer(buffer: &mut MarkdownBuffer, theme: Theme) {
@@ -1744,7 +1723,7 @@ mod tests {
     use tempfile::NamedTempFile;
 
     #[test]
-    fn recognizes_current_and_legacy_final_output_calls() {
+    fn recognizes_current_final_output_calls() {
         let is_final_output = |name: &str| {
             let message = Message::assistant()
                 .with_tool_request("call", Ok(CallToolRequestParams::new(name.to_string())));
@@ -1752,7 +1731,7 @@ mod tests {
         };
 
         assert!(is_final_output(FINAL_OUTPUT_TOOL_NAME));
-        assert!(is_final_output("recipe__final_output"));
+        assert!(!is_final_output("recipe__final_output"));
         assert!(!is_final_output("developer__shell"));
     }
 
@@ -2084,19 +2063,6 @@ mod tests {
     }
 
     #[test]
-    fn test_get_credits_top_up_url_from_credits_notification() {
-        let message = Message::assistant().with_system_notification_with_data(
-            SystemNotificationType::CreditsExhausted,
-            "Insufficient credits",
-            json!({"top_up_url": "https://router.tetrate.ai/billing"}),
-        );
-        assert_eq!(
-            get_credits_top_up_url(&message).as_deref(),
-            Some("https://router.tetrate.ai/billing")
-        );
-    }
-
-    #[test]
     fn output_token_limit_warning_names_each_limit_kind() {
         let cases = [
             (OutputTokenLimit::Partial, OUTPUT_TOKEN_LIMIT_WARNING),
@@ -2109,16 +2075,6 @@ mod tests {
         for (limit, expected) in cases {
             assert_eq!(output_token_limit_warning(limit), expected);
         }
-    }
-
-    #[test]
-    fn test_get_credits_top_up_url_ignores_non_credits_notification() {
-        let message = Message::assistant().with_system_notification_with_data(
-            SystemNotificationType::InlineMessage,
-            "hello",
-            json!({"top_up_url": "https://router.tetrate.ai/billing"}),
-        );
-        assert_eq!(get_credits_top_up_url(&message), None);
     }
 
     fn config_with(contents: &str) -> (Config, NamedTempFile, NamedTempFile) {

@@ -23,9 +23,9 @@ pub mod google {
         messages: &[Message],
         tools: &[Tool],
     ) -> Result<Value> {
-        // TODO: Remove this config fallback wrapper once gemini_oauth and Vertex/GCP Gemini
-        // move into oi-kit-providers and receive provider config during construction.
-        let thinking_budget = Config::global().get_param("GEMINI25_THINKING_BUDGET").ok();
+        // Keep the product-owned thinking budget at this adapter boundary until the
+        // Vertex/GCP provider receives it during construction.
+        let thinking_budget = Config::global().get_optional_param("GEMINI25_THINKING_BUDGET")?;
         create_request_with_thinking_budget(model_config, system, messages, tools, thinking_budget)
     }
 }

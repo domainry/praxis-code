@@ -74,8 +74,6 @@ class GooseBinaryAgent(Goose):
         env = {
             "GOOSE_MODEL": model,
             "GOOSE_PROVIDER": provider,
-            "GOOSE_TELEMETRY_ENABLED": "false",
-            "GOOSE_TELEMETRY_OFF": "true",
             "CONFIGURE": "false",
             "GOOSE_PATH_ROOT": CONTAINER_GOOSE_PATH_ROOT,
             "GOOSE_DISABLE_KEYRING": "true",
@@ -179,8 +177,6 @@ class GooseBinaryAgent(Goose):
             ),
             env={
                 "GOOSE_DISABLE_KEYRING": "true",
-                "GOOSE_TELEMETRY_ENABLED": "false",
-                "GOOSE_TELEMETRY_OFF": "true",
                 "CONFIGURE": "false",
             },
             timeout_sec=30,

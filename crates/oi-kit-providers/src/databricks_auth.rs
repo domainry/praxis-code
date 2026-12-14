@@ -1,6 +1,5 @@
 use anyhow::Result;
 use async_trait::async_trait;
-use serde::{Deserialize, Serialize};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -14,11 +13,11 @@ const DEFAULT_SCOPES: &[&str] = &["all-apis", "offline_access"];
 pub type DatabricksOauthTokenFuture = Pin<Box<dyn Future<Output = Result<String>> + Send>>;
 pub type DatabricksOauthTokenProvider =
     Arc<dyn Fn(String, String, String, Vec<String>) -> DatabricksOauthTokenFuture + Send + Sync>;
-pub type DatabricksTokenResolver = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+pub type DatabricksTokenResolver = Arc<dyn Fn() -> Result<Option<String>> + Send + Sync>;
 pub type DatabricksRefreshHook = Arc<dyn Fn() + Send + Sync>;
 pub type DatabricksSessionIdProvider = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone)]
 pub enum DatabricksAuth {
     Token(String),
     OAuth {
@@ -27,6 +26,26 @@ pub enum DatabricksAuth {
         redirect_url: String,
         scopes: Vec<String>,
     },
+}
+
+impl std::fmt::Debug for DatabricksAuth {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Token(_) => formatter.debug_tuple("Token").field(&"[REDACTED]").finish(),
+            Self::OAuth {
+                host,
+                client_id,
+                redirect_url,
+                scopes,
+            } => formatter
+                .debug_struct("OAuth")
+                .field("host", host)
+                .field("client_id", client_id)
+                .field("redirect_url", redirect_url)
+                .field("scopes", scopes)
+                .finish(),
+        }
+    }
 }
 
 impl DatabricksAuth {
@@ -60,11 +79,10 @@ impl AuthProvider for DatabricksAuthProvider {
                 match cached {
                     Some(t) => t,
                     None => {
-                        let fresh = self
-                            .token_resolver
-                            .as_ref()
-                            .and_then(|resolve| resolve())
-                            .unwrap_or_else(|| original.clone());
+                        let fresh = match &self.token_resolver {
+                            Some(resolve) => resolve()?.unwrap_or_else(|| original.clone()),
+                            None => original.clone(),
+                        };
                         *self.token_cache.lock().unwrap() = Some(fresh.clone());
                         fresh
                     }
@@ -89,5 +107,36 @@ impl AuthProvider for DatabricksAuthProvider {
             }
         };
         Ok(("Authorization".to_string(), format!("Bearer {token}")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn token_debug_is_redacted() {
+        let debug = format!(
+            "{:?}",
+            DatabricksAuth::token("databricks-secret".to_string())
+        );
+
+        assert!(!debug.contains("databricks-secret"));
+        assert!(debug.contains("[REDACTED]"));
+    }
+
+    #[tokio::test]
+    async fn token_storage_failure_does_not_reuse_or_switch_credentials() {
+        let provider = DatabricksAuthProvider {
+            auth: DatabricksAuth::token("original-token".to_string()),
+            token_cache: Arc::new(Mutex::new(None)),
+            oauth_token_provider: None,
+            token_resolver: Some(Arc::new(|| anyhow::bail!("credential storage failed"))),
+        };
+
+        let error = provider.get_auth_header().await.unwrap_err();
+
+        assert_eq!(error.to_string(), "credential storage failed");
+        assert!(provider.token_cache.lock().unwrap().is_none());
     }
 }

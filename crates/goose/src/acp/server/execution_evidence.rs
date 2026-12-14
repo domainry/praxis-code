@@ -10,7 +10,7 @@ impl AcpConnection {
         &self,
         req: GetExecutionEvidenceRequest,
     ) -> Result<GetExecutionEvidenceResponse, agent_client_protocol::Error> {
-        get_execution_evidence(&self.services, req).await
+        get_execution_evidence(&self.services, &self.services.local_state, req).await
     }
 }
 
@@ -20,18 +20,21 @@ impl RuntimeApplication {
         &self,
         req: GetExecutionEvidenceRequest,
     ) -> Result<GetExecutionEvidenceResponse, agent_client_protocol::Error> {
-        get_execution_evidence(&self.services, req).await
+        get_execution_evidence(&self.services, &self.local_state, req).await
     }
 }
 
 async fn get_execution_evidence(
     services: &StateMachineServices,
+    local_state: &RuntimeLocalState,
     req: GetExecutionEvidenceRequest,
 ) -> Result<GetExecutionEvidenceResponse, agent_client_protocol::Error> {
     let workspace_id = required_execution_identifier(&req.workspace_id, "workspaceId")?;
     let session_id = required_execution_identifier(&req.session_id, "sessionId")?;
     let run_id = required_execution_identifier(&req.expected_run_id, "expectedRunId")?;
-    let initial = require_latest_terminal_run(services, workspace_id, session_id, run_id).await?;
+    let initial =
+        require_latest_terminal_run(services, local_state, workspace_id, session_id, run_id)
+            .await?;
     let session = services
         .session_manager
         .get_session(session_id, false)
@@ -63,7 +66,9 @@ async fn get_execution_evidence(
             .data("Workspace Git state changed while execution facts were collected"));
     }
 
-    let confirmed = require_latest_terminal_run(services, workspace_id, session_id, run_id).await?;
+    let confirmed =
+        require_latest_terminal_run(services, local_state, workspace_id, session_id, run_id)
+            .await?;
     if initial.status != confirmed.status || initial.finished_at != confirmed.finished_at {
         return Err(agent_client_protocol::Error::invalid_params()
             .data("Run state changed while execution facts were collected"));
@@ -110,6 +115,7 @@ async fn get_execution_evidence(
 
 async fn require_latest_terminal_run(
     services: &StateMachineServices,
+    local_state: &RuntimeLocalState,
     workspace_id: &str,
     session_id: &str,
     expected_run_id: &str,
@@ -123,12 +129,11 @@ async fn require_latest_terminal_run(
         );
     }
 
-    let storage = services.session_manager.storage();
-    if storage.workspace_id().0 != workspace_id {
+    if local_state.workspace_id().0 != workspace_id {
         return Err(agent_client_protocol::Error::invalid_params()
             .data("Execution evidence request targets another Workspace"));
     }
-    let run = storage
+    let run = local_state
         .get_run(&DurableRunId(expected_run_id.to_string()))
         .await
         .internal_err_ctx("Failed to read Run execution evidence state")?
@@ -136,7 +141,7 @@ async fn require_latest_terminal_run(
             agent_client_protocol::Error::resource_not_found(Some(expected_run_id.to_string()))
                 .data("Run not found")
         })?;
-    if run.session_id.0 != session_id || &run.workspace_id != storage.workspace_id() {
+    if run.session_id.0 != session_id || &run.workspace_id != local_state.workspace_id() {
         return Err(agent_client_protocol::Error::invalid_params()
             .data("Run does not belong to the requested Session and Workspace"));
     }
@@ -147,7 +152,7 @@ async fn require_latest_terminal_run(
         return Err(agent_client_protocol::Error::invalid_params()
             .data("Run has not reached a terminal state"));
     }
-    let latest = storage
+    let latest = local_state
         .get_latest_run_for_session(&DurableSessionId(session_id.to_string()))
         .await
         .internal_err_ctx("Failed to read latest Session Run")?
@@ -169,7 +174,7 @@ async fn require_latest_terminal_run(
 
 fn required_execution_identifier<'a>(
     value: &'a str,
-    field: &str,
+    _field: &str,
 ) -> Result<&'a str, agent_client_protocol::Error> {
     let value = value.trim();
     if value.is_empty()
@@ -178,9 +183,8 @@ fn required_execution_identifier<'a>(
         || value.contains('?')
         || value.contains('#')
     {
-        return Err(
-            agent_client_protocol::Error::invalid_params().data(format!("{field} is invalid"))
-        );
+        return Err(agent_client_protocol::Error::invalid_params()
+            .data("Execution evidence identifier is invalid"));
     }
     Ok(value)
 }

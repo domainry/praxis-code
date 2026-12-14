@@ -1,10 +1,11 @@
 use reqwest::StatusCode;
+use std::fmt;
 use std::time::Duration;
 use thiserror::Error;
 
 use crate::request_log::LogError;
 
-#[derive(Error, Debug, Clone, PartialEq)]
+#[derive(Error, Clone, PartialEq)]
 pub enum ProviderError {
     #[error("Provider is not configured")]
     NotConfigured,
@@ -60,9 +61,20 @@ pub enum ProviderError {
     },
 }
 
+impl fmt::Debug for ProviderError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut debug = formatter.debug_struct("ProviderError");
+        debug.field("kind", &self.telemetry_type());
+        if let ProviderError::RateLimitExceeded { retry_delay, .. } = self {
+            debug.field("retry_delay", retry_delay);
+        }
+        debug.finish()
+    }
+}
+
 impl ProviderError {
-    pub fn stream_decode_error(error: impl std::fmt::Display) -> Self {
-        ProviderError::NetworkError(format!("Stream decode error: {error}"))
+    pub fn stream_decode_error(_error: impl std::fmt::Display) -> Self {
+        ProviderError::NetworkError("Provider stream could not be decoded".to_string())
     }
 
     pub fn telemetry_type(&self) -> &'static str {
@@ -81,6 +93,37 @@ impl ProviderError {
             ProviderError::EndpointNotFound(_) => "endpoint_not_found",
             ProviderError::CreditsExhausted { .. } => "credits_exhausted",
             ProviderError::Refusal { .. } => "refusal",
+        }
+    }
+
+    pub fn safe_user_message(&self) -> &'static str {
+        match self {
+            ProviderError::NotConfigured => "The model provider is not configured.",
+            ProviderError::Authentication(_) => {
+                "The model provider could not authenticate this request."
+            }
+            ProviderError::ContextLengthExceeded(_) => {
+                "The conversation is too long for the model context window."
+            }
+            ProviderError::RateLimitExceeded { .. } => "The model provider rate limit was reached.",
+            ProviderError::ServerError(_) => "The model provider is temporarily unavailable.",
+            ProviderError::NetworkError(_) => "The model provider could not be reached.",
+            ProviderError::RequestFailed(_) => "The model provider rejected the request.",
+            ProviderError::InvalidValue(_) => {
+                "The model provider configuration or request contains an invalid value."
+            }
+            ProviderError::ExecutionError(_) => "The model provider could not execute the request.",
+            ProviderError::UsageError(_) => "The model provider returned invalid usage data.",
+            ProviderError::NotImplemented(_) => {
+                "The model provider does not support this operation."
+            }
+            ProviderError::EndpointNotFound(_) => {
+                "The configured model provider endpoint was not found."
+            }
+            ProviderError::CreditsExhausted { .. } => {
+                "The model provider account has insufficient credits."
+            }
+            ProviderError::Refusal { .. } => "The model provider refused this request.",
         }
     }
 
@@ -244,6 +287,30 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::net::TcpListener;
+
+    #[test]
+    fn debug_redacts_provider_controlled_details() {
+        let sentinel = "secret-token prompt-fragment https://provider.example/?access_token=secret";
+        for error in [
+            ProviderError::Authentication(sentinel.to_string()),
+            ProviderError::RequestFailed(sentinel.to_string()),
+            ProviderError::RateLimitExceeded {
+                details: sentinel.to_string(),
+                retry_delay: Some(Duration::from_secs(3)),
+            },
+            ProviderError::CreditsExhausted {
+                details: sentinel.to_string(),
+                top_up_url: Some(sentinel.to_string()),
+            },
+        ] {
+            let debug = format!("{error:?}");
+            assert!(
+                !debug.contains(sentinel),
+                "provider details leaked: {debug}"
+            );
+            assert!(debug.contains(error.telemetry_type()));
+        }
+    }
 
     #[tokio::test]
     async fn direct_reqwest_error_redacts_unsupported_scheme_url() {

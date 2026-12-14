@@ -1,13 +1,11 @@
 use crate::runtime_gateway::RuntimeIdentityPrincipal;
 use anyhow::{ensure, Result};
 use axum::body::Body;
-use axum::extract::{Path as AxumPath, State};
+use axum::extract::State;
 use axum::http::{header, Request, Response, StatusCode};
 use axum::routing::{get, post};
 use axum::Router;
-use base64::Engine;
 use praxis_protocol::{RuntimeRepositoryAccess, RuntimeRepositoryRoute, WorkspaceId};
-use ring::rand::{SecureRandom, SystemRandom};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::task::JoinHandle;
@@ -23,7 +21,6 @@ pub(crate) struct RuntimeGitProxy {
 
 #[derive(Clone)]
 struct GitProxyState {
-    route_token: String,
     broker_origin: String,
     repository_binding_id: String,
     binding_revision: String,
@@ -55,16 +52,9 @@ impl RuntimeGitProxy {
             client.https_only(true)
         }
         .build()?;
-        let mut random = [0u8; 32];
-        SystemRandom::new()
-            .fill(&mut random)
-            .map_err(|_| anyhow::anyhow!("Runtime Git proxy route could not be created"))?;
-        let route_token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(random);
-        random.fill(0);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         let state = GitProxyState {
-            route_token: route_token.clone(),
             broker_origin,
             repository_binding_id: route.repository_binding_id.0.clone(),
             binding_revision: route.binding_revision.clone(),
@@ -74,15 +64,15 @@ impl RuntimeGitProxy {
             client,
         };
         let router = Router::new()
-            .route("/{token}/repository.git/info/refs", get(proxy_git))
-            .route("/{token}/repository.git/git-upload-pack", post(proxy_git))
-            .route("/{token}/repository.git/git-receive-pack", post(proxy_git))
+            .route("/repository.git/info/refs", get(proxy_git))
+            .route("/repository.git/git-upload-pack", post(proxy_git))
+            .route("/repository.git/git-receive-pack", post(proxy_git))
             .with_state(state);
         let task = tokio::spawn(async move {
             let _ = axum::serve(listener, router).await;
         });
         Ok(Self {
-            origin: format!("http://{address}/{route_token}/repository.git"),
+            origin: format!("http://{address}/repository.git"),
             task,
         })
     }
@@ -98,26 +88,14 @@ impl Drop for RuntimeGitProxy {
     }
 }
 
-async fn proxy_git(
-    State(state): State<GitProxyState>,
-    AxumPath(token): AxumPath<String>,
-    request: Request<Body>,
-) -> Response<Body> {
-    match forward_git(state, token, request).await {
+async fn proxy_git(State(state): State<GitProxyState>, request: Request<Body>) -> Response<Body> {
+    match forward_git(state, request).await {
         Ok(response) => response,
         Err(_) => low_sensitivity_error(StatusCode::BAD_GATEWAY),
     }
 }
 
-async fn forward_git(
-    state: GitProxyState,
-    token: String,
-    request: Request<Body>,
-) -> Result<Response<Body>> {
-    ensure!(
-        token == state.route_token,
-        "Runtime Git proxy route is invalid"
-    );
+async fn forward_git(state: GitProxyState, request: Request<Body>) -> Result<Response<Body>> {
     ensure!(
         request.headers().get(header::AUTHORIZATION).is_none()
             && request.headers().get(header::COOKIE).is_none()
@@ -129,22 +107,26 @@ async fn forward_git(
     let suffix = request
         .uri()
         .path()
-        .strip_prefix(&format!("/{}/repository.git/", state.route_token))
+        .strip_prefix("/repository.git/")
         .ok_or_else(|| anyhow::anyhow!("Runtime Git proxy path is invalid"))?;
     let method = request.method().clone();
     let query = request.uri().query().map(str::to_string);
-    let service_path = match (method.as_str(), suffix, query.as_deref()) {
-        ("GET", "info/refs", Some("service=git-upload-pack")) => "info/refs",
+    let (service_path, response_content_type) = match (method.as_str(), suffix, query.as_deref()) {
+        ("GET", "info/refs", Some("service=git-upload-pack")) => {
+            ("info/refs", "application/x-git-upload-pack-advertisement")
+        }
         ("GET", "info/refs", Some("service=git-receive-pack"))
             if state.access == RuntimeRepositoryAccess::ReadWrite =>
         {
-            "info/refs"
+            ("info/refs", "application/x-git-receive-pack-advertisement")
         }
-        ("POST", "git-upload-pack", None) => "git-upload-pack",
+        ("POST", "git-upload-pack", None) => {
+            ("git-upload-pack", "application/x-git-upload-pack-result")
+        }
         ("POST", "git-receive-pack", None)
             if state.access == RuntimeRepositoryAccess::ReadWrite =>
         {
-            "git-receive-pack"
+            ("git-receive-pack", "application/x-git-receive-pack-result")
         }
         _ => return Ok(low_sensitivity_error(StatusCode::FORBIDDEN)),
     };
@@ -183,13 +165,23 @@ async fn forward_git(
     )?;
     let upstream = outbound.send().await?;
     let status = StatusCode::from_u16(upstream.status().as_u16())?;
-    let mut response = Response::builder().status(status);
-    for name in [header::CONTENT_TYPE, header::CACHE_CONTROL] {
-        if let Some(value) = upstream.headers().get(name.as_str()) {
-            response = response.header(name, value.as_bytes());
-        }
+    if status != StatusCode::OK
+        || !has_exact_content_type(upstream.headers(), response_content_type)
+    {
+        return Ok(low_sensitivity_error(StatusCode::BAD_GATEWAY));
     }
-    Ok(response.body(Body::from_stream(upstream.bytes_stream()))?)
+    Ok(Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CACHE_CONTROL, "no-store")
+        .header(header::CONTENT_TYPE, response_content_type)
+        .body(Body::from_stream(upstream.bytes_stream()))?)
+}
+
+fn has_exact_content_type(headers: &reqwest::header::HeaderMap, expected: &str) -> bool {
+    let mut values = headers.get_all(reqwest::header::CONTENT_TYPE).iter();
+    let value = values.next().and_then(|value| value.to_str().ok());
+    values.next().is_none()
+        && value.is_some_and(|value| value.trim().eq_ignore_ascii_case(expected))
 }
 
 fn low_sensitivity_error(status: StatusCode) -> Response<Body> {
@@ -278,12 +270,7 @@ pub(crate) fn is_runtime_git_proxy_origin(value: &str) -> bool {
         && origin.password().is_none()
         && origin.query().is_none()
         && origin.fragment().is_none()
-        && segments.len() == 2
-        && segments[0].len() == 43
-        && segments[0]
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-        && segments[1] == "repository.git"
+        && segments == ["repository.git"]
 }
 
 fn valid_identifier(value: &str) -> bool {
@@ -306,8 +293,9 @@ fn valid_revision(value: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_runtime_git_proxy_origin, validate_route};
+    use super::{has_exact_content_type, is_runtime_git_proxy_origin, validate_route};
     use praxis_protocol::{RepositoryBindingId, RuntimeRepositoryAccess, RuntimeRepositoryRoute};
+    use reqwest::header::{HeaderMap, HeaderValue, CONTENT_TYPE};
 
     fn route(origin: &str) -> RuntimeRepositoryRoute {
         RuntimeRepositoryRoute {
@@ -344,18 +332,44 @@ mod tests {
     }
 
     #[test]
-    fn only_runtime_owned_loopback_origins_can_be_refreshed() {
-        let token = "a".repeat(43);
-        assert!(is_runtime_git_proxy_origin(&format!(
-            "http://127.0.0.1:43123/{token}/repository.git"
-        )));
+    fn only_credential_free_runtime_loopback_origins_can_be_refreshed() {
+        assert!(is_runtime_git_proxy_origin(
+            "http://127.0.0.1:43123/repository.git"
+        ));
         for origin in [
             "https://example.test/repository.git",
-            "http://localhost:43123/token/repository.git",
-            "http://127.0.0.1:43123/token/other.git",
-            "http://user@127.0.0.1:43123/token/repository.git",
+            "http://localhost:43123/repository.git",
+            "http://127.0.0.1:43123/token/repository.git",
+            "http://127.0.0.1:43123/other.git",
+            "http://user@127.0.0.1:43123/repository.git",
         ] {
             assert!(!is_runtime_git_proxy_origin(origin), "{origin}");
         }
+    }
+
+    #[test]
+    fn broker_response_requires_one_exact_git_content_type() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/x-git-upload-pack-result"),
+        );
+        assert!(has_exact_content_type(
+            &headers,
+            "application/x-git-upload-pack-result"
+        ));
+
+        headers.append(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+        assert!(!has_exact_content_type(
+            &headers,
+            "application/x-git-upload-pack-result"
+        ));
+
+        headers.clear();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+        assert!(!has_exact_content_type(
+            &headers,
+            "application/x-git-upload-pack-result"
+        ));
     }
 }

@@ -5,6 +5,15 @@ use praxis_protocol::{
     SteerConversationRunRequest, SubmitConversationPromptRequest,
 };
 
+const PRAXIS_TOOL_APPROVAL_TTL_MILLIS: i64 = 2 * 60 * 1000;
+
+fn praxis_tool_approval_expiry(requested_at: DurableUnixMillis) -> Option<DurableUnixMillis> {
+    requested_at
+        .0
+        .checked_add(PRAXIS_TOOL_APPROVAL_TTL_MILLIS)
+        .map(DurableUnixMillis)
+}
+
 struct PreparedPraxisRun {
     accepted: ConversationRunAccepted,
     message: Message,
@@ -54,7 +63,7 @@ impl RuntimeApplication {
             let model_config = self.route.model_config.clone();
             let extension_data = enabled_extensions_data(
                 &session,
-                selected_builtin_extensions(config, &self.builtin_selection),
+                selected_builtin_extensions(config, &self.builtin_selection)?,
             )?;
             self.services
                 .session_manager
@@ -131,12 +140,7 @@ impl RuntimeApplication {
             result.push(self.praxis_session(&session).await?);
         }
         Ok(ConversationSessionList {
-            workspace_id: self
-                .services
-                .session_manager
-                .storage()
-                .workspace_id()
-                .clone(),
+            workspace_id: self.local_state.workspace_id().clone(),
             sessions: result,
         })
     }
@@ -167,13 +171,13 @@ impl RuntimeApplication {
             .map_err(|_| {
                 agent_client_protocol::Error::resource_not_found(Some(session_id.to_string()))
             })?;
-        let storage = self.services.session_manager.storage();
-        let event_sequence = storage
+        let event_sequence = self
+            .local_state
             .conversation_revision(&DurableSessionId(session_id.to_string()))
             .await
             .internal_err_ctx("Failed to read Praxis Conversation Revision")?;
         Ok(praxis_protocol::ConversationRevision {
-            workspace_id: storage.workspace_id().clone(),
+            workspace_id: self.local_state.workspace_id().clone(),
             session_id: DurableSessionId(session_id.to_string()),
             event_sequence: praxis_protocol::EventSequence(event_sequence),
         })
@@ -185,9 +189,7 @@ impl RuntimeApplication {
         run_id: &str,
     ) -> Result<ProtocolRun, agent_client_protocol::Error> {
         let run = self
-            .services
-            .session_manager
-            .storage()
+            .local_state
             .get_run(&DurableRunId(run_id.to_string()))
             .await
             .internal_err_ctx("Failed to load Praxis Run")?
@@ -207,9 +209,7 @@ impl RuntimeApplication {
         session: &Session,
     ) -> Result<ConversationSession, agent_client_protocol::Error> {
         let last_run = self
-            .services
-            .session_manager
-            .storage()
+            .local_state
             .get_latest_run_for_session(&DurableSessionId(session.id.clone()))
             .await
             .internal_err_ctx("Failed to load Praxis Session Run")?
@@ -237,7 +237,7 @@ impl RuntimeApplication {
         let engine = Arc::clone(self);
         tokio::spawn(async move {
             if engine.execute_praxis_run(prepared).await.is_err() {
-                warn!(session_id, "Praxis Run task failed");
+                warn!("Praxis Run task failed");
             }
         });
         Ok(accepted)
@@ -263,23 +263,23 @@ impl RuntimeApplication {
                 .invalid_params_err_ctx("Message admission rejected Praxis HTTP message")?;
         let content_digest = crate::message_admission::canonical_message_digest(&admission_message)
             .internal_err_ctx("Failed to bind Praxis HTTP message content")?;
-        let storage = self.services.session_manager.storage();
         let proposed_run_id = crate::message_admission::stable_run_id(
-            &storage.workspace_id().0,
+            &self.local_state.workspace_id().0,
             session_id,
             &request.message_id,
         )
         .internal_err_ctx("Failed to derive Praxis Run ID")?;
-        let conversation_revision = storage
+        let conversation_revision = self
+            .local_state
             .conversation_revision(&DurableSessionId(session_id.to_string()))
             .await
             .internal_err_ctx("Failed to read Praxis Conversation Revision")?;
         if let Some(admission) = &self.message_admission {
             let admission_artifact =
                 required_admission_artifact(request.admission_artifact.as_deref())?;
-            admission
+            let admitted = admission
                 .admit(crate::message_admission::MessageAdmissionRequest {
-                    workspace_id: &storage.workspace_id().0,
+                    workspace_id: &self.local_state.workspace_id().0,
                     session_id,
                     conversation_revision,
                     message_id: &request.message_id,
@@ -289,20 +289,25 @@ impl RuntimeApplication {
                     use_kind: crate::message_admission::MessageAdmissionUse::Prompt,
                     proposed_run_id: &proposed_run_id,
                 })
-                .await
-                .map_err(message_admission_http_error)?;
+                .await;
+            crate::runtime_monitoring::global_monitoring().record_dependency(
+                crate::runtime_monitoring::RuntimeDependencyKind::MessageAdmission,
+                admitted.is_ok(),
+            );
+            admitted.map_err(message_admission_http_error)?;
         }
         let message_id = request.message_id.as_str();
         let run_id = proposed_run_id;
         let message = praxis_message(&request.content).with_id(request.message_id.clone());
         let accepted = ConversationRunAccepted {
-            workspace_id: storage.workspace_id().clone(),
+            workspace_id: self.local_state.workspace_id().clone(),
             session_id: DurableSessionId(session_id.to_string()),
             run_id: DurableRunId(run_id.clone()),
             message_id: message_id.to_string(),
         };
-        let handoff = storage
-            .commit_message_prompt_handoff(
+        let handoff = self
+            .local_state
+            .commit_prompt(
                 &DurableSessionId(session_id.to_string()),
                 &DurableRunId(run_id.clone()),
                 message_id,
@@ -367,17 +372,17 @@ impl RuntimeApplication {
                     run_id: active_run_id,
                 } if active_run_id == run_id => Ok(PraxisRunStart::AlreadyActive),
                 StartRunError::AgentRunExists { run_id } => {
+                    drop(run_id);
                     Err(agent_client_protocol::Error::invalid_params()
-                        .data(format!("Session already has active Run {run_id}")))
+                        .data("Session already has an active Run"))
                 }
                 StartRunError::LiveVoiceInteractionExists => {
                     Err(agent_client_protocol::Error::invalid_params()
                         .data("Session has an active Live interaction"))
                 }
                 StartRunError::LiveVoiceInteractionMissing => unreachable!(),
-                StartRunError::Persistence { message } => {
-                    Err(agent_client_protocol::Error::internal_error().data(message))
-                }
+                StartRunError::Persistence => Err(agent_client_protocol::Error::internal_error()
+                    .data("Runtime could not persist the Run")),
             })
     }
 
@@ -539,26 +544,46 @@ impl RuntimeApplication {
 
     async fn persist_praxis_approval(
         &self,
-        _session_id: &str,
+        session_id: &str,
         run_id: &str,
         action_id: &str,
-        _tool_name: &str,
-        _arguments: serde_json::Map<String, serde_json::Value>,
+        tool_name: &str,
+        arguments: serde_json::Map<String, serde_json::Value>,
         _prompt: Option<String>,
     ) -> Result<(), agent_client_protocol::Error> {
         let approval_id = DurableApprovalId(format!("approval_{}", Uuid::now_v7()));
-        let storage = self.services.session_manager.storage();
-        storage
+        let requested_at = DurableUnixMillis(chrono::Utc::now().timestamp_millis());
+        let expires_at = praxis_tool_approval_expiry(requested_at).ok_or_else(|| {
+            agent_client_protocol::Error::internal_error()
+                .data("Praxis tool approval expiry overflowed")
+        })?;
+        let origin = match &self.route.provider {
+            RuntimeApplicationProvider::ExternalAgent(_) => {
+                praxis_protocol::ToolRequestOrigin::ExternalCodingAgent
+            }
+            RuntimeApplicationProvider::NativeModel(_) => {
+                praxis_protocol::ToolRequestOrigin::RuntimeTool
+            }
+        };
+        let tool_request = crate::session::tool_request_fact::build_tool_request_fact(
+            crate::session::tool_request_fact::ToolRequestFactInput {
+                workspace_id: self.local_state.workspace_id(),
+                session_id: &DurableSessionId(session_id.to_string()),
+                run_id: &DurableRunId(run_id.to_string()),
+                origin,
+                provider: self.route.provider.name(),
+                tool_name,
+                arguments: &arguments,
+                requested_at,
+                expires_at,
+            },
+        )
+        .internal_err_ctx("Failed to build Praxis ToolRequestFact")?;
+        self.local_state
             .create_approval(
                 &DurableApprovalRequest {
                     approval_id,
-                    workspace_id: storage.workspace_id().clone(),
-                    run_id: DurableRunId(run_id.to_string()),
-                    title: "External Coding Agent tool approval".to_string(),
-                    description: "The external Coding Agent requested permission to execute a tool"
-                        .to_string(),
-                    requested_at: DurableUnixMillis(chrono::Utc::now().timestamp_millis()),
-                    expires_at: None,
+                    tool_request,
                     version: 0,
                 },
                 action_id,
@@ -586,8 +611,8 @@ impl RuntimeApplication {
                 .invalid_params_err_ctx("Message admission rejected Praxis HTTP steer")?;
         let content_digest = crate::message_admission::canonical_message_digest(&admission_message)
             .internal_err_ctx("Failed to bind Praxis HTTP steer content")?;
-        let storage = self.services.session_manager.storage();
-        let conversation_revision = storage
+        let conversation_revision = self
+            .local_state
             .conversation_revision(&DurableSessionId(session_id.to_string()))
             .await
             .internal_err_ctx("Failed to read Praxis Conversation Revision")?;
@@ -596,7 +621,7 @@ impl RuntimeApplication {
                 required_admission_artifact(request.admission_artifact.as_deref())?;
             admission
                 .admit(crate::message_admission::MessageAdmissionRequest {
-                    workspace_id: &storage.workspace_id().0,
+                    workspace_id: &self.local_state.workspace_id().0,
                     session_id,
                     conversation_revision,
                     message_id: &request.message_id,
@@ -611,8 +636,9 @@ impl RuntimeApplication {
         }
         let message_id = request.message_id.as_str();
         let message = praxis_message(&request.content).with_id(request.message_id.clone());
-        let already_committed = storage
-            .commit_message_steer_handoff(
+        let already_committed = self
+            .local_state
+            .commit_steer(
                 &DurableSessionId(session_id.to_string()),
                 &DurableRunId(active_run_id.clone()),
                 message_id,
@@ -633,12 +659,7 @@ impl RuntimeApplication {
                 .data("HTTP Steer could not be queued; the Run was cancelled"));
         }
         Ok(ConversationRunAccepted {
-            workspace_id: self
-                .services
-                .session_manager
-                .storage()
-                .workspace_id()
-                .clone(),
+            workspace_id: self.local_state.workspace_id().clone(),
             session_id: DurableSessionId(session_id.to_string()),
             run_id: DurableRunId(active_run_id),
             message_id: message_id.to_string(),
@@ -653,10 +674,8 @@ impl RuntimeApplication {
         reason: &str,
     ) -> Result<ProtocolRun, agent_client_protocol::Error> {
         let handoff = self
-            .services
-            .session_manager
-            .storage()
-            .commit_run_stop(
+            .local_state
+            .commit_stop(
                 command_id,
                 &DurableSessionId(session_id.to_string()),
                 &DurableRunId(run_id.to_string()),
@@ -673,7 +692,7 @@ impl RuntimeApplication {
     }
 
     pub(crate) fn workspace_id(&self) -> &praxis_protocol::WorkspaceId {
-        self.services.session_manager.storage().workspace_id()
+        self.local_state.workspace_id()
     }
 
     pub(crate) fn ensure_workspace(
@@ -692,16 +711,12 @@ impl RuntimeApplication {
         &self,
     ) -> Result<praxis_protocol::WorkspaceActivity, agent_client_protocol::Error> {
         let active_runs = self
-            .services
-            .session_manager
-            .storage()
+            .local_state
             .list_incomplete_runs()
             .await
             .internal_err_ctx("Failed to load active Runtime Runs")?;
         let last_activity_at = self
-            .services
-            .session_manager
-            .storage()
+            .local_state
             .last_activity_at()
             .await
             .internal_err_ctx("Failed to load Runtime Workspace activity")?
@@ -713,25 +728,27 @@ impl RuntimeApplication {
         })
     }
 
+    pub(crate) async fn monitoring_counts(
+        &self,
+    ) -> Result<crate::runtime_monitoring::WorkspaceMonitoringCounts, agent_client_protocol::Error>
+    {
+        self.local_state
+            .monitoring_counts()
+            .await
+            .internal_err_ctx("Failed to load Runtime monitoring counts")
+    }
+
     pub(crate) async fn quiesce_workspace(
         &self,
     ) -> Result<praxis_protocol::WorkspaceActivity, agent_client_protocol::Error> {
-        let checkpoint = self
-            .services
-            .session_manager
-            .storage()
-            .begin_quiesce()
-            .await
-            .map_err(|_| {
-                agent_client_protocol::Error::invalid_params()
-                    .data("Workspace cannot quiesce while Runs are active")
-            })?;
+        let checkpoint = self.local_state.begin_quiesce().await.map_err(|_| {
+            agent_client_protocol::Error::invalid_params()
+                .data("Workspace cannot quiesce while Runs are active")
+        })?;
         Ok(praxis_protocol::WorkspaceActivity {
             active_runs: 0,
             last_activity_at: self
-                .services
-                .session_manager
-                .storage()
+                .local_state
                 .last_activity_at()
                 .await
                 .internal_err_ctx("Failed to load Runtime Workspace activity")?
@@ -743,7 +760,7 @@ impl RuntimeApplication {
     pub(crate) async fn resume_workspace(
         &self,
     ) -> Result<praxis_protocol::WorkspaceActivity, agent_client_protocol::Error> {
-        self.services.session_manager.storage().end_quiesce();
+        self.local_state.end_quiesce();
         self.workspace_activity().await
     }
 
@@ -752,10 +769,10 @@ impl RuntimeApplication {
         after_sequence: Option<praxis_protocol::EventSequence>,
         limit: u32,
     ) -> Result<praxis_protocol::WorkspaceEventBatch, agent_client_protocol::Error> {
-        let storage = self.services.session_manager.storage();
-        let workspace_id = storage.workspace_id().clone();
-        let mut events = storage
-            .get_workspace_events(&workspace_id, after_sequence, limit.saturating_add(1))
+        let workspace_id = self.local_state.workspace_id().clone();
+        let mut events = self
+            .local_state
+            .get_events(after_sequence, limit.saturating_add(1))
             .await
             .internal_err_ctx("Failed to replay Runtime Events")?;
         let has_more = events.len() > limit as usize;
@@ -776,11 +793,7 @@ impl RuntimeApplication {
     pub(crate) fn subscribe_workspace_events(
         &self,
     ) -> tokio::sync::broadcast::Receiver<praxis_protocol::WorkspaceEvent> {
-        self.services
-            .session_manager
-            .storage()
-            .event_hub()
-            .subscribe()
+        self.local_state.subscribe()
     }
 
     pub(crate) async fn resolve_approval(
@@ -789,21 +802,22 @@ impl RuntimeApplication {
     ) -> Result<praxis_protocol::ResolveApprovalResult, agent_client_protocol::Error> {
         use praxis_protocol::{ApprovalStatus, ResolveApprovalResult};
 
-        let storage = self.services.session_manager.storage();
-        let Some(target) = storage
+        let Some(target) = self
+            .local_state
             .get_approval_target(&command.approval_id)
             .await
             .internal_err_ctx("Failed to load Runtime Approval")?
         else {
             return Ok(ResolveApprovalResult::NotFound);
         };
-        if &target.workspace_id != storage.workspace_id() {
+        if &target.workspace_id != self.local_state.workspace_id() {
             return Err(agent_client_protocol::Error::resource_not_found(Some(
                 command.approval_id.0.clone(),
             )));
         }
 
-        let result = storage
+        let result = self
+            .local_state
             .resolve_approval(command)
             .await
             .internal_err_ctx("Failed to resolve Runtime Approval")?;
@@ -830,7 +844,7 @@ impl RuntimeApplication {
                         .to_string(),
                     retryable: false,
                 };
-                storage
+                self.local_state
                     .finish_run(
                         &target.run_id,
                         praxis_protocol::RunStatus::Failed,
@@ -858,9 +872,7 @@ impl RuntimeApplication {
         next: DurableRunStatus,
         error: Option<&DurableRunError>,
     ) -> Result<(), agent_client_protocol::Error> {
-        self.services
-            .session_manager
-            .storage()
+        self.local_state
             .transition_run(&DurableRunId(run_id.to_string()), expected, next, error)
             .await
             .map(|_| ())
@@ -873,9 +885,7 @@ impl RuntimeApplication {
         next: DurableRunStatus,
         error: Option<&DurableRunError>,
     ) -> Result<(), agent_client_protocol::Error> {
-        self.services
-            .session_manager
-            .storage()
+        self.local_state
             .finish_run(&DurableRunId(run_id.to_string()), next, error)
             .await
             .map(|_| ())
@@ -888,10 +898,8 @@ impl RuntimeApplication {
         run_id: &str,
         message: &Message,
     ) -> Result<(), agent_client_protocol::Error> {
-        let storage = self.services.session_manager.storage();
-        storage
-            .append_workspace_event(
-                storage.workspace_id().clone(),
+        self.local_state
+            .append_event(
                 Some(DurableSessionId(session_id.to_string())),
                 WorkspaceEventData::AgentSessionUpdate(DurableAgentSessionUpdate {
                     run_id: DurableRunId(run_id.to_string()),
@@ -957,11 +965,7 @@ fn message_admission_http_error(
     error: crate::message_admission::MessageAdmissionError,
 ) -> agent_client_protocol::Error {
     let code = error.code();
-    tracing::warn!(
-        code,
-        status = error.status(),
-        "Praxis HTTP message admission failed"
-    );
+    tracing::warn!(code, "Praxis HTTP message admission failed");
     match error {
         crate::message_admission::MessageAdmissionError::Rejected { .. } => {
             agent_client_protocol::Error::invalid_params()
@@ -1088,6 +1092,21 @@ fn protocol_run(run: crate::session::DurableRunRecord) -> ProtocolRun {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn praxis_tool_approval_expiry_is_bounded() {
+        let requested_at = DurableUnixMillis(1_796_889_600_000);
+        assert_eq!(
+            praxis_tool_approval_expiry(requested_at),
+            Some(DurableUnixMillis(
+                requested_at.0 + PRAXIS_TOOL_APPROVAL_TTL_MILLIS
+            ))
+        );
+        assert_eq!(
+            praxis_tool_approval_expiry(DurableUnixMillis(i64::MAX)),
+            None
+        );
+    }
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn runtime_application_config(services: &StateMachineServices) -> RuntimeApplicationConfig {
@@ -1127,6 +1146,7 @@ mod tests {
                 session_cwd: Some(root.path().to_path_buf()),
                 enable_scheduler: false,
                 message_admission: None,
+                provider_creation_context: Default::default(),
             },
         );
 
@@ -1291,7 +1311,7 @@ mod tests {
         );
 
         let event_count_before_replay = sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(*) FROM workspace_events WHERE workspace_id = ?",
+            "SELECT COUNT(*) FROM workspace_events WHERE workspace_id = $1",
         )
         .bind(&session.workspace_id.0)
         .fetch_one(services.session_manager.storage().pool().await.unwrap())
@@ -1307,7 +1327,7 @@ mod tests {
         assert_eq!(active_replay.run_id, prepared.accepted.run_id);
         assert_eq!(
             sqlx::query_scalar::<_, i64>(
-                "SELECT COUNT(*) FROM workspace_events WHERE workspace_id = ?",
+                "SELECT COUNT(*) FROM workspace_events WHERE workspace_id = $1",
             )
             .bind(&session.workspace_id.0)
             .fetch_one(services.session_manager.storage().pool().await.unwrap())
@@ -1337,7 +1357,7 @@ mod tests {
             .clear_active_run(&session.id, &prepared.accepted.run_id.0)
             .await;
         let event_count_before_terminal_replay = sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(*) FROM workspace_events WHERE workspace_id = ?",
+            "SELECT COUNT(*) FROM workspace_events WHERE workspace_id = $1",
         )
         .bind(&session.workspace_id.0)
         .fetch_one(services.session_manager.storage().pool().await.unwrap())
@@ -1353,7 +1373,7 @@ mod tests {
         assert_eq!(terminal_replay.run_id, prepared.accepted.run_id);
         assert_eq!(
             sqlx::query_scalar::<_, i64>(
-                "SELECT COUNT(*) FROM workspace_events WHERE workspace_id = ?",
+                "SELECT COUNT(*) FROM workspace_events WHERE workspace_id = $1",
             )
             .bind(&session.workspace_id.0)
             .fetch_one(services.session_manager.storage().pool().await.unwrap())
@@ -1526,7 +1546,7 @@ mod tests {
             .await
             .unwrap());
         let event_count = sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(*) FROM workspace_events WHERE workspace_id = ?",
+            "SELECT COUNT(*) FROM workspace_events WHERE workspace_id = $1",
         )
         .bind(&session.workspace_id.0)
         .fetch_one(storage.pool().await.unwrap())
@@ -1545,7 +1565,7 @@ mod tests {
             .unwrap());
         assert_eq!(
             sqlx::query_scalar::<_, i64>(
-                "SELECT COUNT(*) FROM workspace_events WHERE workspace_id = ?",
+                "SELECT COUNT(*) FROM workspace_events WHERE workspace_id = $1",
             )
             .bind(&session.workspace_id.0)
             .fetch_one(storage.pool().await.unwrap())
@@ -1578,7 +1598,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn workspace_events_replay_from_sqlite_after_runtime_restart() {
+    async fn workspace_events_replay_from_postgres_after_runtime_restart() {
         let root = tempfile::tempdir().unwrap();
         let workspace_id = praxis_protocol::WorkspaceId("workspace-replay".to_owned());
         let (session_id, first_sequence) = {
@@ -1664,16 +1684,27 @@ mod tests {
             .await
             .unwrap();
         let approval_id = DurableApprovalId("approval-stop-command".to_owned());
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let stop_tool_request = crate::session::tool_request_fact::build_tool_request_fact(
+            crate::session::tool_request_fact::ToolRequestFactInput {
+                workspace_id: &session.workspace_id,
+                session_id: &session_id,
+                run_id: &run_id,
+                origin: praxis_protocol::ToolRequestOrigin::RuntimeTool,
+                provider: "runtime_tool",
+                tool_name: "write_file",
+                arguments: &serde_json::Map::new(),
+                requested_at: DurableUnixMillis(now_ms),
+                expires_at: DurableUnixMillis(now_ms + PRAXIS_TOOL_APPROVAL_TTL_MILLIS),
+            },
+        )
+        .unwrap();
+        let stop_request_digest = stop_tool_request.request_digest.clone();
         storage
             .create_approval(
                 &DurableApprovalRequest {
                     approval_id: approval_id.clone(),
-                    workspace_id: session.workspace_id.clone(),
-                    run_id: run_id.clone(),
-                    title: "Write file".to_owned(),
-                    description: "Allow the agent to write a file".to_owned(),
-                    requested_at: DurableUnixMillis(1),
-                    expires_at: None,
+                    tool_request: stop_tool_request,
                     version: 0,
                 },
                 "action-stop-command",
@@ -1681,7 +1712,7 @@ mod tests {
             .await
             .unwrap();
         let event_count_before = sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(*) FROM workspace_events WHERE workspace_id = ?",
+            "SELECT COUNT(*) FROM workspace_events WHERE workspace_id = $1",
         )
         .bind(&session.workspace_id.0)
         .fetch_one(storage.pool().await.unwrap())
@@ -1696,7 +1727,7 @@ mod tests {
         assert!(!first.already_committed);
         assert_eq!(first.run.status, DurableRunStatus::Cancelled);
         let event_count_after = sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(*) FROM workspace_events WHERE workspace_id = ?",
+            "SELECT COUNT(*) FROM workspace_events WHERE workspace_id = $1",
         )
         .bind(&session.workspace_id.0)
         .fetch_one(storage.pool().await.unwrap())
@@ -1704,7 +1735,7 @@ mod tests {
         .unwrap();
         assert_eq!(event_count_after, event_count_before + 2);
         assert_eq!(
-            sqlx::query_scalar::<_, String>("SELECT status FROM approvals WHERE approval_id = ?",)
+            sqlx::query_scalar::<_, String>("SELECT status FROM approvals WHERE approval_id = $1",)
                 .bind(&approval_id.0)
                 .fetch_one(storage.pool().await.unwrap())
                 .await
@@ -1720,7 +1751,7 @@ mod tests {
         assert_eq!(replay.run, first.run);
         assert_eq!(
             sqlx::query_scalar::<_, i64>(
-                "SELECT COUNT(*) FROM workspace_events WHERE workspace_id = ?",
+                "SELECT COUNT(*) FROM workspace_events WHERE workspace_id = $1",
             )
             .bind(&session.workspace_id.0)
             .fetch_one(storage.pool().await.unwrap())
@@ -1753,9 +1784,20 @@ mod tests {
                 command_id: DurableCommandId("approval_resolution_after_stop".to_owned()),
                 approval_id,
                 expected_version: 0,
-                device_id: DurableDeviceId("device-after-stop".to_owned()),
+                workspace_id: session.workspace_id.clone(),
+                run_id: run_id.clone(),
+                tool_request_digest: stop_request_digest,
+                authority: praxis_protocol::ApprovalDecisionAuthority::TrustedDevice {
+                    tenant_id: "tenant-1".to_owned(),
+                    user_id: "user-1".to_owned(),
+                    device_id: DurableDeviceId("device-after-stop".to_owned()),
+                    authorization_revision: "auth-rev-1".to_owned(),
+                    device_key_fingerprint: "a".repeat(64),
+                    policy_revision: "policy-1".to_owned(),
+                },
                 decision: DurableApprovalDecision::Approve,
-                responded_at: DurableUnixMillis(2),
+                responded_at: DurableUnixMillis(now_ms + 1),
+                expires_at: DurableUnixMillis(now_ms + PRAXIS_TOOL_APPROVAL_TTL_MILLIS),
             })
             .await
             .unwrap();
@@ -1795,16 +1837,27 @@ mod tests {
             .await
             .unwrap();
         let approval_id = DurableApprovalId("approval-command".to_owned());
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let tool_request = crate::session::tool_request_fact::build_tool_request_fact(
+            crate::session::tool_request_fact::ToolRequestFactInput {
+                workspace_id: &session.workspace_id,
+                session_id: &session_id,
+                run_id: &run_id,
+                origin: praxis_protocol::ToolRequestOrigin::RuntimeTool,
+                provider: "runtime_tool",
+                tool_name: "shell",
+                arguments: &serde_json::Map::new(),
+                requested_at: DurableUnixMillis(now_ms),
+                expires_at: DurableUnixMillis(now_ms + PRAXIS_TOOL_APPROVAL_TTL_MILLIS),
+            },
+        )
+        .unwrap();
+        let request_digest = tool_request.request_digest.clone();
         storage
             .create_approval(
                 &DurableApprovalRequest {
                     approval_id: approval_id.clone(),
-                    workspace_id: session.workspace_id.clone(),
-                    run_id,
-                    title: "Execute command".to_owned(),
-                    description: "Allow the agent to execute a command".to_owned(),
-                    requested_at: DurableUnixMillis(10),
-                    expires_at: None,
+                    tool_request,
                     version: 0,
                 },
                 "action-approval-command",
@@ -1815,9 +1868,20 @@ mod tests {
             command_id: DurableCommandId("approval_resolution_command".to_owned()),
             approval_id,
             expected_version: 0,
-            device_id: DurableDeviceId("trusted-device".to_owned()),
+            workspace_id: session.workspace_id.clone(),
+            run_id,
+            tool_request_digest: request_digest,
+            authority: praxis_protocol::ApprovalDecisionAuthority::TrustedDevice {
+                tenant_id: "tenant-1".to_owned(),
+                user_id: "user-1".to_owned(),
+                device_id: DurableDeviceId("trusted-device".to_owned()),
+                authorization_revision: "auth-rev-1".to_owned(),
+                device_key_fingerprint: "b".repeat(64),
+                policy_revision: "policy-1".to_owned(),
+            },
             decision: DurableApprovalDecision::Approve,
-            responded_at: DurableUnixMillis(11),
+            responded_at: DurableUnixMillis(now_ms + 1),
+            expires_at: DurableUnixMillis(now_ms + PRAXIS_TOOL_APPROVAL_TTL_MILLIS),
         };
 
         let accepted = storage.resolve_approval(&command).await.unwrap();
@@ -1826,7 +1890,7 @@ mod tests {
             DurableResolveApprovalResult::Accepted(_)
         ));
         let event_count = sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(*) FROM workspace_events WHERE workspace_id = ?",
+            "SELECT COUNT(*) FROM workspace_events WHERE workspace_id = $1",
         )
         .bind(&session.workspace_id.0)
         .fetch_one(storage.pool().await.unwrap())
@@ -1839,7 +1903,7 @@ mod tests {
         ));
         assert_eq!(
             sqlx::query_scalar::<_, i64>(
-                "SELECT COUNT(*) FROM workspace_events WHERE workspace_id = ?",
+                "SELECT COUNT(*) FROM workspace_events WHERE workspace_id = $1",
             )
             .bind(&session.workspace_id.0)
             .fetch_one(storage.pool().await.unwrap())

@@ -11,5 +11,5 @@ pub fn resolved_acp_command(command: &str) -> Result<PathBuf> {
 }
 
 fn resolve_acp_command(command: &str) -> Result<PathBuf> {
-    SearchPaths::builder().with_npm().resolve(command)
+    SearchPaths::builder()?.with_npm().resolve(command)
 }

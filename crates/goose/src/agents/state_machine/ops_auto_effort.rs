@@ -192,8 +192,8 @@ impl Operation<Session, GooseEffect> for AutoEffortOperation {
             _ = emit.cancelled() => return not_applicable(),
             result = self.classify(&request) => match result {
                 Ok(decision) => decision,
-                Err(error) => {
-                    tracing::warn!(%error, "Automatic effort selection failed; using configured effort");
+                Err(_) => {
+                    tracing::warn!("Automatic effort selection failed; using configured effort");
                     EffortDecision::fallback()
                 }
             }

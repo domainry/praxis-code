@@ -108,10 +108,10 @@ goose run --provider anthropic --model claude-4-sonnet -t "initial prompt"
 
 If you want to ensure specific extensions are available when running your task, you can indicate this with arguments. This can be done using the `--with-extension`, `--with-remote-extension`, `--with-streamable-http-extension`, or `--with-builtin` flags:
 
-- Using built-in extensions e.g developer and computercontroller extensions
+- Using built-in extensions such as Developer and Memory
 
 ```bash
-goose run --with-builtin "developer,computercontroller" -t "your instructions"
+goose run --with-builtin "developer,memory" -t "your instructions"
 ```
 
 - Using custom extensions

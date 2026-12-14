@@ -41,14 +41,18 @@ fn structured_tool_errors_take_precedence_and_round_trip(data: Option<Value>) {
     assert_error_round_trips(record, error);
 }
 
-#[test_case("-32002: Tool 'read_file' not found", -32002, "Tool 'read_file' not found"; "mcp error")]
-#[test_case("451: tool unavailable", 451, "tool unavailable"; "nonstandard positive error code")]
-#[test_case("-32603: -32002: Tool not found", -32603, "-32002: Tool not found"; "previously wrapped error")]
-#[test_case("Malformed tool arguments: expected an object", -32603, "Malformed tool arguments: expected an object"; "unformatted error")]
-#[test_case("-32602: Invalid arguments({\"retry\":false})", -32602, "Invalid arguments({\"retry\":false})"; "legacy display suffix")]
-fn legacy_tool_errors_round_trip_without_new_wrappers(text: &str, code: i32, message: &str) {
-    assert_error_round_trips(
-        json!({"status": "error", "error": text}),
-        ErrorData::new(ErrorCode(code), message.to_owned(), None),
-    );
+#[test]
+fn tool_errors_without_structured_error_data_are_rejected() {
+    let record = json!({"status": "error", "error": "-32002: Tool not found"});
+
+    assert!(serde_json::from_value::<ToolRequest>(json!({
+        "id": "call",
+        "toolCall": record,
+    }))
+    .is_err());
+    assert!(serde_json::from_value::<ToolResponse>(json!({
+        "id": "call",
+        "toolResult": record,
+    }))
+    .is_err());
 }

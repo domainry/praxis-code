@@ -10,6 +10,8 @@ pub mod cli;
 pub mod commands;
 pub mod logging;
 pub mod recipes;
+#[cfg(feature = "praxis-runtime")]
+mod runtime_admission;
 pub mod session;
 pub mod signal;
 

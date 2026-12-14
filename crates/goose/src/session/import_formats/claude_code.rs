@@ -16,14 +16,20 @@ use crate::conversation::Conversation;
 use oi_kit_providers::conversation::token_usage::Usage;
 
 pub fn convert(content: &str) -> Result<String> {
-    let lines: Vec<Value> = content
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-        .collect();
-
-    if lines.is_empty() {
-        return Err(anyhow!("Claude Code import: no parseable JSON lines"));
+    let lines = super::parse_json_lines(content)?;
+    let session_id = lines
+        .first()
+        .and_then(|line| line.get("sessionId"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| anyhow!("Claude Code import is missing a session identifier"))?;
+    if lines.iter().any(|line| {
+        line.get("type").and_then(Value::as_str).is_none()
+            || line.get("sessionId").and_then(Value::as_str) != Some(session_id)
+    }) {
+        return Err(anyhow!(
+            "Claude Code import contains inconsistent session records"
+        ));
     }
 
     let cwd = lines
@@ -32,11 +38,7 @@ pub fn convert(content: &str) -> Result<String> {
         .unwrap_or("")
         .to_string();
 
-    let session_id = lines
-        .iter()
-        .find_map(|l| l.get("sessionId").and_then(|v| v.as_str()))
-        .unwrap_or("imported")
-        .to_string();
+    let session_id = session_id.to_string();
 
     let ai_title = lines.iter().find_map(|l| {
         if l.get("type").and_then(|v| v.as_str()) == Some("ai-title") {

@@ -1,6 +1,8 @@
 use super::*;
 use crate::agents::extension::Envs;
-use crate::config::extensions::ExtensionEntry;
+use crate::config::extensions::{
+    prepare_extension_for_persistence, set_prepared_extension, ExtensionEntry, PreparedExtension,
+};
 use agent_client_protocol::schema::v1::{HttpHeader, McpServer, McpServerHttp, McpServerStdio};
 use std::collections::HashSet;
 
@@ -32,8 +34,9 @@ impl AcpConnection {
             .await
             .internal_err()?;
         if !removed {
-            return Err(agent_client_protocol::Error::invalid_params()
-                .data(format!("Extension '{}' not found", req.extension_key)));
+            return Err(
+                agent_client_protocol::Error::invalid_params().data("Extension was not found")
+            );
         }
         Ok(EmptyResponse {})
     }
@@ -42,12 +45,12 @@ impl AcpConnection {
         &self,
     ) -> Result<GetConfigExtensionsResponse, agent_client_protocol::Error> {
         let extensions = crate::config::extensions::get_all_extensions()
+            .internal_err()?
             .into_iter()
             .filter(|ext| {
                 !crate::agents::platform_extensions::is_hidden_extension(&ext.config.name())
             })
             .collect::<Vec<_>>();
-        let warnings = crate::config::extensions::get_warnings();
         let extensions = extensions
             .into_iter()
             .map(config_entry_to_goose_entry)
@@ -57,7 +60,7 @@ impl AcpConnection {
             .collect::<Vec<_>>();
         Ok(GetConfigExtensionsResponse {
             extensions,
-            warnings,
+            warnings: Vec::new(),
         })
     }
 
@@ -67,14 +70,8 @@ impl AcpConnection {
     ) -> Result<EmptyResponse, agent_client_protocol::Error> {
         let conversion = goose_extension_to_config(req.extension)?;
 
-        Config::global()
-            .set_secret_values(&conversion.secret_updates)
-            .internal_err_ctx("Failed to save extension env secrets")?;
-
-        crate::config::extensions::set_extension(ExtensionEntry {
-            enabled: req.enabled,
-            config: conversion.config,
-        });
+        set_prepared_extension(req.enabled, conversion)
+            .internal_err_ctx("Failed to save extension configuration")?;
         Ok(EmptyResponse {})
     }
 
@@ -82,7 +79,7 @@ impl AcpConnection {
         &self,
         req: RemoveConfigExtensionRequest,
     ) -> Result<EmptyResponse, agent_client_protocol::Error> {
-        crate::config::extensions::remove_extension(&req.config_key);
+        crate::config::extensions::remove_extension(&req.config_key).internal_err()?;
         Ok(EmptyResponse {})
     }
 
@@ -91,10 +88,12 @@ impl AcpConnection {
         req: SetConfigExtensionEnabledRequest,
     ) -> Result<EmptyResponse, agent_client_protocol::Error> {
         let updated =
-            crate::config::extensions::set_extension_enabled(&req.config_key, req.enabled);
+            crate::config::extensions::set_extension_enabled(&req.config_key, req.enabled)
+                .internal_err()?;
         if !updated {
-            return Err(agent_client_protocol::Error::invalid_params()
-                .data(format!("Extension '{}' not found", req.config_key)));
+            return Err(
+                agent_client_protocol::Error::invalid_params().data("Extension was not found")
+            );
         }
 
         Ok(EmptyResponse {})
@@ -115,7 +114,8 @@ impl AcpConnection {
         let extensions = EnabledExtensionsState::extensions_or_default(
             Some(&session.extension_data),
             crate::config::Config::global(),
-        );
+        )
+        .internal_err()?;
 
         Ok(GetSessionExtensionsResponse {
             extensions: session_configs_to_entries(extensions)?,
@@ -132,7 +132,7 @@ fn session_configs_to_entries(
         let extension_key = config.key();
         if !extension_keys.insert(extension_key.clone()) {
             return Err(agent_client_protocol::Error::internal_error()
-                .data(format!("Duplicate session extension key '{extension_key}'")));
+                .data("Session extension configuration contains duplicate keys"));
         }
         if let Some(extension) = config_to_goose_extension(&config)? {
             entries.push(SessionExtensionEntry {
@@ -238,15 +238,9 @@ fn config_to_goose_extension(
     Ok(Some(extension))
 }
 
-struct ConfigExtensionConversion {
-    config: ExtensionConfig,
-    secret_updates: Vec<(String, serde_json::Value)>,
-}
-
 fn goose_extension_to_config(
     extension: GooseExtension,
-) -> Result<ConfigExtensionConversion, agent_client_protocol::Error> {
-    let mut secret_updates = Vec::new();
+) -> Result<PreparedExtension, agent_client_protocol::Error> {
     let config = match extension {
         GooseExtension::Builtin {
             name,
@@ -298,19 +292,25 @@ fn goose_extension_to_config(
                         "OAuth client fields are only supported for streamable_http MCP extensions",
                     ));
                 }
-                let mut env_keys = env_keys;
+                let mut inline_envs = std::collections::HashMap::new();
+                let mut normalized_envs = HashSet::new();
                 for env in stdio.env {
-                    if !env_keys.contains(&env.name) {
-                        env_keys.push(env.name.clone());
+                    if !normalized_envs.insert(env.name.to_ascii_uppercase())
+                        || inline_envs.insert(env.name, env.value).is_some()
+                    {
+                        return Err(agent_client_protocol::Error::invalid_params()
+                            .data("MCP extension contains duplicate environment variables"));
                     }
-                    secret_updates.push((env.name, serde_json::Value::String(env.value)));
                 }
                 ExtensionConfig::External(oi_kit_agent::extension::ExtensionConfig::Stdio {
                     name: stdio.name,
                     description: description.unwrap_or_default(),
                     cmd: stdio.command.to_string_lossy().to_string(),
                     args: stdio.args,
-                    envs: Envs::default(),
+                    envs: Envs::try_new(inline_envs).map_err(|_| {
+                        agent_client_protocol::Error::invalid_params()
+                            .data("MCP extension environment variable names are invalid")
+                    })?,
                     env_keys,
                     timeout,
                     cwd: None,
@@ -318,27 +318,36 @@ fn goose_extension_to_config(
                     available_tools: available_tools.unwrap_or_default(),
                 })
             }
-            McpServer::Http(http) => ExtensionConfig::External(
-                oi_kit_agent::extension::ExtensionConfig::StreamableHttp {
-                    name: http.name,
-                    description: description.unwrap_or_default(),
-                    uri: http.url,
-                    envs: Envs::default(),
-                    env_keys,
-                    headers: http
-                        .headers
-                        .into_iter()
-                        .map(|header| (header.name, header.value))
-                        .collect(),
-                    timeout,
-                    socket,
-                    client_id,
-                    client_secret_key,
-                    scopes,
-                    bundled,
-                    available_tools: available_tools.unwrap_or_default(),
-                },
-            ),
+            McpServer::Http(http) => {
+                let mut headers = std::collections::HashMap::new();
+                let mut normalized_headers = HashSet::new();
+                for header in http.headers {
+                    let normalized = header.name.to_ascii_lowercase();
+                    if !normalized_headers.insert(normalized)
+                        || headers.insert(header.name, header.value).is_some()
+                    {
+                        return Err(agent_client_protocol::Error::invalid_params()
+                            .data("MCP extension contains duplicate HTTP headers"));
+                    }
+                }
+                ExtensionConfig::External(
+                    oi_kit_agent::extension::ExtensionConfig::StreamableHttp {
+                        name: http.name,
+                        description: description.unwrap_or_default(),
+                        uri: http.url,
+                        envs: Envs::default(),
+                        env_keys,
+                        headers,
+                        timeout,
+                        socket,
+                        client_id,
+                        client_secret_key,
+                        scopes,
+                        bundled,
+                        available_tools: available_tools.unwrap_or_default(),
+                    },
+                )
+            }
             McpServer::Sse(_) => {
                 return Err(agent_client_protocol::Error::invalid_params()
                     .data("SSE is unsupported, migrate to streamable_http"));
@@ -350,9 +359,9 @@ fn goose_extension_to_config(
             }
         },
     };
-    Ok(ConfigExtensionConversion {
-        config,
-        secret_updates,
+    prepare_extension_for_persistence(config).map_err(|_| {
+        agent_client_protocol::Error::invalid_params()
+            .data("MCP extension configuration is invalid")
     })
 }
 
@@ -362,7 +371,7 @@ fn goose_extension_to_config_without_secrets(
     let conversion = goose_extension_to_config(extension)?;
     if !conversion.secret_updates.is_empty() {
         return Err(agent_client_protocol::Error::invalid_params().data(
-            "extension env values must be passed via envKeys referencing stored secrets, not inline env",
+            "extension environment and header values must reference already stored secrets",
         ));
     }
     Ok(conversion.config)
@@ -574,15 +583,9 @@ mod tests {
                 name: "test-http".to_string(),
                 description: "Test HTTP".to_string(),
                 uri: "https://example.com/mcp".to_string(),
-                envs: Envs::new(HashMap::from([(
-                    "API_TOKEN".to_string(),
-                    "literal-secret".to_string(),
-                )])),
+                envs: Envs::default(),
                 env_keys: vec!["API_TOKEN".to_string()],
-                headers: HashMap::from([(
-                    "Authorization".to_string(),
-                    "Bearer ${API_TOKEN}".to_string(),
-                )]),
+                headers: HashMap::from([("Authorization".to_string(), "${API_TOKEN}".to_string())]),
                 timeout: Some(99),
                 socket: Some("@egress.sock".to_string()),
                 client_id: Some("registered-client".to_string()),
@@ -630,7 +633,7 @@ mod tests {
         assert_eq!(http.url, "https://example.com/mcp");
         assert_eq!(http.headers.len(), 1);
         assert_eq!(http.headers[0].name, "Authorization");
-        assert_eq!(http.headers[0].value, "Bearer ${API_TOKEN}");
+        assert_eq!(http.headers[0].value, "${API_TOKEN}");
     }
 
     #[test]
@@ -712,18 +715,21 @@ mod tests {
 
         let conversion = goose_extension_to_config(extension).expect("conversion should succeed");
 
+        assert_eq!(conversion.secret_updates.len(), 2);
+        assert!(conversion
+            .secret_updates
+            .iter()
+            .all(|(key, _)| key.starts_with("GOOSE_MCP_SECRET_")));
         assert_eq!(
-            conversion.secret_updates,
-            vec![
-                (
-                    "SECRET_TOKEN".to_string(),
-                    serde_json::Value::String("literal-secret".to_string())
-                ),
-                (
-                    "OTHER_TOKEN".to_string(),
-                    serde_json::Value::String("other-secret".to_string())
-                )
-            ]
+            conversion
+                .secret_updates
+                .iter()
+                .map(|(_, value)| value.clone())
+                .collect::<HashSet<_>>(),
+            HashSet::from([
+                serde_json::Value::String("literal-secret".to_string()),
+                serde_json::Value::String("other-secret".to_string()),
+            ])
         );
 
         let ExtensionConfig::External(oi_kit_agent::extension::ExtensionConfig::Stdio {
@@ -735,20 +741,26 @@ mod tests {
             panic!("expected stdio config");
         };
 
-        assert!(
-            envs.get_env().is_empty(),
-            "literal envs should not be persisted"
-        );
-        assert_eq!(env_keys, vec!["SECRET_TOKEN", "OTHER_TOKEN"]);
+        let envs = envs.get_env();
+        assert_eq!(envs.len(), 2);
+        assert_eq!(env_keys.len(), 2);
+        assert!(env_keys
+            .iter()
+            .all(|key| key.starts_with("GOOSE_MCP_SECRET_")));
+        assert!(envs.values().all(|value| {
+            value
+                .strip_prefix("${")
+                .and_then(|value| value.strip_suffix('}'))
+                .is_some_and(|key| env_keys.iter().any(|declared| declared == key))
+        }));
     }
 
     #[test]
     fn goose_mcp_streamable_http_extension_converts_to_config_without_literal_envs() {
         let extension = GooseExtension::Mcp {
             server: Box::new(McpServer::Http(
-                McpServerHttp::new("test-http", "https://example.com/mcp").headers(vec![
-                    HttpHeader::new("Authorization", "Bearer ${API_TOKEN}"),
-                ]),
+                McpServerHttp::new("test-http", "https://example.com/mcp")
+                    .headers(vec![HttpHeader::new("Authorization", "${API_TOKEN}")]),
             )),
             env_keys: vec!["API_TOKEN".to_string()],
             description: Some("Test HTTP".to_string()),
@@ -793,10 +805,7 @@ mod tests {
         assert_eq!(env_keys, vec!["API_TOKEN"]);
         assert_eq!(
             headers,
-            HashMap::from([(
-                "Authorization".to_string(),
-                "Bearer ${API_TOKEN}".to_string()
-            )])
+            HashMap::from([("Authorization".to_string(), "${API_TOKEN}".to_string())])
         );
         assert_eq!(timeout, Some(99));
         assert_eq!(socket.as_deref(), Some("@egress.sock"));

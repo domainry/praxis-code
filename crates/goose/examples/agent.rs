@@ -18,7 +18,7 @@ async fn main() -> anyhow::Result<()> {
     let model_config =
         goose::model_config::model_config_from_user_config("databricks", DATABRICKS_DEFAULT_MODEL)?;
 
-    let services = StateMachineServices::with_config(StateMachineServicesConfig::cli());
+    let services = StateMachineServices::with_config(StateMachineServicesConfig::cli()?);
 
     let session = services
         .session_manager

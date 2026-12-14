@@ -175,7 +175,7 @@ impl DeveloperClient {
             )),
             Tool::new(
                 "read_image".to_string(),
-                "Read IMAGE FILES ONLY (png, jpeg, gif, and webp) from a local file path or http(s) URL and return image content for inspection. To read text files, use the shell tool (for example, cat or type).".to_string(),
+                "Read IMAGE FILES ONLY (png, jpeg, gif, and webp) from a local file path or public HTTPS URL and return image content for inspection. To read text files, use the shell tool (for example, cat or type).".to_string(),
                 Self::schema::<ImageReadParams>(),
             )
             .annotate(ToolAnnotations::from_raw(
@@ -293,7 +293,7 @@ mod tests {
 
         assert_eq!(
             read_image.description.as_deref(),
-            Some("Read IMAGE FILES ONLY (png, jpeg, gif, and webp) from a local file path or http(s) URL and return image content for inspection. To read text files, use the shell tool (for example, cat or type).")
+            Some("Read IMAGE FILES ONLY (png, jpeg, gif, and webp) from a local file path or public HTTPS URL and return image content for inspection. To read text files, use the shell tool (for example, cat or type).")
         );
     }
 

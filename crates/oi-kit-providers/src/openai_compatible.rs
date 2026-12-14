@@ -122,8 +122,8 @@ impl OpenAiCompatibleProvider {
                 .await
             })
             .await
-            .inspect_err(|e| {
-                let _ = log.error(e);
+            .inspect_err(|_| {
+                let _ = log.request_failed();
             })?;
         if self.supports_streaming {
             stream_openai_compat(response, log)
@@ -192,7 +192,7 @@ impl Provider for OpenAiCompatibleProvider {
             .response_get("models")
             .await
             .map_err(|e| ProviderError::RequestFailed(e.to_string()))?;
-        let json = handle_response_openai_compat(response).await?;
+        let json = handle_response(response).await?;
 
         if let Some(err_obj) = json.get("error") {
             let msg = err_obj
@@ -237,9 +237,6 @@ pub use super::http_status::{
     extract_request_id, handle_response, handle_status, map_http_error_to_provider_error,
     parse_request_id_suffix, request_id_message_suffix, sanitize_url,
 };
-
-// Legacy alias kept for callers that haven't migrated their import path yet.
-pub use super::http_status::handle_response as handle_response_openai_compat;
 
 /// Errors raised after a 200 (SSE error frames, malformed bodies) bypass `handle_status`, so the
 /// header id has to be folded in by the caller that still holds it.

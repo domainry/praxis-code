@@ -3,6 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'nonce-{{CSP_NONCE}}'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'">
   <title>Goose Session Export</title>
   <style>
 {{CSS}}
@@ -25,12 +26,8 @@
 
   <script id="session-data" type="application/json">{{SESSION_DATA}}</script>
 
-  <!-- Vendored libraries -->
-  <script>{{MARKED_JS}}</script>
-  <script>{{HIGHLIGHT_JS}}</script>
-
   <!-- Main application code -->
-  <script>
+  <script nonce="{{CSP_NONCE}}">
 {{JS}}
   </script>
 </body>

@@ -1,6 +1,7 @@
 #!/usr/bin/env -S uv run --script
 """oi-kit demo: build a declarative provider and stream a completion."""
 import asyncio
+import os
 import sys
 from pathlib import Path
 
@@ -18,7 +19,10 @@ from oi_kit import (  # noqa: E402
 
 
 async def main() -> None:
-    provider = declarative_provider_from_json((HERE.parent / "deepseek.json").read_text())
+    provider = declarative_provider_from_json(
+        (HERE.parent / "deepseek.json").read_text(),
+        {"DEEPSEEK_API_KEY": os.environ["DEEPSEEK_API_KEY"]},
+    )
     model = ProviderModelConfig(model_name="deepseek-v4-flash")
     messages = [
         ProviderMessage(

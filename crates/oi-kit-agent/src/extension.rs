@@ -8,7 +8,6 @@ use rmcp::ServiceError as ClientError;
 use serde::Deserializer;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tracing::warn;
 
 pub const DEFAULT_EXTENSION: &str = "developer";
 pub const DEFAULT_DISPLAY_NAME: &str = "Developer";
@@ -31,22 +30,18 @@ pub fn name_to_key(name: &str) -> String {
 }
 
 #[derive(Error, Debug)]
-#[error("process quit before initialization: stderr = {stderr}")]
+#[error("MCP process quit before initialization")]
 pub struct ProcessExit {
-    stderr: String,
     #[source]
     source: Box<ClientInitializeError>,
 }
 
 impl ProcessExit {
-    pub fn new<T>(stderr: T, source: Box<ClientInitializeError>) -> Self
+    pub fn new<T>(_stderr: T, source: Box<ClientInitializeError>) -> Self
     where
         T: Into<String>,
     {
-        ProcessExit {
-            stderr: stderr.into(),
-            source,
-        }
+        ProcessExit { source }
     }
 }
 
@@ -82,6 +77,21 @@ impl From<ProcessExit> for ExtensionError {
     }
 }
 
+impl ExtensionError {
+    pub fn safe_user_message(&self) -> &'static str {
+        match self {
+            ExtensionError::ConfigError(_) => "The extension configuration is invalid.",
+            ExtensionError::SetupError(_)
+            | ExtensionError::TaskJoinError(_)
+            | ExtensionError::IoError(_)
+            | ExtensionError::InitializeError(_)
+            | ExtensionError::ProcessExit(_)
+            | ExtensionError::StartFailed(_) => "The extension could not be started.",
+            ExtensionError::Client(_) => "The extension request failed.",
+        }
+    }
+}
+
 pub type ExtensionResult<T> = Result<T, ExtensionError>;
 
 #[derive(Debug, Clone, Serialize, Default, PartialEq)]
@@ -97,8 +107,16 @@ impl<'de> Deserialize<'de> for Envs {
         D: Deserializer<'de>,
     {
         let map = HashMap::<String, String>::deserialize(deserializer)?;
-        Ok(Self::new(map))
+        Self::try_new(map).map_err(serde::de::Error::custom)
     }
+}
+
+#[derive(Debug, Clone, Error, PartialEq, Eq)]
+pub enum EnvsError {
+    #[error("extension environment variable name '{0}' is invalid")]
+    InvalidName(String),
+    #[error("extension environment variable '{0}' is not permitted")]
+    DisallowedKey(String),
 }
 
 impl Envs {
@@ -141,26 +159,46 @@ impl Envs {
         "HOMEPATH", // Changes where the user's home directory is located
     ];
 
-    /// Constructs a new Envs, skipping disallowed env vars with a warning
+    /// Constructs a trusted environment map.
+    ///
+    /// Untrusted inputs must use [`Self::try_new`] so invalid keys become a
+    /// normal validation error instead of a panic.
     pub fn new(map: HashMap<String, String>) -> Self {
-        let mut validated = HashMap::new();
+        Self::try_new(map).unwrap_or_else(|error| panic!("{error}"))
+    }
 
-        for (key, value) in map {
-            if Self::is_disallowed(&key) {
-                warn!("Skipping disallowed env var: {}", key);
-                continue;
-            }
-            validated.insert(key, value);
+    pub fn try_new(map: HashMap<String, String>) -> Result<Self, EnvsError> {
+        for key in map.keys() {
+            Self::validate_key(key)?;
         }
+        Ok(Self { map })
+    }
 
-        Self { map: validated }
+    pub fn validate_key(key: &str) -> Result<(), EnvsError> {
+        let mut chars = key.chars();
+        if key.len() > 128
+            || !chars
+                .next()
+                .is_some_and(|ch| ch == '_' || ch.is_ascii_alphabetic())
+            || !chars.all(|ch| ch == '_' || ch.is_ascii_alphanumeric())
+        {
+            return Err(EnvsError::InvalidName(key.to_string()));
+        }
+        if Self::is_disallowed(key) {
+            return Err(EnvsError::DisallowedKey(key.to_string()));
+        }
+        Ok(())
     }
 
     pub fn get_env(&self) -> HashMap<String, String> {
         self.map.clone()
     }
 
-    fn is_disallowed(key: &str) -> bool {
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    pub fn is_disallowed(key: &str) -> bool {
         Self::DISALLOWED_KEYS
             .iter()
             .any(|disallowed| disallowed.eq_ignore_ascii_case(key))
@@ -358,15 +396,19 @@ impl ExtensionConfig {
                 available_tools,
             } => {
                 let merged = merge_environments(&envs, env_keys.iter(), config).await?;
+                let resolved_envs = resolve_stdio_environments(&envs, &env_keys, &merged)?;
                 Ok(Self::Stdio {
                     name,
                     description,
                     cmd,
                     args,
-                    envs: Envs::new(merged.clone()),
+                    envs: Envs::try_new(resolved_envs)
+                        .map_err(|error| ExtensionError::ConfigError(error.to_string()))?,
                     env_keys: vec![],
                     timeout,
-                    cwd: cwd.map(|s| substitute_env_vars(&s, &merged)),
+                    cwd: cwd
+                        .map(|value| substitute_env_vars(&value, &merged))
+                        .transpose()?,
                     bundled,
                     available_tools,
                 })
@@ -394,18 +436,20 @@ impl ExtensionConfig {
                         .await?;
                 let headers = headers
                     .into_iter()
-                    .map(|(k, v)| {
-                        let v = substitute_env_vars(&v, &merged);
-                        (k, v)
-                    })
-                    .collect();
-                let socket = socket.map(|s| substitute_env_vars(&s, &merged));
-                let client_id = client_id.map(|c| substitute_env_vars(&c, &merged));
+                    .map(|(key, value)| Ok((key, substitute_env_vars(&value, &merged)?)))
+                    .collect::<ExtensionResult<_>>()?;
+                let socket = socket
+                    .map(|value| substitute_env_vars(&value, &merged))
+                    .transpose()?;
+                let client_id = client_id
+                    .map(|value| substitute_env_vars(&value, &merged))
+                    .transpose()?;
                 Ok(Self::StreamableHttp {
                     name,
                     description,
-                    uri: substitute_env_vars(&uri, &merged),
-                    envs: Envs::new(merged),
+                    uri: substitute_env_vars(&uri, &merged)?,
+                    envs: Envs::try_new(merged)
+                        .map_err(|error| ExtensionError::ConfigError(error.to_string()))?,
                     env_keys: vec![],
                     headers,
                     timeout,
@@ -422,7 +466,8 @@ impl ExtensionConfig {
 }
 
 static RE_ENV: Lazy<regex::Regex> = Lazy::new(|| {
-    regex::Regex::new(r"\$\{\s*([^{}\s]+)\s*\}|\$([A-Za-z_][A-Za-z0-9_]*)").expect("valid regex")
+    regex::Regex::new(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)")
+        .expect("valid regex")
 });
 
 async fn merge_environments(
@@ -432,37 +477,72 @@ async fn merge_environments(
 ) -> ExtensionResult<HashMap<String, String>> {
     let mut all_envs = envs.get_env();
     for key in env_keys {
+        Envs::validate_key(key).map_err(|error| ExtensionError::ConfigError(error.to_string()))?;
         // inline values shadow the secret store
         if all_envs.contains_key(key) {
             continue;
         }
-        // Config::get_secret parses env values as JSON, so PORT=3000 would come
-        // back as a number. An env override is a string by definition; only
-        // the secret store gets the type check.
-        let value = match std::env::var(key.to_uppercase()) {
-            Ok(value) => value,
-            Err(_) => config.get_secret(key).map_err(|e| {
-                ExtensionError::ConfigError(format!(
-                    "Failed to fetch secret '{}' from config: {}",
-                    key, e
-                ))
-            })?,
-        };
+        let value = config.get_secret(key).map_err(|e| {
+            ExtensionError::ConfigError(format!(
+                "Failed to fetch secret '{}' from config: {}",
+                key, e
+            ))
+        })?;
         all_envs.insert(key.clone(), value);
     }
-    Ok(Envs::new(all_envs).get_env())
+    Envs::try_new(all_envs)
+        .map(|envs| envs.get_env())
+        .map_err(|error| ExtensionError::ConfigError(error.to_string()))
 }
 
-fn substitute_env_vars(value: &str, env_map: &HashMap<String, String>) -> String {
-    RE_ENV
+fn resolve_stdio_environments(
+    templates: &Envs,
+    env_keys: &[String],
+    merged: &HashMap<String, String>,
+) -> ExtensionResult<HashMap<String, String>> {
+    let templates = templates.get_env();
+    let mut referenced = std::collections::HashSet::new();
+    let mut resolved = HashMap::with_capacity(templates.len() + env_keys.len());
+    for (name, template) in &templates {
+        for captures in RE_ENV.captures_iter(template) {
+            if let Some(key) = captures.get(1).or_else(|| captures.get(2)) {
+                referenced.insert(key.as_str().to_string());
+            }
+        }
+        resolved.insert(name.clone(), substitute_env_vars(template, merged)?);
+    }
+    for key in env_keys {
+        if templates.contains_key(key) || referenced.contains(key) {
+            continue;
+        }
+        let value = merged.get(key).cloned().ok_or_else(|| {
+            ExtensionError::ConfigError(format!("extension secret '{key}' was not resolved"))
+        })?;
+        resolved.insert(key.clone(), value);
+    }
+    Ok(resolved)
+}
+
+fn substitute_env_vars(value: &str, env_map: &HashMap<String, String>) -> ExtensionResult<String> {
+    let mut missing = None;
+    let resolved = RE_ENV
         .replace_all(value, |cap: &regex::Captures<'_>| {
             let name = cap.get(1).or_else(|| cap.get(2)).unwrap();
-            env_map
-                .get(name.as_str())
-                .cloned()
-                .unwrap_or_else(|| cap[0].to_owned())
+            match env_map.get(name.as_str()) {
+                Some(value) => value.clone(),
+                None => {
+                    missing = Some(name.as_str().to_string());
+                    String::new()
+                }
+            }
         })
-        .into_owned()
+        .into_owned();
+    if let Some(key) = missing {
+        return Err(ExtensionError::ConfigError(format!(
+            "extension secret '{key}' was not resolved"
+        )));
+    }
+    Ok(resolved)
 }
 
 impl std::fmt::Display for ExtensionConfig {
@@ -527,6 +607,14 @@ pub fn check_unique_keys(extensions: &[ExtensionConfig]) -> anyhow::Result<()> {
 mod tests {
     use super::*;
     use test_case::test_case;
+
+    struct IsolatedSecretResolver;
+
+    impl ExtensionConfigResolver for IsolatedSecretResolver {
+        fn get_secret(&self, _key: &str) -> anyhow::Result<String> {
+            Ok("stored-secret".to_string())
+        }
+    }
     #[test]
     fn application_extension_kinds_are_not_transport_configs() {
         for kind in ["builtin", "platform"] {
@@ -538,14 +626,9 @@ mod tests {
             );
         }
     }
-    #[test_case("Bearer ${ AUTH_TOKEN }", "Bearer secret123"; "braces_with_spaces")]
     #[test_case("Bearer ${AUTH_TOKEN}", "Bearer secret123"; "braces")]
-    #[test_case("${X-API-Key}", "hyphenated-key"; "hyphenated_name")]
-    #[test_case("${X.API.Key}", "dotted-key"; "dotted_name")]
-    #[test_case("${1APIKey}", "digit-prefixed-key"; "digit_prefixed_name")]
     #[test_case("Bearer $AUTH_TOKEN", "Bearer secret123"; "bare")]
     #[test_case("Key: $API_KEY, Token: ${AUTH_TOKEN}", "Key: key456, Token: secret123"; "multiple")]
-    #[test_case("Bearer ${UNKNOWN_VAR}", "Bearer ${UNKNOWN_VAR}"; "unknown_left_alone")]
     #[test_case("${TOKEN}:$KEY:${KEY}", "abc$KEY:xyz:xyz"; "single_pass")]
     #[test_case("${TOKEN}", "abc$KEY"; "substituted_value_not_expanded_again_braces")]
     #[test_case("$TOKEN", "abc$KEY"; "substituted_value_not_expanded_again_bare")]
@@ -554,14 +637,32 @@ mod tests {
             [
                 ("AUTH_TOKEN", "secret123"),
                 ("API_KEY", "key456"),
-                ("X-API-Key", "hyphenated-key"),
-                ("X.API.Key", "dotted-key"),
-                ("1APIKey", "digit-prefixed-key"),
                 ("TOKEN", "abc$KEY"),
                 ("KEY", "xyz"),
             ]
             .map(|(k, v)| (k.to_string(), v.to_string())),
         );
-        assert_eq!(substitute_env_vars(input, &env_map), expected);
+        assert_eq!(substitute_env_vars(input, &env_map).unwrap(), expected);
+    }
+
+    #[test]
+    fn unresolved_secret_reference_is_rejected() {
+        assert!(substitute_env_vars("Bearer ${UNKNOWN_VAR}", &HashMap::new()).is_err());
+    }
+
+    #[tokio::test]
+    async fn secret_resolver_is_the_only_value_source() {
+        const KEY: &str = "OI_KIT_ISOLATED_SECRET_TEST";
+        let key = KEY.to_string();
+
+        let merged = merge_environments(
+            &Envs::default(),
+            std::iter::once(&key),
+            &IsolatedSecretResolver,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(merged.get(KEY).map(String::as_str), Some("stored-secret"));
     }
 }

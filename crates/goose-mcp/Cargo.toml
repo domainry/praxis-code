@@ -15,12 +15,9 @@ workspace = true
 default = ["bundled-mcp"]
 rustls-tls = []
 native-tls = []
-autovisualiser = []
-computer-controller = ["dep:lopdf", "dep:docx-rs", "dep:image", "dep:umya-spreadsheet"]
-document-tools = ["computer-controller"]
 memory-server = []
 tutorial-server = ["dep:include_dir"]
-bundled-mcp = ["autovisualiser", "computer-controller", "document-tools", "memory-server", "tutorial-server"]
+bundled-mcp = ["memory-server", "tutorial-server"]
 
 [dependencies]
 rmcp = { workspace = true, features = ["server", "client", "transport-io", "macros"] }
@@ -39,10 +36,6 @@ etcetera = { workspace = true }
 tempfile = { workspace = true }
 include_dir = { workspace = true, optional = true }
 once_cell = { workspace = true }
-lopdf = { version = "0.47", default-features = false, optional = true }
-docx-rs = { version = "0.4.22", default-features = false, features = ["image"], optional = true, git = "https://github.com/bokuweb/docx-rs.git", rev = "fec8542bd84c80c9b1807d2c5ed158b7809f706a" }
-image = { version = "0.24.4", default-features = false, features = ["bmp", "dds", "dxt", "farbfeld", "gif", "hdr", "ico", "jpeg", "jpeg_rayon", "openexr", "png", "pnm", "tga", "tiff", "webp"], optional = true }
-umya-spreadsheet = { version = "4.0.0-beta.1", default-features = false, optional = true }
 shell-words = { workspace = true }
 process-wrap = { version = "9", default-features = false, features = ["std", "process-session"] }
 

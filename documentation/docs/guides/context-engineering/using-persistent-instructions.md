@@ -4,7 +4,7 @@ sidebar_position: 8
 sidebar_label: Persistent Instructions
 ---
 
-Persistent instructions let you inject text into goose's working memory every turn. Unlike [`.goosehints`](/docs/guides/context-engineering/using-goosehints), which are loaded at session start and can expand later when goose discovers nested hint files, persistent instructions are re-read and injected fresh with every interaction. This makes them ideal for behavioral guardrails that must always be enforced, regardless of how the conversation evolves.
+Persistent instructions let you inject text into goose's working memory every turn. Unlike [`.goosehints`](/docs/guides/context-engineering/using-goosehints), which are loaded at session start and can expand later when goose discovers nested hint files, persistent instructions are re-read and injected fresh with every interaction. They are useful for reminders and project context, but are not an authorization or security-policy boundary.
 
 ## How It Works
 
@@ -12,7 +12,7 @@ goose has a component called MOIM (Model-Observed Internal Memory) that provides
 
 Because persistent instructions are injected every turn:
 - They can't be "forgotten" as the conversation grows
-- They're more effective than system prompt instructions for critical guardrails
+- They stay visible as untrusted context without overriding system or user instructions
 - Changes take effect immediately without restarting your session
 
 ## Configuration
@@ -22,12 +22,12 @@ Configure persistent instructions using environment variables:
 | Variable | Purpose | Default |
 |----------|---------|---------|
 | [`GOOSE_MOIM_MESSAGE_TEXT`](/docs/guides/environment-variables#session-management) | Literal text injected into working memory each turn | Not set |
-| [`GOOSE_MOIM_MESSAGE_FILE`](/docs/guides/environment-variables#session-management) | Path to a file whose contents are injected each turn. Supports `~/` | Not set |
+| [`GOOSE_MOIM_MESSAGE_FILE`](/docs/guides/environment-variables#session-management) | Path to a private file whose contents are injected each turn. Supports `~/` | Not set |
 
 When both variables are set, their contents are concatenated. The extension reads [environment variables](/docs/guides/environment-variables#session-management) fresh every turn, so you can update them without restarting your session.
 
-:::info Size Limit
-Content is capped at 64 KB with UTF-8 safe truncation. Keep your instructions concise to avoid hitting this limit and to minimize token usage.
+:::info Source policy
+Each source must be valid UTF-8 and no larger than 64 KB. Oversize content, credential material, hidden Unicode controls, symbolic links, hard links, non-regular files, and non-private files are rejected instead of truncated. On Unix, file-based instructions must use `0600` permissions.
 :::
 
 ## Examples
@@ -46,6 +46,7 @@ export GOOSE_MOIM_MESSAGE_TEXT="IMPORTANT: Always run tests before committing ch
 For longer or more complex instructions, use a file:
 
 ```bash
+chmod 600 ~/.goose/guardrails.md
 export GOOSE_MOIM_MESSAGE_FILE="~/.goose/guardrails.md"
 ```
 

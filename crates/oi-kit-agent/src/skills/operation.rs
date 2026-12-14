@@ -244,12 +244,8 @@ where
     let arguments = (!arguments.is_empty()).then_some(arguments);
     let content = match skill_content_with_args(skill, arguments) {
         Ok(content) => content,
-        Err(error) => {
-            return command_response(
-                conversation,
-                format!("Skill /{}: {error}", skill.name),
-                emit,
-            )
+        Err(_) => {
+            return command_response(conversation, "Skill could not be loaded".to_string(), emit)
         }
     };
     let prompt = Message::user()

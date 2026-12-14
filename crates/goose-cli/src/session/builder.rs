@@ -9,26 +9,15 @@ use goose::agents::{ExtensionError, StateMachineServices, StateMachineServicesCo
 use goose::config::extensions::name_to_key;
 use goose::config::resolve_extensions_for_new_session;
 use goose::config::{Config, ExtensionConfig, GooseMode};
-use goose::model_config::model_config_from_user_config;
 use goose::recipe::{Recipe, Response};
 use goose::session::session_manager::SessionType;
 use goose::session::{EnabledExtensionsState, SessionManager};
 use rustyline::EditMode;
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::process;
 use std::sync::Arc;
 use tokio_util::task::AbortOnDropHandle;
-
-const EXTENSION_HINT_MAX_LEN: usize = 5;
-
-fn truncate_with_ellipsis(s: &str, max_len: usize) -> String {
-    let truncated: String = s.chars().take(max_len).collect();
-    if s.chars().count() > max_len {
-        format!("{}…", truncated)
-    } else {
-        truncated
-    }
-}
 
 fn disambiguate_stdio_extension_names(
     extensions: &mut [(String, ExtensionConfig)],
@@ -117,19 +106,14 @@ fn parse_cli_flag_extensions(
     for (idx, ext_str) in extensions.iter().enumerate() {
         match CliSession::parse_stdio_extension(ext_str) {
             Ok(config) => {
-                let hint = truncate_with_ellipsis(ext_str, EXTENSION_HINT_MAX_LEN);
-                let label = format!("stdio #{}({})", idx + 1, hint);
+                let label = format!("stdio #{}", idx + 1);
                 let explicitly_named = split_extension_name_prefix(ext_str).0.is_some();
                 extensions_to_load.push((label, config, !explicitly_named));
             }
-            Err(e) => {
+            Err(_) => {
                 eprintln!(
                     "{}",
-                    style(format!(
-                        "Warning: Invalid --extension value '{}' ({}); ignoring",
-                        ext_str, e
-                    ))
-                    .yellow()
+                    style("Warning: An invalid --extension value was ignored").yellow()
                 );
             }
         }
@@ -137,8 +121,7 @@ fn parse_cli_flag_extensions(
 
     for (idx, opts) in streamable_http_extensions.iter().enumerate() {
         let config = CliSession::parse_streamable_http_extension(&opts.url, opts.timeout);
-        let hint = truncate_with_ellipsis(&opts.url, EXTENSION_HINT_MAX_LEN);
-        let label = format!("http #{}({})", idx + 1, hint);
+        let label = format!("http #{}", idx + 1);
         extensions_to_load.push((label, config, false));
     }
 
@@ -289,12 +272,23 @@ async fn resolve_provider_and_model(
     config: &Config,
     saved_provider: Option<String>,
     saved_model_config: Option<oi_kit_providers::model::ModelConfig>,
-) -> ResolvedProviderConfig {
+) -> anyhow::Result<ResolvedProviderConfig> {
     let recipe_settings = session_config
         .recipe
         .as_ref()
         .and_then(|r| r.settings.as_ref());
-    let configured_provider = config.get_goose_provider().ok();
+    let runtime_provider: Option<String> =
+        config.get_optional_runtime_or_env_param("GOOSE_PROVIDER")?;
+    let persisted_provider: Option<String> =
+        config.get_optional_persisted_param("active_provider")?;
+    let configured_provider = runtime_provider.or(persisted_provider);
+    let runtime_model: Option<String> = config.get_optional_runtime_or_env_param("GOOSE_MODEL")?;
+    let configured_active_model = match configured_provider.as_deref() {
+        Some(provider) => goose::config::get_provider_entry(config, provider)?
+            .map(|entry| entry.model)
+            .filter(|model| !model.is_empty()),
+        None => None,
+    };
 
     let provider_name = session_config
         .provider
@@ -302,10 +296,7 @@ async fn resolve_provider_and_model(
         .or_else(|| saved_provider.clone())
         .or_else(|| recipe_settings.and_then(|s| s.goose_provider.clone()))
         .or_else(|| configured_provider.clone())
-        .unwrap_or_else(|| {
-            output::render_error("No provider configured. Run 'goose configure' first.");
-            process::exit(1);
-        });
+        .ok_or_else(|| anyhow::anyhow!("No provider configured. Run 'goose configure' first."))?;
 
     let saved_provider_matches = saved_provider.as_deref() == Some(provider_name.as_str());
     let provider_overridden = session_config.provider.is_some();
@@ -323,21 +314,23 @@ async fn resolve_provider_and_model(
     });
     let matching_environment_model =
         if provider_overridden && configured_provider.as_deref() == Some(provider_name.as_str()) {
-            std::env::var("GOOSE_MODEL").ok()
+            runtime_model.clone()
         } else {
             None
         };
     let matching_config_model =
         if provider_overridden && configured_provider.as_deref() == Some(provider_name.as_str()) {
-            config.get_goose_model().ok()
+            configured_active_model.clone()
         } else {
             None
         };
-    let configured_provider_model = session_config.provider.as_ref().and_then(|_| {
-        goose::config::get_provider_entry(config, &provider_name)
+    let configured_provider_model = if session_config.provider.is_some() {
+        goose::config::get_provider_entry(config, &provider_name)?
             .map(|entry| entry.model)
             .filter(|model| !model.is_empty())
-    });
+    } else {
+        None
+    };
     let target_provider_default = if provider_overridden
         && session_config.model.is_none()
         && matching_recipe_model.is_none()
@@ -348,10 +341,7 @@ async fn resolve_provider_and_model(
         Some(
             goose::providers::get_from_registry(&provider_name)
                 .await
-                .unwrap_or_else(|e| {
-                    output::render_error(&e.to_string());
-                    process::exit(1);
-                })
+                .map_err(|_| anyhow::anyhow!("Selected provider is unavailable"))?
                 .metadata()
                 .default_model
                 .clone(),
@@ -394,13 +384,12 @@ async fn resolve_provider_and_model(
             if provider_overridden {
                 None
             } else {
-                config.get_goose_model().ok()
+                runtime_model
+                    .clone()
+                    .or_else(|| configured_active_model.clone())
             }
         })
-        .unwrap_or_else(|| {
-            output::render_error("No model configured. Run 'goose configure' first.");
-            process::exit(1);
-        });
+        .ok_or_else(|| anyhow::anyhow!("No model configured. Run 'goose configure' first."))?;
 
     let mut model_config = if session_config.resume
         && saved_provider_matches
@@ -410,10 +399,8 @@ async fn resolve_provider_and_model(
     {
         let mut config = saved_model_config.unwrap();
         config.normalize_effort_suffix();
-        config = goose::model_config::with_rederived_cache_ttl(config).unwrap_or_else(|e| {
-            output::render_error(&format!("Invalid cache TTL configuration: {}", e));
-            process::exit(1);
-        });
+        config = goose::model_config::with_rederived_cache_ttl(config)
+            .map_err(|_| anyhow::anyhow!("Invalid cache TTL configuration"))?;
         if let Some(temp) = recipe_settings.and_then(|s| s.temperature) {
             config = config.with_temperature(Some(temp));
         }
@@ -421,10 +408,7 @@ async fn resolve_provider_and_model(
     } else {
         let mut config =
             goose::model_config::model_config_from_user_config(&provider_name, &model_name)
-                .unwrap_or_else(|e| {
-                    output::render_error(&format!("Failed to create model configuration: {}", e));
-                    process::exit(1);
-                });
+                .map_err(|_| anyhow::anyhow!("Failed to create model configuration"))?;
         if let Some(temp) = recipe_settings.and_then(|s| s.temperature) {
             config = config.with_temperature(Some(temp));
         }
@@ -435,11 +419,11 @@ async fn resolve_provider_and_model(
         model_config = model_config.with_cache_ttl_clamped();
     }
 
-    ResolvedProviderConfig {
+    Ok(ResolvedProviderConfig {
         provider_name,
         model_name,
         model_config,
-    }
+    })
 }
 
 async fn resolve_session_id(
@@ -448,8 +432,8 @@ async fn resolve_session_id(
     goose_mode: GooseMode,
 ) -> String {
     if session_config.no_session {
-        let working_dir = std::env::current_dir().unwrap_or_else(|e| {
-            output::render_error(&format!("Could not get working directory: {}", e));
+        let working_dir = std::env::current_dir().unwrap_or_else(|_| {
+            output::render_error("Could not get working directory");
             process::exit(1);
         });
         let session = session_manager
@@ -460,8 +444,8 @@ async fn resolve_session_id(
                 goose_mode,
             )
             .await
-            .unwrap_or_else(|e| {
-                output::render_error(&format!("Could not create session: {}", e));
+            .unwrap_or_else(|_| {
+                output::render_error("Could not create session");
                 process::exit(1);
             });
         session.id
@@ -470,10 +454,7 @@ async fn resolve_session_id(
             match session_manager.get_session(session_id, false).await {
                 Ok(_) => session_id.clone(),
                 Err(_) => {
-                    output::render_error(&format!(
-                        "Cannot resume session {} - no such session exists",
-                        style(session_id).cyan()
-                    ));
+                    output::render_error("Cannot resume session because it does not exist");
                     process::exit(1);
                 }
             }
@@ -503,13 +484,13 @@ async fn handle_resumed_session_workdir(
         .session_manager
         .get_session(session_id, false)
         .await
-        .unwrap_or_else(|e| {
-            output::render_error(&format!("Failed to read session metadata: {}", e));
+        .unwrap_or_else(|_| {
+            output::render_error("Failed to read session metadata");
             process::exit(1);
         });
 
-    let current_workdir = std::env::current_dir().unwrap_or_else(|e| {
-        output::render_error(&format!("Failed to get current working directory: {}", e));
+    let current_workdir = std::env::current_dir().unwrap_or_else(|_| {
+        output::render_error("Failed to get current working directory");
         process::exit(1);
     });
     if current_workdir == session.working_dir {
@@ -517,43 +498,42 @@ async fn handle_resumed_session_workdir(
     }
 
     if interactive {
+        let original_workdir =
+            output::sanitize_terminal_line(&session.working_dir.display().to_string())
+                .replace(['\n', '\t'], " ");
+        let current_workdir_display =
+            output::sanitize_terminal_line(&current_workdir.display().to_string())
+                .replace(['\n', '\t'], " ");
         let change_workdir = cliclack::confirm(format!(
             "{} The original working directory of this session was set to {}. \
              Your current directory is {}. \
              Do you want to switch back to the original working directory?",
             style("WARNING:").yellow(),
-            style(session.working_dir.display()).cyan(),
-            style(current_workdir.display()).cyan(),
+            style(original_workdir).cyan(),
+            style(current_workdir_display).cyan(),
         ))
         .initial_value(true)
         .interact()
-        .unwrap_or_else(|e| {
-            output::render_error(&format!("Failed to get user input: {}", e));
+        .unwrap_or_else(|_| {
+            output::render_error("Failed to get user input");
             process::exit(1);
         });
 
         if change_workdir {
             if !session.working_dir.exists() {
-                output::render_error(&format!(
-                    "Cannot switch to original working directory - {} no longer exists",
-                    style(session.working_dir.display()).cyan()
-                ));
-            } else if let Err(e) = std::env::set_current_dir(&session.working_dir) {
-                output::render_error(&format!(
-                    "Failed to switch to original working directory: {}",
-                    e
-                ));
+                output::render_error(
+                    "Cannot switch because the original working directory no longer exists",
+                );
+            } else if std::env::set_current_dir(&session.working_dir).is_err() {
+                output::render_error("Failed to switch to original working directory");
             }
         }
     } else {
         eprintln!(
             "{}",
-            style(format!(
-                "Warning: Working directory differs from session (current: {}, session: {}). \
-                 Staying in current directory.",
-                current_workdir.display(),
-                session.working_dir.display()
-            ))
+            style(
+                "Warning: Working directory differs from the session; staying in the current directory."
+            )
             .yellow()
         );
     }
@@ -569,10 +549,12 @@ async fn collect_extension_configs(
     let configured_extensions: Vec<ExtensionConfig> = if session_config.resume {
         EnabledExtensionsState::for_session(&services.session_manager, session_id, Config::global())
             .await
+            .map_err(|_| ExtensionError::ConfigError("Extension configuration is invalid".into()))?
     } else if session_config.no_profile {
         Vec::new()
     } else {
         resolve_extensions_for_new_session(recipe_extensions, None)
+            .map_err(|_| ExtensionError::ConfigError("Extension configuration is invalid".into()))?
     };
 
     let mut cli_flag_extensions = parse_cli_flag_extensions(
@@ -587,8 +569,13 @@ async fn collect_extension_configs(
         .collect();
     if !session_config.no_profile && !session_config.resume && recipe_extensions.is_none() {
         let project_root = std::env::current_dir().ok();
+        let plugin_extensions = goose::plugins::mcp_servers::enabled_plugin_mcp_servers(
+            Config::global(),
+            project_root.as_deref(),
+        )
+        .map_err(|_| ExtensionError::ConfigError("Plugin MCP configuration is invalid".into()))?;
         all.extend(
-            goose::plugins::mcp_servers::enabled_plugin_mcp_servers(project_root.as_deref())
+            plugin_extensions
                 .into_iter()
                 .map(|config| (config.name(), config)),
         );
@@ -619,20 +606,17 @@ async fn configure_session_prompts(
     session_config: &SessionBuilderConfig,
 ) -> anyhow::Result<()> {
     if let Some(ref additional_prompt) = session_config.additional_system_prompt {
+        goose::agents::prompt_manager::validate_system_prompt_override(additional_prompt)?;
         session_manager
             .set_system_prompt_extra(session_id, "additional", Some(additional_prompt.clone()))
             .await?;
     }
 
-    let system_prompt_file: Option<String> = config.get_param("GOOSE_SYSTEM_PROMPT_FILE_PATH").ok();
+    let system_prompt_file: Option<String> =
+        config.get_optional_param("GOOSE_SYSTEM_PROMPT_FILE_PATH")?;
     if let Some(ref path) = system_prompt_file {
-        let override_prompt = std::fs::read_to_string(path).unwrap_or_else(|e| {
-            output::render_error(&format!(
-                "Failed to read system prompt file '{}': {}",
-                path, e
-            ));
-            process::exit(1);
-        });
+        let override_prompt =
+            goose::agents::prompt_manager::read_system_prompt_override(Path::new(path))?;
         session_manager
             .update(session_id)
             .system_prompt_override(Some(override_prompt))
@@ -645,28 +629,27 @@ async fn configure_session_prompts(
 pub async fn build_session(session_config: SessionBuilderConfig) -> CliSession {
     match try_build_session(session_config).await {
         Ok(session) => session,
-        Err(error) => {
-            output::render_error(&format!(
-                "Error {}.\n\
+        Err(_) => {
+            output::render_error(
+                "Session initialization failed.\n\
                 Please check your system keychain and run 'goose configure' again.\n\
                 If your system is unable to use the keyring, please try setting secret key(s) via environment variables.\n\
                 For more info, see: https://goose-docs.ai/docs/troubleshooting/#keychainkeyring-errors",
-                error
-            ));
+            );
             process::exit(1);
         }
     }
 }
 
 pub async fn try_build_session(session_config: SessionBuilderConfig) -> anyhow::Result<CliSession> {
-    #[cfg(feature = "telemetry")]
-    goose::posthog::set_session_context("cli", session_config.resume);
-
     let config = Config::global();
+    let goose_mode = config
+        .resolve_goose_mode()
+        .map_err(|_| anyhow::anyhow!("Goose mode configuration is invalid"))?;
     let services = if session_config.resume {
-        StateMachineServices::for_cli_resume()
+        StateMachineServices::for_cli_resume()?
     } else {
-        StateMachineServices::with_config(StateMachineServicesConfig::cli())
+        StateMachineServices::with_config(StateMachineServicesConfig::cli()?)
     };
 
     let session_manager = services.session_manager.clone();
@@ -690,24 +673,20 @@ pub async fn try_build_session(session_config: SessionBuilderConfig) -> anyhow::
         .map(|model_config| model_config.model_name.clone());
     let resolved =
         resolve_provider_and_model(&session_config, config, saved_provider, saved_model_config)
-            .await;
+            .await?;
 
     let recipe = session_config.recipe.as_ref();
 
-    if let Some(Err(error)) = recipe
+    if recipe
         .and_then(|r| r.response.as_ref())
         .map(Response::validate)
+        .is_some_and(|result| result.is_err())
     {
-        output::render_error(&format!("Invalid recipe response: {error}"));
+        output::render_error("Invalid recipe response");
         process::exit(1);
     }
 
-    let session_id = resolve_session_id(
-        &session_config,
-        &session_manager,
-        config.get_goose_mode().unwrap_or_default(),
-    )
-    .await;
+    let session_id = resolve_session_id(&session_config, &session_manager, goose_mode).await;
 
     if session_config.resume {
         handle_resumed_session_workdir(&services, &session_id, session_config.interactive).await;
@@ -716,8 +695,8 @@ pub async fn try_build_session(session_config: SessionBuilderConfig) -> anyhow::
     let selected_extensions =
         match collect_extension_configs(&services, &session_config, recipe, &session_id).await {
             Ok(exts) => exts,
-            Err(e) => {
-                output::render_error(&format!("Failed to collect extensions: {}", e));
+            Err(_) => {
+                output::render_error("Failed to collect extensions");
                 process::exit(1);
             }
         };
@@ -734,74 +713,23 @@ pub async fn try_build_session(session_config: SessionBuilderConfig) -> anyhow::
             .yellow()
         );
     }
-    if let Err(e) = services
+    if services
         .session_manager
         .update_enabled_extensions(&session_id, |selected| *selected = selected_extensions)
         .await
+        .is_err()
     {
-        output::render_error(&format!("Failed to save session extensions: {}", e));
+        output::render_error("Failed to save session extensions");
         process::exit(1);
     }
 
-    let (new_provider, effective_provider_name, effective_model_name, effective_model_config) =
-        match session_provider(&services, &session_id, &resolved.provider_name).await {
-            Ok(provider) => (
-                provider,
-                resolved.provider_name.clone(),
-                resolved.model_name.clone(),
-                resolved.model_config.clone(),
-            ),
-            Err(e)
-                if session_config.resume
-                    && session_config.provider.is_none()
-                    && is_provider_unavailable_error(&e) =>
-            {
-                let fallback_provider = config.get_goose_provider().unwrap_or_else(|_| {
-                    output::render_error("No provider configured. Run 'goose configure' first.");
-                    process::exit(1);
-                });
-                let fallback_model = config.get_goose_model().unwrap_or_else(|_| {
-                    output::render_error("No model configured. Run 'goose configure' first.");
-                    process::exit(1);
-                });
-                eprintln!(
-                    "{}",
-                    style(format!(
-                        "Warning: Could not create the session's original provider '{}' ({}). \
-                    Falling back to the default provider '{}'.",
-                        resolved.provider_name, e, fallback_provider
-                    ))
-                    .yellow()
-                );
-                let mut fallback_model_config =
-                    model_config_from_user_config(fallback_provider.as_str(), &fallback_model)
-                        .unwrap_or_else(|e| {
-                            output::render_error(&format!(
-                                "Failed to create model configuration: {}",
-                                e
-                            ));
-                            process::exit(1);
-                        });
-                if !session_config.interactive {
-                    fallback_model_config = fallback_model_config.with_cache_ttl_clamped();
-                }
-                match session_provider(&services, &session_id, &fallback_provider).await {
-                    Ok(provider) => (
-                        provider,
-                        fallback_provider,
-                        fallback_model,
-                        fallback_model_config,
-                    ),
-                    Err(e2) => {
-                        return Err(e2);
-                    }
-                }
-            }
-            Err(e) => {
-                return Err(e);
-            }
-        };
-    tracing::info!("🤖 Using model: {}", effective_model_name);
+    let new_provider = session_provider(&services, &session_id, &resolved.provider_name)
+        .await
+        .map_err(|_| anyhow::anyhow!("Session provider is unavailable"))?;
+    let effective_provider_name = resolved.provider_name.clone();
+    let effective_model_name = resolved.model_name.clone();
+    let effective_model_config = resolved.model_config.clone();
+    tracing::info!("Model selection resolved");
 
     validate_provider_override_context(
         &session_config,
@@ -811,8 +739,8 @@ pub async fn try_build_session(session_config: SessionBuilderConfig) -> anyhow::
         &effective_model_name,
         new_provider.manages_own_context(),
     )
-    .unwrap_or_else(|e| {
-        output::render_error(&e.to_string());
+    .unwrap_or_else(|_| {
+        output::render_error("Provider override is incompatible with the saved session");
         process::exit(1);
     });
 
@@ -823,32 +751,29 @@ pub async fn try_build_session(session_config: SessionBuilderConfig) -> anyhow::
             effective_model_config,
         )
         .await
-        .unwrap_or_else(|e| {
-            output::render_error(&format!("Failed to initialize agent: {}", e));
+        .unwrap_or_else(|_| {
+            output::render_error("Failed to initialize agent");
             process::exit(1);
         });
 
     services
-        .update_goose_mode(config.get_goose_mode().unwrap_or_default(), &session_id)
+        .update_goose_mode(goose_mode, &session_id)
         .await
-        .unwrap_or_else(|e| {
-            output::render_error(&format!("Failed to set session mode: {}", e));
+        .unwrap_or_else(|_| {
+            output::render_error("Failed to set session mode");
             process::exit(1);
         });
 
     if let Some(recipe) = session_config.recipe.clone() {
-        if let Err(e) = session_manager
+        if session_manager
             .update(&session_id)
             .recipe(Some(recipe))
             .apply()
             .await
+            .is_err()
         {
-            tracing::warn!("Failed to store recipe on session: {}", e);
+            tracing::warn!("Failed to store recipe on session");
         }
-    }
-
-    for warning in goose::config::get_warnings() {
-        eprintln!("{}", style(format!("Warning: {}", warning)).yellow());
     }
 
     // Extensions are loaded after session creation because we may change
@@ -860,24 +785,20 @@ pub async fn try_build_session(session_config: SessionBuilderConfig) -> anyhow::
         async move { load_extensions(services, &sid).await }
     }));
 
-    let edit_mode = config
-        .get_param::<String>("EDIT_MODE")
-        .ok()
-        .and_then(|edit_mode| match edit_mode.to_lowercase().as_str() {
-            "emacs" => Some(EditMode::Emacs),
-            "vi" => Some(EditMode::Vi),
-            _ => {
-                eprintln!("Invalid EDIT_MODE specified, defaulting to Emacs");
-                None
-            }
-        });
+    let edit_mode = match config.get_optional_param::<String>("EDIT_MODE")? {
+        Some(edit_mode) if edit_mode.eq_ignore_ascii_case("emacs") => Some(EditMode::Emacs),
+        Some(edit_mode) if edit_mode.eq_ignore_ascii_case("vi") => Some(EditMode::Vi),
+        Some(_) => anyhow::bail!("EDIT_MODE must be 'emacs' or 'vi'"),
+        None => None,
+    };
 
-    let debug_mode = session_config.debug || config.get_param("GOOSE_DEBUG").unwrap_or(false);
+    let debug_mode =
+        session_config.debug || config.get_optional_param("GOOSE_DEBUG")?.unwrap_or(false);
 
     configure_session_prompts(&session_manager, &session_id, config, &session_config)
         .await
-        .unwrap_or_else(|e| {
-            output::render_error(&format!("Failed to configure session prompts: {}", e));
+        .unwrap_or_else(|_| {
+            output::render_error("Failed to configure session prompts");
             process::exit(1);
         });
 
@@ -1197,7 +1118,8 @@ mod tests {
                 "claude-sonnet-4-6",
             )),
         )
-        .await;
+        .await
+        .unwrap();
 
         assert_eq!(resolved.provider_name, "openai");
         assert_eq!(resolved.model_name, "gpt-5.4");
@@ -1209,8 +1131,7 @@ mod tests {
         let _guard = clear_provider_env();
         let temp_dir = TempDir::new().unwrap();
         let config = test_config(&temp_dir);
-        config.set_param("GOOSE_PROVIDER", "openai").unwrap();
-        config.set_param("GOOSE_MODEL", "my-custom-model").unwrap();
+        goose::config::set_active_provider(&config, "openai", "my-custom-model").unwrap();
 
         let resolved = resolve_provider_and_model(
             &SessionBuilderConfig {
@@ -1221,7 +1142,8 @@ mod tests {
             None,
             None,
         )
-        .await;
+        .await
+        .unwrap();
 
         assert_eq!(resolved.provider_name, "openai");
         assert_eq!(resolved.model_name, "my-custom-model");
@@ -1257,7 +1179,8 @@ mod tests {
             Some("openai".to_string()),
             Some(oi_kit_providers::model::ModelConfig::new("saved-model")),
         )
-        .await;
+        .await
+        .unwrap();
 
         assert_eq!(resolved.provider_name, "openai");
         assert_eq!(resolved.model_name, "environment-model");
@@ -1291,7 +1214,8 @@ mod tests {
             Some("openai".to_string()),
             Some(oi_kit_providers::model::ModelConfig::new("saved-model")),
         )
-        .await;
+        .await
+        .unwrap();
 
         assert_eq!(resolved.provider_name, "openai");
         assert_eq!(resolved.model_name, "saved-model");
@@ -1303,8 +1227,7 @@ mod tests {
         let _guard = clear_provider_env();
         let temp_dir = TempDir::new().unwrap();
         let config = test_config(&temp_dir);
-        config.set_param("GOOSE_PROVIDER", "openai").unwrap();
-        config.set_param("GOOSE_MODEL", "configured-model").unwrap();
+        goose::config::set_active_provider(&config, "openai", "configured-model").unwrap();
         let recipe = serde_json::from_value(serde_json::json!({
             "version": "1.0.0",
             "title": "test recipe",
@@ -1327,7 +1250,8 @@ mod tests {
             None,
             None,
         )
-        .await;
+        .await
+        .unwrap();
 
         assert_eq!(resolved.provider_name, "openai");
         assert_eq!(resolved.model_name, "recipe-model");
@@ -1371,7 +1295,8 @@ mod tests {
             None,
             None,
         )
-        .await;
+        .await
+        .unwrap();
 
         assert_eq!(resolved.provider_name, "openai");
         assert_eq!(resolved.model_name, "openai-model");
@@ -1382,10 +1307,7 @@ mod tests {
         let _guard = clear_provider_env();
         let temp_dir = TempDir::new().unwrap();
         let config = test_config(&temp_dir);
-        config.set_param("GOOSE_PROVIDER", "anthropic").unwrap();
-        config
-            .set_param("GOOSE_MODEL", "claude-sonnet-4-6")
-            .unwrap();
+        goose::config::set_active_provider(&config, "anthropic", "claude-sonnet-4-6").unwrap();
         let expected_model = goose::providers::get_from_registry("openai")
             .await
             .unwrap()
@@ -1405,7 +1327,8 @@ mod tests {
                 "claude-sonnet-4-6",
             )),
         )
-        .await;
+        .await
+        .unwrap();
 
         assert_eq!(resolved.provider_name, "openai");
         assert_eq!(resolved.model_name, expected_model);
@@ -1430,7 +1353,8 @@ mod tests {
             Some("anthropic".to_string()),
             Some(saved_model_config),
         )
-        .await;
+        .await
+        .unwrap();
 
         assert!(!resolved
             .model_config
@@ -1455,7 +1379,8 @@ mod tests {
             Some("anthropic".to_string()),
             Some(saved_model_config),
         )
-        .await;
+        .await
+        .unwrap();
 
         assert!(resolved
             .model_config
@@ -1486,7 +1411,8 @@ mod tests {
             Some("anthropic".to_string()),
             Some(saved),
         )
-        .await;
+        .await
+        .unwrap();
 
         assert_eq!(resolved.model_config.cache_ttl().as_deref(), Some("1h"));
     }
@@ -1513,7 +1439,8 @@ mod tests {
             Some("anthropic".to_string()),
             Some(saved),
         )
-        .await;
+        .await
+        .unwrap();
 
         assert!(resolved.model_config.cache_ttl().is_none());
     }
@@ -1539,7 +1466,8 @@ mod tests {
             Some("anthropic".to_string()),
             Some(saved),
         )
-        .await;
+        .await
+        .unwrap();
 
         assert_eq!(resolved.model_config.cache_ttl().as_deref(), Some("5m"));
     }
@@ -1549,12 +1477,12 @@ mod tests {
         let error = validate_provider_override_context(
             &SessionBuilderConfig {
                 resume: true,
-                provider: Some("claude-code".to_string()),
+                provider: Some("claude-acp".to_string()),
                 ..SessionBuilderConfig::default()
             },
             Some("openai"),
             Some("gpt-5.4"),
-            "claude-code",
+            "claude-acp",
             "claude-sonnet-4-6",
             true,
         )
@@ -1562,7 +1490,7 @@ mod tests {
 
         assert_eq!(
             error.to_string(),
-            "Cannot resume with provider or model changes because provider 'claude-code' manages its own conversation context. Start a new session to use this provider or model."
+            "Cannot resume with provider or model changes because provider 'claude-acp' manages its own conversation context. Start a new session to use this provider or model."
         );
     }
 
@@ -1571,12 +1499,12 @@ mod tests {
         let result = validate_provider_override_context(
             &SessionBuilderConfig {
                 resume: true,
-                provider: Some("claude-code".to_string()),
+                provider: Some("claude-acp".to_string()),
                 ..SessionBuilderConfig::default()
             },
-            Some("claude-code"),
+            Some("claude-acp"),
             Some("current"),
-            "claude-code",
+            "claude-acp",
             "current",
             true,
         );
@@ -1592,9 +1520,9 @@ mod tests {
                 model: Some("new-model".to_string()),
                 ..SessionBuilderConfig::default()
             },
-            Some("claude-code"),
+            Some("claude-acp"),
             Some("current"),
-            "claude-code",
+            "claude-acp",
             "new-model",
             true,
         );
@@ -1606,12 +1534,12 @@ mod tests {
     fn new_session_provider_override_allows_context_owning_provider() {
         let result = validate_provider_override_context(
             &SessionBuilderConfig {
-                provider: Some("claude-code".to_string()),
+                provider: Some("claude-acp".to_string()),
                 ..SessionBuilderConfig::default()
             },
             None,
             None,
-            "claude-code",
+            "claude-acp",
             "current",
             true,
         );
@@ -1626,9 +1554,9 @@ mod tests {
                 resume: true,
                 ..SessionBuilderConfig::default()
             },
-            Some("claude-code"),
+            Some("claude-acp"),
             Some("current"),
-            "claude-code",
+            "claude-acp",
             "current",
             true,
         );
@@ -1672,17 +1600,5 @@ mod tests {
         .await;
 
         assert_eq!(resolved, user_session.id);
-    }
-
-    #[test]
-    fn test_truncate_with_ellipsis() {
-        assert_eq!(truncate_with_ellipsis("abc", 5), "abc");
-
-        assert_eq!(truncate_with_ellipsis("abcde", 5), "abcde");
-
-        assert_eq!(truncate_with_ellipsis("abcdef", 5), "abcde…");
-        assert_eq!(truncate_with_ellipsis("hello world", 5), "hello…");
-
-        assert_eq!(truncate_with_ellipsis("", 5), "");
     }
 }
