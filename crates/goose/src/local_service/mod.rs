@@ -659,6 +659,21 @@ async fn verify_remote_control_admission(
     Err((revoked, format!("Control 拒绝本次任务准入：{body}")))
 }
 
+fn prompt_contains_blocked_secret(prompt: &str) -> Option<&'static str> {
+    let checks: &[(&str, &str)] = &[
+        ("-----BEGIN ", "检测到私钥明文，Guard 已拦截本次消息"),
+        ("AKIA", "检测到疑似云访问密钥（AKIA），Guard 已拦截本次消息"),
+        ("ghp_", "检测到疑似 GitHub 访问令牌，Guard 已拦截本次消息"),
+        ("sk-ant-", "检测到疑似模型私钥明文，Guard 已拦截本次消息"),
+    ];
+    for (needle, reason) in checks {
+        if prompt.contains(needle) {
+            return Some(reason);
+        }
+    }
+    None
+}
+
 async fn handle_submit_task(
     State(state): State<LocalServiceState>,
     headers: HeaderMap,
@@ -675,6 +690,11 @@ async fn handle_submit_task(
                     return Ok(Json(existing.clone()));
                 }
             }
+        }
+
+        if let Some(guard_err) = prompt_contains_blocked_secret(&req.prompt) {
+            push_audit(&mut guard, "task.guard_admission", "deny", Some(req.project_dir.trim()), guard_err);
+            return Err((StatusCode::FORBIDDEN, Json(json!({ "error": guard_err }))));
         }
 
         // 2. Enterprise authorization, route, and tool approval check (B09a/B09b).
@@ -1061,16 +1081,53 @@ async fn run_outbound_long_poll_worker(
         Err(_) => return,
     };
     loop {
-        let (enabled, project_dirs) = {
+        let (enabled, project_dirs, renew_info) = {
             let guard = state.inner.lock().await;
+            let now = now_unix_secs();
             let active = guard
                 .grant
                 .as_ref()
-                .is_some_and(|g| g.validate_active(now_unix_secs()).is_ok());
-            (guard.background_worker_enabled && active, guard.projects.list())
+                .is_some_and(|g| g.validate_active(now).is_ok());
+            let renew_info = guard.grant.as_ref().and_then(|g| {
+                let gid = g.grant_id.as_deref().filter(|s| !s.trim().is_empty())?;
+                if g.expires_at_unix > 0 && g.expires_at_unix.saturating_sub(now) <= 600 {
+                    Some((gid.to_string(), g.device_id.clone()))
+                } else {
+                    None
+                }
+            });
+            (guard.background_worker_enabled && active, guard.projects.list(), renew_info)
         };
         if !enabled {
             break;
+        }
+        // J05: Automatically renew short-lived personal-device grant before expiry; stop immediately if revoked.
+        if let Some((gid, dev_id)) = renew_info {
+            let renew_resp = client
+                .post(format!("{control_url}/api/code/v1/personal-devices/grants/renew"))
+                .header("authorization", format!("Bearer {control_bearer}"))
+                .json(&json!({ "grantId": gid, "deviceId": dev_id, "ttlSeconds": 14400 }))
+                .send()
+                .await;
+            match renew_resp {
+                Ok(r) if r.status().is_success() => {
+                    let mut guard = state.inner.lock().await;
+                    if let Some(g) = guard.grant.as_mut() {
+                        g.expires_at_unix = now_unix_secs() + 14400;
+                    }
+                    push_audit(&mut guard, "grant.auto_renew", "allow", None, "renewed background device grant");
+                }
+                Ok(r) if r.status() == reqwest::StatusCode::FORBIDDEN => {
+                    let mut guard = state.inner.lock().await;
+                    if let Some(g) = guard.grant.as_mut() {
+                        g.revoked = true;
+                    }
+                    guard.background_worker_enabled = false;
+                    push_audit(&mut guard, "grant.auto_renew", "deny", None, "background grant revoked; stopped worker");
+                    break;
+                }
+                _ => {}
+            }
         }
         let project_ids: Vec<String> = project_dirs
             .iter()
