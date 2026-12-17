@@ -387,9 +387,33 @@ pub fn kill_process_tree(pid: u32) -> bool {
     }
 }
 
+/// Render a macOS Seatbelt (`sandbox-exec`) profile restricting file writes strictly to the
+/// canonical authorized project directory (plus `/tmp` & `/dev/null`) so neither the CLI nor
+/// any child process or tool can write outside the project even via symlinks (B08).
+#[cfg(target_os = "macos")]
+pub fn render_macos_project_sandbox_profile(project_dir: &Path) -> String {
+    let escaped = project_dir
+        .to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
+    format!(
+        r#"(version 1)
+(allow default)
+(deny file-write*)
+(allow file-write*
+  (subpath "{escaped}")
+  (subpath "/private/tmp")
+  (subpath "/tmp")
+  (subpath "/dev/null")
+  (literal "/dev/null")
+  (literal "/dev/tty"))
+"#
+    )
+}
+
 /// Execute native Codex CLI synchronously (called from `tokio::task::spawn_blocking`)
 /// with real PID registration for cancellation, line-by-line live event streaming,
-/// and authorized skill/plugin scoping (B07c/B07d/B09c/J07).
+/// OS-level project write-jail enforcement on macOS, and authorized skill/plugin scoping (B07c/B07d/B08/B09c/J07).
 pub fn run_native_codex_exec_tracked(
     codex_path: &Path,
     project_dir: &Path,
@@ -415,8 +439,32 @@ pub fn run_native_codex_exec_tracked(
         approved_plugins.join(","),
     );
 
-    let mut child = Command::new(codex_path)
-        .args(&args)
+    let mut cmd = {
+        #[cfg(target_os = "macos")]
+        {
+            let use_sandbox = env::var("PRAXIS_DISABLE_OS_SANDBOX").as_deref() != Ok("1")
+                && Path::new("/usr/bin/sandbox-exec").is_file();
+            if use_sandbox {
+                let canon_proj = fs::canonicalize(project_dir).unwrap_or_else(|_| project_dir.to_path_buf());
+                let profile = render_macos_project_sandbox_profile(&canon_proj);
+                let mut c = Command::new("/usr/bin/sandbox-exec");
+                c.arg("-p").arg(profile).arg(codex_path).args(&args);
+                c
+            } else {
+                let mut c = Command::new(codex_path);
+                c.args(&args);
+                c
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let mut c = Command::new(codex_path);
+            c.args(&args);
+            c
+        }
+    };
+
+    let mut child = cmd
         .current_dir(project_dir)
         .env_clear()
         .envs(&env_map)
@@ -483,4 +531,41 @@ pub fn run_native_codex_exec(
         |_| {},
         |_| {},
     )
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_sandbox_tests {
+    use super::*;
+
+    #[test]
+    fn macos_seatbelt_blocks_child_writes_outside_authorized_project() {
+        if !Path::new("/usr/bin/sandbox-exec").is_file() {
+            return;
+        }
+        // Place test dir under $HOME (not /tmp, since /tmp is allowed for scratch).
+        let home = PathBuf::from(env::var("HOME").unwrap());
+        let root = home.join(format!(".praxis-seatbelt-test-{}", uuid::Uuid::new_v4()));
+        let proj = root.join("proj");
+        let outside = root.join("outside.txt");
+        let bin = root.join("fake-codex");
+        fs::create_dir_all(&proj).unwrap();
+        fs::write(&outside, "ORIGINAL").unwrap();
+        std::os::unix::fs::symlink(&outside, proj.join("escape-link")).unwrap();
+
+        fs::write(
+            &bin,
+            "#!/bin/sh\necho inside > inside.txt\necho pwned > escape-link 2>/dev/null || true\necho '{\"ok\":true}'\n",
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let res = run_native_codex_exec(&bin, &proj, "test", None, None, None);
+        assert!(res.is_ok(), "sandboxed exec failed: {res:?}");
+        assert_eq!(fs::read_to_string(proj.join("inside.txt")).unwrap().trim(), "inside");
+        // Kernel Seatbelt MUST have prevented overwriting outside.txt through the symlink!
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "ORIGINAL");
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }
