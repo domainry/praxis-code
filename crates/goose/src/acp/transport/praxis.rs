@@ -1,6 +1,6 @@
 use super::auth;
 use crate::acp::praxis_workspace::{
-    collect_workspace_diff, collect_workspace_git_status, collect_workspace_pull_request_status,
+    collect_workspace_diff, collect_workspace_pull_request_status, project_git_status,
 };
 use crate::acp::server_factory::AcpServer;
 use crate::acp::{
@@ -9,6 +9,7 @@ use crate::acp::{
     CodingAgentAuthenticationStatus as CoreAuthenticationStatus,
 };
 use crate::runtime::PraxisRuntimeHost;
+use crate::session::session_manager::projects::{ProjectChange, WorkspaceProject};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -24,8 +25,8 @@ use praxis_protocol::{
     RuntimeErrorResponse, RuntimeFactBatch, RuntimeWorkspaceCommand, RuntimeWorkspaceCommandResult,
     SteerConversationRunRequest, StopConversationRunRequest, SubmitConversationPromptRequest,
     WorkspaceActivity, WorkspaceDiff, WorkspaceDirectoryListing, WorkspaceEvent,
-    WorkspaceEventBatch, WorkspaceFileContent, WorkspaceFileEncoding, WorkspaceFileEntry,
-    WorkspaceFileKind, WorkspaceGitStatus, WorkspaceId, WorkspacePullRequestStatus,
+    WorkspaceFileContent, WorkspaceFileEncoding, WorkspaceFileEntry, WorkspaceFileKind,
+    WorkspaceGitStatus, WorkspaceId, WorkspacePullRequestStatus,
 };
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -50,6 +51,8 @@ const OAUTH_CALLBACK_COMPLETE_HTML: &str = "<!doctype html><html lang=\"en\"><he
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct EventQuery {
+    #[serde(default)]
+    gzip: bool,
     after_sequence: Option<u64>,
     limit: Option<u32>,
 }
@@ -147,7 +150,7 @@ fn validate_coding_agent_oauth_callback(
             if code.is_empty()
                 || !parameters
                     .keys()
-                    .all(|key| matches!(key.as_str(), "code" | "state" | "iss"))
+                    .all(|key| matches!(key.as_str(), "code" | "state" | "iss" | "scope"))
                 || parameters
                     .get("iss")
                     .is_some_and(|issuer| issuer != CODEX_OAUTH_ISSUER)
@@ -213,6 +216,7 @@ pub(super) fn routes(
     secret_key: Option<auth::PraxisRuntimeSecret>,
 ) -> Router {
     let mut router = Router::new()
+        .route("/praxis/v1/workspaces/{workspace_id}/projects",post(change_project))
         .route("/praxis/v1/runtime/identity", get(runtime_identity))
         .route(
             "/praxis/v1/workspaces/{workspace_id}/sessions",
@@ -275,8 +279,20 @@ pub(super) fn routes(
             get(workspace_pull_request),
         )
         .route(
+            "/praxis/v1/workspaces/{workspace_id}/coding-agent/models",
+            get(coding_agent_models),
+        )
+        .route(
+            "/praxis/v1/workspaces/{workspace_id}/sessions/{session_id}/model",
+            post(select_agent_model),
+        )
+        .route(
             "/praxis/v1/workspaces/{workspace_id}/coding-agent/authentication",
             get(coding_agent_authentication).post(resolve_coding_agent_authentication),
+        )
+        .route(
+            "/praxis/v1/workspaces/{workspace_id}/coding-agent/authentication/method",
+            post(set_coding_agent_authentication_method),
         )
         .route(
             "/praxis/v1/workspaces/{workspace_id}/coding-agent/authentication/callback",
@@ -284,6 +300,7 @@ pub(super) fn routes(
         )
         .with_state(Arc::clone(&runtime));
     let mut control_router = Router::new()
+        .route("/praxis/v1/runtime/plugins", post(runtime_plugins))
         .route(
             "/praxis/v1/runtime/workspaces/command",
             post(execute_workspace_command),
@@ -314,12 +331,17 @@ pub(super) fn routes(
             crate::runtime_monitoring::METRICS_PATH,
             get(runtime_monitoring_metrics),
         )
-        .with_state(runtime);
+        .with_state(Arc::clone(&runtime));
     if let Some(secret_key) = secret_key {
-        router = router.route_layer(axum::middleware::from_fn_with_state(
-            secret_key.clone(),
-            auth::check_praxis_token,
-        ));
+        router = router
+            .route(
+                "/praxis/v1/runtime/session-directory",
+                post(session_directory).with_state((Arc::clone(&runtime), secret_key.clone())),
+            )
+            .route_layer(axum::middleware::from_fn_with_state(
+                secret_key.clone(),
+                auth::check_praxis_token,
+            ));
         control_router = control_router.route_layer(axum::middleware::from_fn_with_state(
             secret_key.clone(),
             auth::check_control_token,
@@ -330,6 +352,30 @@ pub(super) fn routes(
         ));
     }
     router.merge(control_router).merge(activity_router)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RuntimePluginRequest {
+    workspace: String,
+    runtime: String,
+    plan: Option<crate::runtime_plugins::Plan>,
+}
+
+async fn runtime_plugins(
+    State(runtime): State<Arc<PraxisRuntimeHost>>,
+    Json(input): Json<RuntimePluginRequest>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    if input.runtime != runtime.instance_identity().runtime_id.0
+        || runtime.workspace_context(&input.workspace).await.is_none()
+    {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    tokio::task::spawn_blocking(move || crate::runtime_plugins::reconcile(input.plan))
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map(Json)
+        .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)
 }
 
 async fn runtime_identity(
@@ -363,6 +409,57 @@ async fn runtime_monitoring_metrics(
     )
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ModelQuery {
+    session_id: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ModelSelection {
+    model_id: String,
+}
+
+async fn coding_agent_models(
+    State(runtime): State<Arc<PraxisRuntimeHost>>,
+    Path(workspace_id): Path<String>,
+    Query(query): Query<ModelQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    agent_catalog(&runtime, &workspace_id, query.session_id.as_deref(), None).await
+}
+async fn select_agent_model(
+    State(runtime): State<Arc<PraxisRuntimeHost>>,
+    Path((workspace_id, id)): Path<(String, String)>,
+    Json(body): Json<ModelSelection>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    agent_catalog(&runtime, &workspace_id, Some(&id), Some(&body.model_id)).await
+}
+
+async fn agent_catalog(
+    runtime: &Arc<PraxisRuntimeHost>,
+    workspace_id: &str,
+    id: Option<&str>,
+    selection: Option<&str>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let (server, _) = runtime_workspace_context(runtime, workspace_id).await?;
+    if let Some(manager) = runtime.workspace_authentication(workspace_id).await {
+        if !matches!(
+            manager.status().state,
+            CoreAuthenticationState::Authenticated
+        ) {
+            return Err((StatusCode::CONFLICT, "Agent not connected".into()));
+        }
+    }
+    server
+        .runtime_application()
+        .await
+        .map_err(internal_error)?
+        .agent_catalog(id, selection)
+        .await
+        .map(Json)
+        .map_err(praxis_error)
+}
+
 async fn coding_agent_authentication(
     State(runtime): State<Arc<PraxisRuntimeHost>>,
     Path(workspace_id): Path<String>,
@@ -378,6 +475,34 @@ async fn coding_agent_authentication(
             )
         })?;
     Ok(Json(protocol_authentication_status(manager.status())))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetCodingAgentAuthenticationMethodRequest {
+    method: String,
+}
+
+async fn set_coding_agent_authentication_method(
+    State(runtime): State<Arc<PraxisRuntimeHost>>,
+    Path(workspace_id): Path<String>,
+    Json(request): Json<SetCodingAgentAuthenticationMethodRequest>,
+) -> Result<Json<praxis_protocol::CodingAgentAuthentication>, (StatusCode, String)> {
+    runtime_workspace_context(&runtime, &workspace_id).await?;
+    let manager = runtime
+        .workspace_authentication(&workspace_id)
+        .await
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                "Workspace Coding Agent does not use interactive login".to_string(),
+            )
+        })?;
+    manager
+        .set_method(&request.method)
+        .map(protocol_authentication_status)
+        .map(Json)
+        .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))
 }
 
 async fn resolve_coding_agent_authentication(
@@ -489,7 +614,98 @@ async fn coding_agent_authentication_callback(
             "Codex browser login callback was rejected".to_string(),
         ));
     }
-    Ok(Html(OAUTH_CALLBACK_COMPLETE_HTML.to_string()))
+    // The loopback handler also serves HTML for unsuccessful token exchanges.
+    // Only the ACP authenticate response establishes a usable login.
+    for _ in 0..100 {
+        match manager.status().state {
+            CoreAuthenticationState::Authenticated => {
+                return Ok(Html(OAUTH_CALLBACK_COMPLETE_HTML.to_string()));
+            }
+            CoreAuthenticationState::Authenticating => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            _ => break,
+        }
+    }
+    Err((
+        StatusCode::BAD_GATEWAY,
+        "Codex did not confirm authentication".to_string(),
+    ))
+}
+
+pub(crate) fn project_directory(
+    base: &StdPath,
+    path: &str,
+) -> Result<PathBuf, (StatusCode, String)> {
+    let (relative, normalized) = normalize_workspace_path(path)?;
+    if path.is_empty()
+        || normalized != path
+        || path.contains('\\')
+        || path
+            .split('/')
+            .any(|part| matches!(part, ".git" | ".praxis"))
+    {
+        return Err(bad_request("Invalid project directory"));
+    }
+    open_workspace_directory_handle(base, &relative).map_err(io_error)?;
+    Ok(base.join(relative))
+}
+
+async fn change_project(
+    State(runtime): State<Arc<PraxisRuntimeHost>>,
+    Path(workspace_id): Path<String>,
+    Json(mut change): Json<ProjectChange>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let (server, base) = runtime_workspace_context(&runtime, &workspace_id).await?;
+    let app = server.runtime_application().await.map_err(internal_error)?;
+    let manager = app.project_manager();
+    if let ProjectChange::Save {
+        id, name, roots, ..
+    } = &mut change
+    {
+        *name = name.trim().to_owned();
+        if name.is_empty()
+            || name.len() > 256
+            || name.chars().any(char::is_control)
+            || roots.len() > 32
+        {
+            return Err(bad_request("Invalid project"));
+        }
+        if roots.is_empty() {
+            if id.is_some()
+                || name.starts_with('.')
+                || name.contains(['/', '\\'])
+                || name.len() > 255
+            {
+                return Err(bad_request("Choose a directory or a valid folder name"));
+            }
+            tokio::fs::create_dir(base.join(&*name))
+                .await
+                .map_err(io_error)?;
+            roots.push(name.clone());
+        }
+        for root in roots.iter() {
+            project_directory(&base, root)?;
+        }
+    } else if let ProjectChange::Move { session, .. } = &change {
+        let task = manager
+            .get_session(session, false)
+            .await
+            .map_err(internal_error)?;
+        let relative = task
+            .working_dir
+            .strip_prefix(&base)
+            .ok()
+            .and_then(StdPath::to_str)
+            .ok_or_else(|| bad_request("Invalid task directory"))?;
+        project_directory(&base, relative)?;
+    }
+    let id = manager
+        .change_project(change, &base)
+        .await
+        .map_err(|_| bad_request("Invalid project change"))?;
+    let projects = manager.workspace_projects().await.map_err(internal_error)?;
+    Ok(Json(serde_json::json!({"id":id,"projects":projects})))
 }
 
 async fn create_session(
@@ -506,6 +722,57 @@ async fn create_session(
         .await
         .map_err(praxis_error)?;
     Ok((StatusCode::CREATED, Json(session)))
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkspaceTasks {
+    projects: Vec<WorkspaceProject>,
+    workspace_id: WorkspaceId,
+    sessions: Vec<crate::session::session_manager::TaskSummary>,
+}
+
+async fn session_directory(
+    State((runtime, secret)): State<(Arc<PraxisRuntimeHost>, auth::PraxisRuntimeSecret)>,
+    Json(accesses): Json<Vec<praxis_protocol::WorkspaceAccess>>,
+) -> Result<Json<Vec<WorkspaceTasks>>, (StatusCode, String)> {
+    use futures::StreamExt;
+    secret
+        .verify_directory(
+            &accesses,
+            praxis_protocol::UnixMillis(chrono::Utc::now().timestamp_millis()),
+        )
+        .map_err(|status| (status, "Invalid workspace access".to_string()))?;
+    runtime.record_activity().await.map_err(internal_error)?;
+    let rows = futures::stream::iter(accesses)
+        .map(|access| {
+            let runtime = Arc::clone(&runtime);
+            async move {
+                let workspace_id = access.workspace_id;
+                let (server, _) = runtime
+                    .workspace_context(&workspace_id.0)
+                    .await
+                    .ok_or_else(|| (StatusCode::NOT_FOUND, "Workspace not found".to_string()))?;
+                let app = server.runtime_application().await.map_err(internal_error)?;
+                let sessions = app
+                    .task_summaries(&workspace_id)
+                    .await
+                    .map_err(praxis_error)?;
+                Ok(WorkspaceTasks {
+                    projects: app
+                        .project_manager()
+                        .workspace_projects()
+                        .await
+                        .map_err(internal_error)?,
+                    workspace_id,
+                    sessions,
+                })
+            }
+        })
+        .buffered(4)
+        .collect::<Vec<Result<_, (StatusCode, String)>>>()
+        .await;
+    rows.into_iter().collect::<Result<Vec<_>, _>>().map(Json)
 }
 
 async fn list_sessions(
@@ -772,9 +1039,14 @@ async fn read_file(
 
 async fn workspace_diff(
     State(runtime): State<Arc<PraxisRuntimeHost>>,
+    Query(query): Query<WorkspacePathQuery>,
     Path(workspace_id): Path<String>,
 ) -> Result<Json<WorkspaceDiff>, (StatusCode, String)> {
     let (_, workspace_path) = runtime_workspace_context(&runtime, &workspace_id).await?;
+    let workspace_path = match query.path {
+        Some(path) => project_directory(&workspace_path, &path)?,
+        None => workspace_path,
+    };
     collect_workspace_diff(&workspace_path)
         .await
         .map(Json)
@@ -783,10 +1055,15 @@ async fn workspace_diff(
 
 async fn workspace_git_status(
     State(runtime): State<Arc<PraxisRuntimeHost>>,
+    Query(query): Query<WorkspacePathQuery>,
     Path(workspace_id): Path<String>,
-) -> Result<Json<WorkspaceGitStatus>, (StatusCode, String)> {
+) -> Result<Json<Option<WorkspaceGitStatus>>, (StatusCode, String)> {
     let (_, workspace_path) = runtime_workspace_context(&runtime, &workspace_id).await?;
-    collect_workspace_git_status(&workspace_path)
+    let workspace_path = match query.path {
+        Some(path) => project_directory(&workspace_path, &path)?,
+        None => workspace_path,
+    };
+    project_git_status(&workspace_path)
         .await
         .map(Json)
         .map_err(internal_error)
@@ -858,7 +1135,7 @@ async fn list_events(
     State(runtime): State<Arc<PraxisRuntimeHost>>,
     Path(workspace_id): Path<String>,
     Query(query): Query<EventQuery>,
-) -> Result<Json<WorkspaceEventBatch>, (StatusCode, String)> {
+) -> Result<axum::response::Response, (StatusCode, String)> {
     let (server, _) = runtime_workspace_context(&runtime, &workspace_id).await?;
     let workspace_id = WorkspaceId(workspace_id);
     let limit = event_limit(query.limit)?;
@@ -866,11 +1143,23 @@ async fn list_events(
     application
         .ensure_workspace(&workspace_id)
         .map_err(praxis_error)?;
-    application
+    use axum::response::IntoResponse;
+    let batch = application
         .list_workspace_events(query.after_sequence.map(EventSequence), limit)
         .await
-        .map(Json)
-        .map_err(praxis_error)
+        .map_err(praxis_error)?;
+    // Relay forwards the media type but drops Content-Encoding.
+    if query.gzip && batch.events.len() > 8 {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        serde_json::to_writer(&mut encoder, &batch).map_err(internal_error)?;
+        let body = encoder.finish().map_err(internal_error)?;
+        return Ok((
+            [(axum::http::header::CONTENT_TYPE, "application/gzip")],
+            body,
+        )
+            .into_response());
+    }
+    Ok(Json(batch).into_response())
 }
 
 async fn stream_events(
@@ -1697,6 +1986,19 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(detail, "Runtime rejected the request");
         assert!(!detail.contains("service-token"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_access_project_rechecks_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("工程")).unwrap();
+        std::os::unix::fs::symlink(root.join("工程"), root.join("alias")).unwrap();
+        assert!(super::project_directory(root, "工程").is_ok());
+        for path in ["", "..", "/tmp", "alias", ".praxis", ".git", "工程/.."] {
+            assert!(super::project_directory(root, path).is_err());
+        }
     }
 
     #[test]

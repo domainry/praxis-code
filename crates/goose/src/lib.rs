@@ -26,6 +26,7 @@ pub mod hints;
 pub mod hooks;
 pub mod instance_id;
 mod live_voice;
+pub mod local_service;
 pub mod logging;
 pub mod mcp_utils;
 pub mod message_admission;
@@ -44,6 +45,7 @@ pub mod recipe;
 pub mod recipe_deeplink;
 #[cfg(feature = "acp-http")]
 pub mod runtime;
+mod runtime_plugins;
 #[cfg(feature = "acp-http")]
 mod runtime_gateway;
 #[cfg(feature = "acp-http")]
@@ -51,8 +53,6 @@ mod runtime_git;
 #[cfg(feature = "acp-http")]
 mod runtime_metadata;
 pub(crate) mod runtime_monitoring;
-#[cfg(all(feature = "acp-http", unix))]
-mod runtime_postgres;
 pub mod scheduler;
 pub mod scheduler_trait;
 pub mod security;

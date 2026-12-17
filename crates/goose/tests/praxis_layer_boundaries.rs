@@ -517,15 +517,13 @@ fn managed_runtime_seals_global_configuration_before_external_work() {
     let boundary_check = serve
         .find("MANAGED_RUNTIME_PROCESS_BOUNDARY.get().is_some()")
         .expect("Praxis Runtime serve must enforce that the process boundary is installed");
-    let postgres = serve
-        .find("RuntimePostgres::start()")
-        .expect("Praxis Runtime serve must initialize PostgreSQL");
+    assert!(!serve.contains("RuntimePostgres::start()"));
     let host = serve
         .find("PraxisRuntimeHost::new(")
         .expect("Praxis Runtime must initialize its host");
     assert!(
-        boundary_check < postgres && postgres < host,
-        "Praxis Runtime must verify the sealed process boundary before PostgreSQL and host initialization"
+        boundary_check < host,
+        "Praxis Runtime must verify the sealed process boundary before host initialization"
     );
 
     let cli_main = production_source(&manifest.join("../goose-cli/src/main.rs"));
@@ -563,7 +561,7 @@ fn runtime_external_agent_authentication_fails_closed_without_persisting_tokens(
     let codex = production_source(&source_root.join("providers/codex_acp.rs"));
     for required in [
         "cli_auth_credentials_store = \"ephemeral\"",
-        "mcp_oauth_credentials_store = \"disabled\"",
+        "mcp_oauth_credentials_store = \"keyring\"",
         "clear_env: runtime",
         "suppress_diagnostic_content: runtime",
     ] {
@@ -573,12 +571,16 @@ fn runtime_external_agent_authentication_fails_closed_without_persisting_tokens(
         );
     }
     assert!(!codex.contains("cli_auth_credentials_store = \"file\""));
-    assert!(codex.contains("\":workspace_roots\" = { \".\" = \"write\", \".praxis\" = \"deny\" }"));
+    assert!(!codex.contains("mcp_oauth_credentials_store = \"file\""));
+    assert!(codex.contains(r#"default_permissions = "praxis-runtime""#));
+    assert!(!codex.contains("[permissions.praxis-runtime"));
 
     let requirements = fs::read_to_string(
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/runtime/codex-requirements.toml"),
     )
     .unwrap();
+    assert!(requirements.contains(r#"cli_auth_credentials_store = "ephemeral""#));
+    assert!(requirements.contains("[permissions.praxis-runtime.filesystem]"));
     for denied_path in [
         "/home/praxis",
         "/var/lib/praxis",
@@ -588,17 +590,13 @@ fn runtime_external_agent_authentication_fails_closed_without_persisting_tokens(
         "/workspaces/.praxis-runtime",
     ] {
         let runtime_rule = format!("\"{denied_path}\" = \"deny\"");
-        let requirement = format!("\"{denied_path}\"");
         assert!(
-            codex.contains(&runtime_rule),
-            "Codex Runtime profile does not deny {denied_path}"
-        );
-        assert!(
-            requirements.contains(&requirement),
+            requirements.contains(&runtime_rule),
             "Codex managed requirements do not deny {denied_path}"
         );
     }
-    assert!(requirements.contains("\"/workspaces/*/.praxis\""));
+    assert!(requirements
+        .contains("\":workspace_roots\" = { \".\" = \"write\", \".praxis\" = \"deny\" }"));
 
     let authentication = production_source(&source_root.join("acp/coding_agent_authentication.rs"));
     for required in [
@@ -1440,7 +1438,7 @@ fn runtime_application_uses_the_typed_local_state_port() {
     assert_eq!(
         composition.matches(".storage()").count(),
         2,
-        "ACP composition may only initialize PostgreSQL and Provider Inventory"
+        "ACP composition may only initialize SQLite and Provider Inventory"
     );
     for forbidden in [
         "let storage = self.services.session_manager.storage()",

@@ -1,5 +1,5 @@
 pub mod auth;
-mod praxis;
+pub(crate) mod praxis;
 #[cfg(any(feature = "rustls-tls", feature = "native-tls"))]
 pub mod tls;
 

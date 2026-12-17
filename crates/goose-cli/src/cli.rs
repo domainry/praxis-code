@@ -999,6 +999,26 @@ enum Command {
         server: McpCommand,
     },
 
+    /// Run goose as a native local Praxis Code service for personal machines (macOS/Windows/Linux, no container)
+    #[command(
+        name = "local-serve",
+        about = "Run native local Praxis Code HTTP service on 127.0.0.1"
+    )]
+    LocalServe {
+        #[arg(long, default_value = "3291")]
+        port: u16,
+        #[arg(long, help = "Path to file containing per-launch bearer token")]
+        token_file: PathBuf,
+        #[arg(long, help = "Local Praxis data directory")]
+        data_dir: PathBuf,
+        #[arg(long, help = "Bound enterprise tenant ID")]
+        tenant_id: Option<String>,
+        #[arg(long, help = "Bound enterprise user ID")]
+        user_id: Option<String>,
+        #[arg(long, help = "Bound personal device ID")]
+        device_id: Option<String>,
+    },
+
     /// Run goose as an ACP (Agent Client Protocol) agent
     #[command(about = "Run goose as an ACP agent server on stdio")]
     Acp {
@@ -1493,6 +1513,7 @@ fn get_command_name(command: &Option<Command>) -> &'static str {
         Some(Command::Info { .. }) => "info",
         #[cfg(feature = "bundled-mcp")]
         Some(Command::Mcp { .. }) => "mcp",
+        Some(Command::LocalServe { .. }) => "local-serve",
         Some(Command::Acp { .. }) => "acp",
         #[cfg(feature = "roaming")]
         Some(Command::Roam { .. }) => "roam",
@@ -2993,6 +3014,45 @@ pub async fn cli() -> anyhow::Result<()> {
         Some(Command::Info { verbose, check }) => handle_info(verbose, check).await,
         #[cfg(feature = "bundled-mcp")]
         Some(Command::Mcp { server }) => handle_mcp_command(server).await,
+        Some(Command::LocalServe {
+            port,
+            token_file,
+            data_dir,
+            tenant_id,
+            user_id,
+            device_id,
+        }) => {
+            let token = std::fs::read_to_string(&token_file)
+                .map_err(|e| anyhow::anyhow!("failed to read bearer token file: {e}"))?
+                .trim()
+                .to_string();
+            let initial_grant = match (tenant_id, user_id, device_id) {
+                (Some(t), Some(u), Some(d)) => {
+                    Some(goose::local_service::codex_runner::LocalDeviceGrant {
+                        tenant_id: t,
+                        user_id: u,
+                        device_id: d,
+                        grant_id: None,
+                        control_url: None,
+                        control_bearer_token: None,
+                        authorized_model_routes: vec![],
+                        approved_plugins: vec![],
+                        require_tool_approval: true,
+                        expires_at_unix: goose::local_service::codex_runner::now_unix_secs() + 28_800,
+                        revoked: false,
+                    })
+                }
+                _ => None,
+            };
+            goose::local_service::serve(goose::local_service::LocalServiceConfig {
+                port,
+                bearer_token: token,
+                data_dir,
+                initial_grant,
+            })
+            .await?;
+            Ok(())
+        }
         Some(Command::Acp {
             builtins,
             enable_scheduler,
@@ -3044,9 +3104,9 @@ pub async fn cli() -> anyhow::Result<()> {
                         "PRAXIS_ADMISSION_TRUST_BUNDLE_FILE is required for Praxis Runtime"
                     )
                 })?;
-            let message_admission = Some(crate::runtime_admission::load_signed_artifact_admission(
+            let message_admission = crate::runtime_admission::load_signed_artifact_admission(
                 admission_trust_bundle.as_path(),
-            )?);
+            )?;
             goose::runtime::serve(goose::runtime::PraxisRuntimeConfig {
                 bootstrap,
                 message_admission,

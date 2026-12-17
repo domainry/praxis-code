@@ -7,19 +7,25 @@ default_permissions = "praxis-runtime"
 allow_managed_hooks_only = true
 allow_browser_and_computer_use = false
 allow_remote_control = false
-allow_local = false
 
 [allowed_permission_profiles]
 praxis-runtime = true
 
-[permissions.filesystem]
-deny_read = [
-  "/home/praxis",
-  "/var/lib/praxis",
-  "/run/praxis-runtime",
-  "/tmp/praxis-postgres",
-  "/run/secrets",
-  "/var/run/secrets",
-  "/workspaces/.praxis-runtime",
-  "/workspaces/*/.praxis",
-]
+[permissions.praxis-runtime.filesystem]
+":minimal" = "read"
+# Bubblewrap re-executes the native Codex binary inside the minimal filesystem.
+"/opt/praxis-coding-agents/node_modules/@openai/codex-linux-arm64/vendor/aarch64-unknown-linux-musl/bin/codex" = "read"
+"/opt/praxis-coding-agents/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex" = "read"
+":workspace_roots" = { "." = "write", ".praxis" = "deny" }
+"/home/praxis" = "deny"
+# D03/D04: Expose only controlled, read-only personal skills and CLI prefix while keeping HOME denied.
+"/home/praxis/.agents/skills" = "read"
+"/home/praxis/.local/praxis-cli" = "read"
+"/var/lib/praxis" = "deny"
+"/run/praxis-runtime" = "deny"
+"/run/secrets" = "deny"
+"/var/run/secrets" = "deny"
+"/workspaces/.praxis-runtime" = "deny"
+
+[permissions.praxis-runtime.network]
+enabled = false

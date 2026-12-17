@@ -6,7 +6,7 @@ use praxis_protocol::{
     RunStatusFact, RuntimeFactData, RuntimeStatusFact, SessionId, WorkspaceEvent,
     WorkspaceEventData, WorkspaceId, WorkspaceStatusFact,
 };
-use sqlx::{Postgres, Row, Transaction};
+use sqlx::{Row, Sqlite, Transaction};
 
 const MAXIMUM_RUNTIME_FACT_BYTES: usize = 4 * 1024;
 
@@ -73,7 +73,7 @@ fn runtime_fact_kind(fact: &RuntimeFact) -> &'static str {
 }
 
 pub(super) async fn append_runtime_fact_in_transaction(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Transaction<'_, Sqlite>,
     event: &WorkspaceEvent,
 ) -> Result<()> {
     let Some(fact) = runtime_fact_from_event(event) else {
@@ -129,13 +129,13 @@ impl SessionStorage {
         .bind(&workspace_id.0)
         .bind(i64::try_from(after.unwrap_or(EventSequence(0)).0)?)
         .bind(i64::from(limit))
-        .fetch_all(self.pool().await?)
+        .fetch_all(self.read_pool().await?)
         .await?;
         rows.into_iter().map(runtime_fact_from_row).collect()
     }
 }
 
-fn runtime_fact_from_row(row: sqlx::postgres::PgRow) -> Result<RuntimeFact> {
+fn runtime_fact_from_row(row: sqlx::sqlite::SqliteRow) -> Result<RuntimeFact> {
     let fact: RuntimeFact = serde_json::from_str(&row.try_get::<String, _>("fact_json")?)?;
     let sequence = u64::try_from(row.try_get::<i64, _>("source_event_seq")?)?;
     let session_id = row

@@ -421,6 +421,9 @@ pub(crate) struct RuntimeApplicationConfig {
 
 #[cfg(feature = "acp-http")]
 pub(crate) struct RuntimeApplication {
+    model_changes: std::sync::Mutex<
+        std::collections::HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>,
+    >,
     services: Arc<StateMachineServices>,
     local_state: RuntimeLocalState,
     builtin_selection: AcpBuiltinSelection,
@@ -446,6 +449,7 @@ impl RuntimeApplication {
             builtin_selection,
             session_cwd,
             route,
+            model_changes: Default::default(),
             attachment_id: NEXT_ATTACHMENT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             message_admission,
         }
@@ -463,7 +467,7 @@ pub fn acp_services_config(
     disable_session_naming: bool,
     goose_platform: GoosePlatform,
 ) -> StateMachineServicesConfig {
-    // Eagerly initialize the PostgreSQL pool so it's ready when providers/sessions need it.
+    // Eagerly initialize the SQLite pool so it's ready when providers/sessions need it.
     let storage = session_manager.storage().clone();
     tokio::spawn(async move {
         let _ = storage.pool().await;

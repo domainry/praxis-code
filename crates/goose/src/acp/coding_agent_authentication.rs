@@ -189,7 +189,8 @@ fn validate_codex_browser_authorization_url(value: &str) -> Result<String> {
                 !value.is_empty()
                     && value.len() <= MAX_AUTHENTICATION_CHALLENGE_ID_BYTES
                     && value.bytes().all(|byte| {
-                        byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')
+                        byte.is_ascii_alphanumeric()
+                            || matches!(byte, b'-' | b'_' | b'.' | b'@' | b'/')
                     })
             }),
         "Codex browser login is missing required parameters"
@@ -205,6 +206,7 @@ struct AuthenticationState {
     status: CodingAgentAuthenticationStatus,
     pending: Option<oneshot::Sender<CodingAgentAuthenticationDecision>>,
     browser_callback_state: Option<String>,
+    attempt: u64,
 }
 
 pub struct CodingAgentAuthenticationManager {
@@ -224,6 +226,7 @@ impl CodingAgentAuthenticationManager {
                 },
                 pending: None,
                 browser_callback_state: None,
+                attempt: 0,
             }),
         }
     }
@@ -232,13 +235,64 @@ impl CodingAgentAuthenticationManager {
         self.state.lock().unwrap().status.clone()
     }
 
-    pub fn begin(&self) {
+    pub fn method(&self) -> String {
+        self.state.lock().unwrap().status.method.clone()
+    }
+
+    pub fn set_method(&self, method: &str) -> Result<CodingAgentAuthenticationStatus> {
+        ensure!(
+            matches!(method, "chat-gpt" | "chat-gpt-device-code"),
+            "Unsupported Codex authentication method"
+        );
+        let (pending, cancelled_browser_state, status) = {
+            let mut state = self.state.lock().unwrap();
+            if state.status.state == CodingAgentAuthenticationState::Authenticated {
+                state.status.method = method.to_string();
+                return Ok(state.status.clone());
+            }
+            let pending = state.pending.take();
+            let cancelled_browser_state = state.browser_callback_state.take();
+            state.attempt = state.attempt.wrapping_add(1);
+            state.status.method = method.to_string();
+            state.status.state = CodingAgentAuthenticationState::Idle;
+            state.status.challenge = None;
+            state.status.error = None;
+            (pending, cancelled_browser_state, state.status.clone())
+        };
+        if let Some(pending) = pending {
+            let _ = pending.send(CodingAgentAuthenticationDecision::Cancel);
+        }
+        if let Some(callback_state) = cancelled_browser_state {
+            tokio::spawn(async move {
+                let client = reqwest::Client::builder()
+                    .no_proxy()
+                    .timeout(std::time::Duration::from_secs(10))
+                    .build();
+                if let Ok(client) = client {
+                    let mut callback_url =
+                        reqwest::Url::parse("http://127.0.0.1:1455/auth/callback")
+                            .expect("fixed Codex callback URL must parse");
+                    callback_url.query_pairs_mut().extend_pairs([
+                        ("error", "access_denied"),
+                        ("error_description", "Praxis Code login method changed"),
+                        ("state", callback_state.as_str()),
+                    ]);
+                    let _ = client.get(callback_url).send().await;
+                }
+            });
+        }
+        Ok(status)
+    }
+
+    pub fn begin(&self) -> u64 {
         let mut state = self.state.lock().unwrap();
         state.pending.take();
+        state.attempt = state.attempt.wrapping_add(1);
         state.status.state = CodingAgentAuthenticationState::Authenticating;
         state.status.challenge = None;
         state.status.error = None;
         state.browser_callback_state = None;
+        state.attempt
     }
 
     pub async fn request_user(
@@ -292,7 +346,7 @@ impl CodingAgentAuthenticationManager {
                 state.status.state,
                 CodingAgentAuthenticationState::AwaitingUser
                     | CodingAgentAuthenticationState::Authenticating
-            ) && state.status.challenge.is_some(),
+            ) && state.browser_callback_state.is_some(),
             "Codex browser login is not awaiting a callback"
         );
         ensure!(
@@ -335,6 +389,7 @@ impl CodingAgentAuthenticationManager {
         match decision {
             CodingAgentAuthenticationDecision::Accept => {
                 state.status.state = CodingAgentAuthenticationState::Authenticating;
+                state.status.challenge = None;
             }
             CodingAgentAuthenticationDecision::Cancel => {
                 state.status.state = CodingAgentAuthenticationState::Failed;
@@ -366,6 +421,23 @@ impl CodingAgentAuthenticationManager {
             });
         }
         Ok(status)
+    }
+
+    pub fn finish_attempt(&self, attempt: u64, succeeded: bool) {
+        let mut state = self.state.lock().unwrap();
+        if state.attempt != attempt {
+            return;
+        }
+        state.pending.take();
+        state.status.challenge = None;
+        state.browser_callback_state = None;
+        if succeeded {
+            state.status.state = CodingAgentAuthenticationState::Authenticated;
+            state.status.error = None;
+        } else {
+            state.status.state = CodingAgentAuthenticationState::Failed;
+            state.status.error = Some("Codex login failed".to_string());
+        }
     }
 
     pub fn authenticated(&self) {
@@ -430,7 +502,15 @@ impl ExternalAgentAuthenticationSession for CodingAgentAuthenticationManager {
         CodingAgentAuthenticationManager::status(self)
     }
 
-    fn begin(&self) {
+    fn method(&self) -> String {
+        CodingAgentAuthenticationManager::method(self)
+    }
+
+    fn set_method(&self, method: &str) -> Result<CodingAgentAuthenticationStatus> {
+        CodingAgentAuthenticationManager::set_method(self, method)
+    }
+
+    fn begin(&self) -> u64 {
         CodingAgentAuthenticationManager::begin(self)
     }
 
@@ -455,6 +535,10 @@ impl ExternalAgentAuthenticationSession for CodingAgentAuthenticationManager {
         CodingAgentAuthenticationManager::authorize_browser_callback(self, callback_state)
     }
 
+    fn finish_attempt(&self, attempt: u64, succeeded: bool) {
+        CodingAgentAuthenticationManager::finish_attempt(self, attempt, succeeded)
+    }
+
     fn authenticated(&self) {
         CodingAgentAuthenticationManager::authenticated(self)
     }
@@ -469,6 +553,11 @@ pub fn runtime_browser_open_socket_path(codex_home: &Path) -> PathBuf {
 }
 
 pub fn runtime_codex_home(workspace_path: &Path) -> Result<PathBuf> {
+    // Sessions can start below a workspace, including directories with Unicode names.
+    let workspace_path = workspace_path
+        .ancestors()
+        .find(|p| p.parent() == Some(Path::new("/workspaces")))
+        .unwrap_or(workspace_path);
     workspace_path
         .file_name()
         .and_then(|value| value.to_str())
@@ -600,6 +689,44 @@ mod tests {
             CodingAgentAuthenticationState::Authenticating
         );
         assert!(manager.authorize_browser_callback("other-state").is_err());
+    }
+
+    #[test]
+    fn browser_authorization_accepts_scoped_package_originator() {
+        let manager = CodingAgentAuthenticationManager::new("codex-acp", "chat-gpt");
+        manager.begin();
+        let mut url = Url::parse("https://auth.openai.com/oauth/authorize").unwrap();
+        url.query_pairs_mut().extend_pairs([
+            ("response_type", "code"),
+            ("client_id", CODEX_OAUTH_CLIENT_ID),
+            ("redirect_uri", CODEX_BROWSER_CALLBACK_URL),
+            ("scope", CODEX_OAUTH_SCOPE),
+            (
+                "code_challenge",
+                "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ",
+            ),
+            ("code_challenge_method", "S256"),
+            ("id_token_add_organizations", "true"),
+            ("codex_cli_simplified_flow", "true"),
+            ("state", "state-scoped"),
+            ("originator", "@agentclientprotocol/codex-acp"),
+        ]);
+        manager.request_browser(url.into()).unwrap();
+        assert_eq!(
+            manager.status().state,
+            CodingAgentAuthenticationState::AwaitingUser
+        );
+    }
+
+    #[test]
+    fn authentication_method_allows_only_supported_codex_methods() {
+        let manager = CodingAgentAuthenticationManager::new("codex-acp", "chat-gpt");
+        assert_eq!(manager.method(), "chat-gpt");
+        let status = manager.set_method("chat-gpt-device-code").unwrap();
+        assert_eq!(status.method, "chat-gpt-device-code");
+        assert_eq!(manager.method(), "chat-gpt-device-code");
+        assert!(manager.set_method("api-key").is_err());
+        assert!(manager.set_method("arbitrary").is_err());
     }
 
     #[test]

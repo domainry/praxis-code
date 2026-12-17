@@ -28,7 +28,7 @@ use zeroize::Zeroizing;
 
 const GATEWAY_PROVIDER_NAME: &str = "praxis-gateway";
 const GATEWAY_REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
-const IDENTITY_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+const DEFAULT_GATEWAY_MAX_OUTPUT_TOKENS: i32 = 2048;
 const MODEL_GATEWAY_AUDIENCE: &str = "praxis-llm-gateway";
 const RUNTIME_AUDIENCE: &str = "praxis-runtime";
 const RUNTIME_CONTROL_CAPABILITY: &str = "code.runtime.execute";
@@ -112,6 +112,7 @@ impl RuntimeIdentityPrincipal {
         access: RuntimePrincipalAccess,
         signing_key: Ed25519KeyPair,
         bootstrap_exchange_endpoint: &str,
+        client: reqwest::Client,
     ) -> Result<Self> {
         validate_runtime_dpop_access_token(&access.dpop_access_token)?;
         ensure!(
@@ -129,19 +130,6 @@ impl RuntimeIdentityPrincipal {
         );
         let mut audience_endpoint = endpoint.clone();
         audience_endpoint.set_path("/praxis/public/runtime-principals/exchange-audience");
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(IDENTITY_REQUEST_TIMEOUT)
-            .no_gzip()
-            .no_brotli()
-            .no_deflate()
-            .no_zstd();
-        let client = if endpoint.scheme() == "http" {
-            client.no_proxy()
-        } else {
-            client.https_only(true)
-        }
-        .build()?;
         let public_key = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .encode(signing_key.public_key().as_ref());
         Ok(Self {
@@ -301,6 +289,28 @@ impl RuntimeIdentityPrincipal {
     }
 }
 
+fn inspect_request_target(
+    request: reqwest::RequestBuilder,
+    expected_method: reqwest::Method,
+    expected_request_uri: &str,
+) -> Result<reqwest::RequestBuilder> {
+    // Git requests carry a single-use stream. Inspect the actual request without
+    // cloning or buffering its body, then return it with the original client.
+    let (client, built) = request.build_split();
+    let inspected = built?;
+    ensure!(
+        inspected.method() == expected_method
+            && inspected.url().as_str() == expected_request_uri
+            && !inspected
+                .headers()
+                .contains_key(reqwest::header::AUTHORIZATION)
+            && !inspected.headers().contains_key("dpop"),
+        "Gateway request target or credential headers are invalid"
+    );
+
+    Ok(reqwest::RequestBuilder::from_parts(client, inspected))
+}
+
 impl RuntimeGatewayPrincipal {
     fn from_parts(access: RuntimePrincipalAccess, proof_key: Arc<RuntimeProofKey>) -> Self {
         let public_key = base64::engine::general_purpose::URL_SAFE_NO_PAD
@@ -334,20 +344,8 @@ impl RuntimeGatewayPrincipal {
         expected_request_uri: &str,
         proof_uri: &str,
     ) -> Result<reqwest::RequestBuilder> {
-        let inspected = request
-            .try_clone()
-            .ok_or_else(|| anyhow::anyhow!("Gateway request cannot be inspected"))?
-            .build()?;
-        ensure!(
-            inspected.method() == expected_method
-                && inspected.url().as_str() == expected_request_uri
-                && !inspected
-                    .headers()
-                    .contains_key(reqwest::header::AUTHORIZATION)
-                && !inspected.headers().contains_key("dpop"),
-            "Gateway request target or credential headers are invalid"
-        );
-
+        let request =
+            inspect_request_target(request, expected_method.clone(), expected_request_uri)?;
         let proof = self.proof(expected_method.as_str(), proof_uri)?;
         Ok(request
             .header(
@@ -431,6 +429,9 @@ impl Provider for PraxisGatewayProvider {
         let mut request_config = model_config.clone();
         request_config.supports_vision = Some(self.supports_vision);
         request_config.reasoning = Some(self.supports_reasoning);
+        if request_config.max_tokens.is_none() {
+            request_config.max_tokens = Some(DEFAULT_GATEWAY_MAX_OUTPUT_TOKENS);
+        }
         request_config.request_headers = Some(HashMap::from([
             (
                 "X-Praxis-Request-ID".to_string(),
@@ -540,6 +541,7 @@ pub(crate) fn create_provider(
     let mut model = ModelConfig::new(route.route_key.trim());
     model.supports_vision = Some(supports_vision);
     model.reasoning = Some(supports_reasoning);
+    model.max_tokens = Some(DEFAULT_GATEWAY_MAX_OUTPUT_TOKENS);
     Ok((Arc::new(provider), model))
 }
 
@@ -692,6 +694,44 @@ mod tests {
         CodingAgentMode, RuntimeModelCapability, RuntimeModelInvocationProtocol,
         RuntimeNativeModelRoute,
     };
+
+    #[tokio::test]
+    async fn git_stream_inspection_preserves_body_and_checks_target() {
+        use reqwest::{Body, Client, Method};
+        let client = Client::new();
+        let url = "https://git.example.test/api/git/v1/repositories/a/git-upload-pack";
+        let streamed = || {
+            client.post(url).body(Body::wrap_stream(
+                axum::body::Body::from("git payload").into_data_stream(),
+            ))
+        };
+        let mut request = super::inspect_request_target(streamed(), Method::POST, url)
+            .unwrap()
+            .build()
+            .unwrap();
+        let bytes = axum::body::to_bytes(
+            axum::body::Body::new(request.body_mut().take().unwrap()),
+            64,
+        )
+        .await
+        .unwrap();
+        assert_eq!(&bytes[..], b"git payload");
+        assert!(super::inspect_request_target(streamed(), Method::GET, url).is_err());
+        assert!(super::inspect_request_target(
+            streamed(),
+            Method::POST,
+            "https://git.example.test/other"
+        )
+        .is_err());
+        for header in ["Authorization", "DPoP"] {
+            assert!(super::inspect_request_target(
+                streamed().header(header, "unexpected"),
+                Method::POST,
+                url
+            )
+            .is_err());
+        }
+    }
 
     fn route(origin: &str) -> RuntimeNativeModelRoute {
         RuntimeNativeModelRoute {

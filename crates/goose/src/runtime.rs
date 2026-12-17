@@ -59,9 +59,13 @@ const MAX_RUNTIME_PRINCIPAL_TTL_MILLIS: i64 = 60 * 60 * 1000;
 const MAX_RUNTIME_BOOTSTRAP_SECRET_BYTES: usize = 16 * 1024;
 static MANAGED_RUNTIME_PROCESS_BOUNDARY: OnceLock<()> = OnceLock::new();
 
+/// Bind admission to the principal authenticated by Identity, never to request fields.
+pub type RuntimeAdmissionFactory =
+    Box<dyn FnOnce(&str, &str) -> Arc<dyn crate::message_admission::MessageAdmission> + Send>;
+
 pub struct PraxisRuntimeConfig {
     pub bootstrap: RuntimeBootstrap,
-    pub message_admission: Option<Arc<dyn crate::message_admission::MessageAdmission>>,
+    pub message_admission: RuntimeAdmissionFactory,
     pub development_gateway_host: Option<String>,
     pub development_git_broker_host: Option<String>,
 }
@@ -125,7 +129,7 @@ pub(crate) struct PraxisRuntimeHost {
     command_gate: Mutex<()>,
     metadata: RuntimeMetadataStore,
     principal: RuntimePrincipal,
-    message_admission: Option<Arc<dyn crate::message_admission::MessageAdmission>>,
+    message_admission: Arc<dyn crate::message_admission::MessageAdmission>,
     development_gateway_host: Option<String>,
     development_git_broker_host: Option<String>,
 }
@@ -135,7 +139,7 @@ impl PraxisRuntimeHost {
         runtime_id: praxis_protocol::RuntimeId,
         runtime_owner_key: praxis_protocol::RuntimeOwnerKey,
         identity: RuntimeIdentityBootstrap,
-        message_admission: Option<Arc<dyn crate::message_admission::MessageAdmission>>,
+        message_admission: RuntimeAdmissionFactory,
         development_gateway_host: Option<String>,
         development_git_broker_host: Option<String>,
     ) -> Result<Self> {
@@ -146,6 +150,10 @@ impl PraxisRuntimeHost {
             workspaces_root.display()
         );
         let principal = exchange_runtime_identity(runtime_id.clone(), identity).await?;
+        let message_admission = {
+            let access = principal.identity.access().await?;
+            message_admission(&access.tenant_id, &access.user_id)
+        };
         crate::runtime_monitoring::global_monitoring().record_dependency(
             crate::runtime_monitoring::RuntimeDependencyKind::IdentityPrincipal,
             true,
@@ -216,11 +224,7 @@ impl PraxisRuntimeHost {
                 None
             };
             self.metadata
-                .delete_workspace_and_complete(
-                    &request.workspace_id.0,
-                    request.delete_data,
-                    &result,
-                )
+                .delete_workspace_and_complete(&request.workspace_id.0, &result)
                 .await?;
             if let Some(tombstone) = tombstone {
                 remove_deletion_tombstone(&tombstone).await?;
@@ -424,22 +428,28 @@ impl PraxisRuntimeHost {
             provider,
             model,
             mode,
-            authentication,
+            context,
         } = route;
+        let authentication = context.external_agent_authentication();
         let state_directory = ensure_runtime_state_directory(&workspace_path)?;
+        let builtins = match &provider {
+            crate::acp::server::RuntimeApplicationProvider::ExternalAgent(_) => {
+                AcpBuiltinSelection::from_requested(vec!["developer".to_string()])
+            }
+            crate::acp::server::RuntimeApplicationProvider::NativeModel(_) => {
+                AcpBuiltinSelection::from_requested(Vec::new())
+            }
+        };
         let server = Arc::new(AcpServer::new_runtime_workspace(
             AcpServerFactoryConfig {
-                builtins: AcpBuiltinSelection::from_requested(vec!["developer".to_string()]),
+                builtins,
                 config_dir: Paths::config_dir(),
                 goose_platform: GoosePlatform::PraxisRuntime,
                 additional_source_roots: Vec::new(),
                 session_cwd: Some(workspace_path.clone()),
                 enable_scheduler: false,
-                message_admission: self.message_admission.clone(),
-                provider_creation_context:
-                    ProviderCreationContext::with_external_agent_authentication(
-                        authentication.clone(),
-                    ),
+                message_admission: Some(self.message_admission.clone()),
+                provider_creation_context: context,
             },
             state_directory,
             RuntimeApplicationConfig {
@@ -572,7 +582,7 @@ impl PraxisRuntimeHost {
         };
         if let Err(error) = self
             .metadata
-            .delete_workspace_and_complete(&request.workspace_id.0, request.delete_data, &result)
+            .delete_workspace_and_complete(&request.workspace_id.0, &result)
             .await
         {
             if let Some(tombstone) = tombstone.as_ref() {
@@ -669,7 +679,7 @@ impl PraxisRuntimeHost {
             active_workspaces: entries.len() as u64,
             prepared_providers: self.provider_preparations.count().await,
             counts,
-            message_admission_configured: self.message_admission.is_some(),
+            message_admission_configured: true,
         })
     }
 
@@ -759,7 +769,7 @@ struct ValidatedWorkspaceRoute {
     provider: crate::acp::server::RuntimeApplicationProvider,
     model: oi_kit_providers::model::ModelConfig,
     mode: GooseMode,
-    authentication: Option<Arc<dyn ExternalAgentAuthenticationSession>>,
+    context: ProviderCreationContext,
 }
 
 pub fn install_managed_runtime_process_boundary() -> Result<()> {
@@ -778,9 +788,12 @@ pub fn install_managed_runtime_process_boundary() -> Result<()> {
         .map_err(|_| anyhow::anyhow!("Praxis Runtime process boundary is already installed"))
 }
 
-pub(crate) fn managed_database_active() -> bool {
-    MANAGED_RUNTIME_PROCESS_BOUNDARY.get().is_some()
-}
+#[cfg(unix)]
+mod member_egress;
+#[cfg(all(test, unix))]
+mod identity_wire;
+#[cfg(unix)]
+mod member_ingress;
 
 #[cfg(unix)]
 pub async fn serve(config: PraxisRuntimeConfig) -> Result<()> {
@@ -792,7 +805,7 @@ pub async fn serve(config: PraxisRuntimeConfig) -> Result<()> {
         MANAGED_RUNTIME_PROCESS_BOUNDARY.get().is_some(),
         "Praxis Runtime process boundary must be installed before service startup"
     );
-    let mut postgres = crate::runtime_postgres::RuntimePostgres::start().await?;
+    let member_bridge = member_egress::start().await?;
     let message_admission = config.message_admission;
     let development_gateway_host = config
         .development_gateway_host
@@ -832,6 +845,9 @@ pub async fn serve(config: PraxisRuntimeConfig) -> Result<()> {
         )
         .await?,
     );
+    let member_key = member_bridge.as_ref()
+        .map(|_| member_ingress::derive_key(&access_secret))
+        .transpose()?;
     let router = create_praxis_router(
         host,
         access_secret,
@@ -844,25 +860,22 @@ pub async fn serve(config: PraxisRuntimeConfig) -> Result<()> {
         .map(HeaderValue::from_static)
         .collect(),
     );
-    let address = SocketAddr::from(([0, 0, 0, 0], praxis_protocol::RUNTIME_SERVICE_PORT));
+    let ip = if member_key.is_some() { [127, 0, 0, 1] } else { [0, 0, 0, 0] };
+    let address = SocketAddr::from((ip, praxis_protocol::RUNTIME_SERVICE_PORT));
     let listener = tokio::net::TcpListener::bind(address).await?;
+    let _ingress = member_key.map(|key| member_ingress::start(key, address.port()));
     tracing::info!("Starting Praxis Runtime");
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let server = axum::serve(
         listener,
         router.into_make_service_with_connect_info::<SocketAddr>(),
     );
-    tokio::select! {
-        result = server => {
-            postgres.shutdown().await?;
-            result.map_err(Into::into)
-        }
-        _ = terminate.recv() => postgres.shutdown().await,
-        result = postgres.wait() => {
-            result?;
-            anyhow::bail!("Runtime PostgreSQL stopped");
-        }
-    }
+    server
+        .with_graceful_shutdown(async move {
+            terminate.recv().await;
+        })
+        .await?;
+    Ok(())
 }
 
 #[cfg(not(unix))]
@@ -933,9 +946,15 @@ fn validate_workspace_policy(revision: &str, policy: &RuntimeWorkspacePolicy) ->
                 "Runtime Workspace external Agent route is incomplete"
             );
         }
-        RuntimeExecutionRoute::NativeModel(_) => anyhow::bail!(
-            "Praxis Runtime native Model execution is disabled until Developer Tool isolation is implemented"
-        ),
+        RuntimeExecutionRoute::NativeModel(route) => {
+            anyhow::ensure!(
+                !route.gateway_origin.trim().is_empty()
+                    && !route.route_key.trim().is_empty()
+                    && !route.route_revision.trim().is_empty()
+                    && !route.capabilities.is_empty(),
+                "Runtime Workspace native Model route is incomplete"
+            );
+        }
     }
     Ok(())
 }
@@ -980,7 +999,7 @@ async fn validate_workspace_route(
                 ),
                 model: entry.normalize_model_config(model)?,
                 mode: coding_agent_mode(route.mode),
-                authentication: preparation.authentication(),
+                context: preparation.context,
             })
         }
         RuntimeExecutionRoute::NativeModel(route) => {
@@ -996,7 +1015,7 @@ async fn validate_workspace_route(
                 provider: crate::acp::server::RuntimeApplicationProvider::NativeModel(provider),
                 model,
                 mode: coding_agent_mode(route.mode),
-                authentication: None,
+                context: ProviderCreationContext::default(),
             })
         }
     }
@@ -1341,6 +1360,15 @@ fn valid_runtime_identity_identifier(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'-'))
 }
 
+// Identity encodes a SHA-256 digest as unpadded base64url. Its first
+// character can be '-' or '_', unlike the first character of an identifier.
+fn valid_fencing_revision(value: &str) -> bool {
+    value.len() == 43
+        && base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(value)
+            .is_ok_and(|digest| digest.len() == 32)
+}
+
 fn valid_runtime_bootstrap_secret(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= MAX_RUNTIME_BOOTSTRAP_SECRET_BYTES
@@ -1351,6 +1379,32 @@ fn valid_runtime_bootstrap_secret(value: &str) -> bool {
 async fn exchange_runtime_identity(
     expected_runtime_id: praxis_protocol::RuntimeId,
     identity: RuntimeIdentityBootstrap,
+) -> Result<RuntimePrincipal> {
+    let client = identity_client(&identity)?.build()?;
+    exchange_with_client(expected_runtime_id, identity, client).await
+}
+
+// Bootstrap, renewal and audience exchange use the same TLS and proxy policy.
+fn identity_client(identity: &RuntimeIdentityBootstrap) -> Result<reqwest::ClientBuilder> {
+    let endpoint = reqwest::Url::parse(identity.identity_endpoint.trim())?;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(15))
+        .no_gzip()
+        .no_brotli()
+        .no_deflate()
+        .no_zstd();
+    Ok(if endpoint.scheme() == "http" {
+        client.no_proxy()
+    } else {
+        client.https_only(true)
+    })
+}
+
+async fn exchange_with_client(
+    expected_runtime_id: praxis_protocol::RuntimeId,
+    identity: RuntimeIdentityBootstrap,
+    client: reqwest::Client,
 ) -> Result<RuntimePrincipal> {
     validate_runtime_identity_bootstrap(&identity)?;
     let bootstrap_exchange_endpoint = identity.identity_endpoint.trim().to_string();
@@ -1380,20 +1434,6 @@ async fn exchange_runtime_identity(
     let signature = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .encode(signing_key.sign(proof.as_bytes()).as_ref());
     let bootstrap_secret = Zeroizing::new(identity.bootstrap_secret);
-    let endpoint = reqwest::Url::parse(identity.identity_endpoint.trim())?;
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(std::time::Duration::from_secs(15))
-        .no_gzip()
-        .no_brotli()
-        .no_deflate()
-        .no_zstd();
-    let client = if endpoint.scheme() == "http" {
-        client.no_proxy()
-    } else {
-        client
-    }
-    .build()?;
     let response = client
         .post(identity.identity_endpoint.trim())
         .header(reqwest::header::CACHE_CONTROL, "no-store")
@@ -1420,7 +1460,7 @@ async fn exchange_runtime_identity(
             && exchanged.runtime_id == expected_runtime_id.0
             && exchanged.execution_profile == identity.execution_profile
             && exchanged.audience == identity.audience
-            && valid_runtime_identity_identifier(&exchanged.fencing_revision)
+            && valid_fencing_revision(&exchanged.fencing_revision)
             && !exchanged.access_token.is_empty()
             && valid_runtime_identity_identifier(&exchanged.tenant_id)
             && valid_runtime_identity_identifier(&exchanged.user_id)
@@ -1456,6 +1496,7 @@ async fn exchange_runtime_identity(
         access,
         signing_key,
         &bootstrap_exchange_endpoint,
+        client,
     )?);
     identity.start_renewal();
     Ok(RuntimePrincipal { identity })
@@ -1531,6 +1572,10 @@ fn allowed_runtime_egress_environment(key: &OsStr, value: &OsStr) -> bool {
 
 pub(crate) fn runtime_https_proxy_url(value: &OsStr) -> Option<&str> {
     let value = value.to_str()?;
+    #[cfg(unix)]
+    if value == member_egress::URL {
+        return Some(value);
+    }
     let endpoint = url::Url::parse(value).ok()?;
     let url::Host::Ipv4(address) = endpoint.host()? else {
         return None;
@@ -1582,7 +1627,7 @@ fn forbidden_runtime_environment_key(key: &OsStr) -> bool {
             | "OTEL_RESOURCE_ATTRIBUTES"
             | "SSH_ASKPASS"
             | "SSH_AUTH_SOCK"
-    ) || key == crate::database::CLI_DATABASE_DSN_FILE
+    ) || key == "PRAXIS_CODE_POSTGRES_DSN_FILE"
         || key.starts_with("AWS_")
         || key.starts_with("CLAUDE_CODE_")
         || key.starts_with("CODEX_")
@@ -2421,8 +2466,8 @@ mod tests {
     }
 
     #[test]
-    fn native_model_route_fails_closed_without_a_tool_sandbox() {
-        let error = validate_workspace_policy(
+    fn native_model_route_validates_gateway_route_fields() {
+        validate_workspace_policy(
             "policy-1",
             &RuntimeWorkspacePolicy {
                 execution: RuntimeExecutionRoute::NativeModel(RuntimeNativeModelRoute {
@@ -2437,11 +2482,27 @@ mod tests {
                 workspace_disk_bytes: 1024,
             },
         )
-        .unwrap_err();
+        .unwrap();
 
+        let error = validate_workspace_policy(
+            "policy-1",
+            &RuntimeWorkspacePolicy {
+                execution: RuntimeExecutionRoute::NativeModel(RuntimeNativeModelRoute {
+                    gateway_origin: "".to_string(),
+                    route_key: "coding-primary".to_string(),
+                    route_revision: "revision-1".to_string(),
+                    invocation_protocol: RuntimeModelInvocationProtocol::OpenAiResponses,
+                    capabilities: vec![RuntimeModelCapability::ToolCalling],
+                    mode: CodingAgentMode::Approve,
+                }),
+                repository: None,
+                workspace_disk_bytes: 1024,
+            },
+        )
+        .unwrap_err();
         assert_eq!(
             error.to_string(),
-            "Praxis Runtime native Model execution is disabled until Developer Tool isolation is implemented"
+            "Runtime Workspace native Model route is incomplete"
         );
     }
 

@@ -1,15 +1,16 @@
 use agent_client_protocol::schema::v1::{
     Annotations as AcpAnnotations, AuthMethod, AuthMethodId, AuthenticateRequest,
-    ClientCapabilities, CloseSessionRequest, ContentBlock, ContentChunk, CreateElicitationRequest,
-    CreateElicitationResponse, ElicitationAction, ElicitationCapabilities, ElicitationMode,
-    ElicitationUrlCapabilities, EnvVariable, HttpHeader, ImageContent, InitializeRequest,
-    InitializeResponse, LoadSessionRequest, McpCapabilities, McpServer, McpServerHttp,
-    McpServerStdio, Meta, NewSessionRequest, NewSessionResponse, PromptRequest, PromptResponse,
-    RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse, Role as AcpRole,
-    SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOption,
-    SessionConfigSelectOptions, SessionId, SessionModeState, SessionNotification, SessionUpdate,
-    SetSessionConfigOptionRequest, SetSessionModeRequest, SetSessionModeResponse, StopReason,
-    TextContent, ToolCallContent, ToolCallStatus, ToolKind,
+    CancelNotification, ClientCapabilities, CloseSessionRequest, ContentBlock, ContentChunk,
+    CreateElicitationRequest, CreateElicitationResponse, ElicitationAction,
+    ElicitationCapabilities, ElicitationMode, ElicitationUrlCapabilities, EnvVariable, HttpHeader,
+    ImageContent, InitializeRequest, InitializeResponse, LoadSessionRequest, McpCapabilities,
+    McpServer, McpServerHttp, McpServerStdio, Meta, NewSessionRequest, NewSessionResponse,
+    PromptRequest, PromptResponse, RequestPermissionOutcome, RequestPermissionRequest,
+    RequestPermissionResponse, Role as AcpRole, SessionConfigKind, SessionConfigOption,
+    SessionConfigOptionCategory, SessionConfigSelectOption, SessionConfigSelectOptions, SessionId,
+    SessionModeState, SessionNotification, SessionUpdate, SetSessionConfigOptionRequest,
+    SetSessionModeRequest, SetSessionModeResponse, StopReason, TextContent, ToolCallContent,
+    ToolCallStatus, ToolKind,
 };
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::{Agent, Client, ConnectionTo};
@@ -94,6 +95,7 @@ const EFFORT_CONFIG_OPTION_ID: &str = "effort";
 /// Session request param holding the selected thinking effort.
 pub(super) const THINKING_EFFORT_PARAM: &str = "thinking_effort";
 
+#[derive(Clone)]
 pub struct AcpAuthentication {
     method_id: AuthMethodId,
     meta: Option<Meta>,
@@ -117,6 +119,7 @@ impl AcpAuthentication {
     }
 }
 
+#[derive(Clone)]
 pub struct AcpProviderConfig {
     pub command: PathBuf,
     pub args: Vec<String>,
@@ -143,9 +146,11 @@ pub struct AcpProviderConfig {
 
 enum ClientRequest {
     NewSession {
+        state: Arc<AcpSessionState>,
         response_tx: oneshot::Sender<Result<NewSessionResponse>>,
     },
     LoadSession {
+        previous_id: SessionId,
         session_id: SessionId,
         response_tx: oneshot::Sender<Result<NewSessionResponse>>,
     },
@@ -183,6 +188,8 @@ type ClientLoopFn = Box<
 >;
 
 struct ClientLoopGuard {
+    #[cfg(feature = "acp-http")]
+    models: Option<(String, Vec<String>)>,
     tx: Option<mpsc::Sender<ClientRequest>>,
     cancel_tx: Option<oneshot::Sender<()>>,
     thread: Option<JoinHandle<()>>,
@@ -336,19 +343,30 @@ impl AcpEffortState {
     }
 }
 
-#[derive(Clone)]
-struct AcpSessionState {
-    active_id: Arc<Mutex<Option<SessionId>>>,
-    effort: AcpEffortState,
+/// Owned by the managed provider preparation inside one user's runtime.
+#[derive(Default)]
+pub(crate) struct SharedAcpProcess(TokioMutex<Option<ClientLoopGuard>>);
+#[cfg(feature = "acp-http")]
+impl SharedAcpProcess {
+    pub(crate) fn models(&self) -> Option<(String, Vec<String>)> {
+        let slot = self.0.try_lock().ok()?;
+        let guard = slot.as_ref()?;
+        if guard.tx.as_ref()?.is_closed() {
+            return None;
+        }
+        guard.models.clone()
+    }
 }
 
-impl AcpSessionState {
-    fn new(effort: AcpEffortState) -> Self {
-        Self {
-            active_id: Arc::new(Mutex::new(None)),
-            effort,
-        }
-    }
+type SessionRoutes = Arc<Mutex<HashMap<SessionId, Arc<AcpSessionState>>>>;
+
+struct AcpSessionState {
+    config: AcpProviderConfig,
+    goose_mode: Arc<Mutex<GooseMode>>,
+    prompt_response_tx: Mutex<Option<mpsc::Sender<AcpUpdate>>>,
+    pending_tool_updates: Arc<Mutex<HashMap<String, AccumulatedToolCall>>>,
+    context_size: Arc<AtomicU64>,
+    effort: AcpEffortState,
 }
 
 pub struct AcpProvider {
@@ -387,6 +405,7 @@ pub struct AcpProvider {
     tx: Option<mpsc::Sender<ClientRequest>>,
     cancel_tx: Option<oneshot::Sender<()>>,
     loop_thread: Option<JoinHandle<()>>,
+    shared_process: Option<Arc<SharedAcpProcess>>,
 }
 
 impl std::fmt::Debug for AcpProvider {
@@ -413,10 +432,20 @@ impl AcpProvider {
         goose_mode: GooseMode,
         config: AcpProviderConfig,
     ) -> Result<Self> {
+        Self::connect_scoped(name, goose_mode, config, None).await
+    }
+
+    pub(crate) async fn connect_scoped(
+        name: String,
+        goose_mode: GooseMode,
+        config: AcpProviderConfig,
+        process: Option<Arc<SharedAcpProcess>>,
+    ) -> Result<Self> {
         Self::start(
             name,
             goose_mode,
             config,
+            process,
             Box::new(|cl, rx, init_tx, mut cancel_rx| {
                 Box::pin(async move {
                     tokio::select! {
@@ -441,6 +470,7 @@ impl AcpProvider {
             name,
             goose_mode,
             config,
+            None,
             Box::new(move |cl, mut rx, init_tx, mut cancel_rx| {
                 Box::pin(async move {
                     tokio::select! {
@@ -462,14 +492,14 @@ impl AcpProvider {
         name: String,
         goose_mode: GooseMode,
         config: AcpProviderConfig,
+        process: Option<Arc<SharedAcpProcess>>,
         run: ClientLoopFn,
     ) -> Result<Self> {
         anyhow::ensure!(
             !config.clear_env || config.authentication.is_some(),
             "Praxis Runtime requires short-lived in-band authentication for external Coding Agent Provider {name}"
         );
-        let (tx, rx) = mpsc::channel(32);
-        let (init_tx, init_rx) = oneshot::channel();
+
         let mode_mapping = config.mode_mapping.clone();
         let model_config_option_id = config.model_config_option_id.clone();
         let suppress_diagnostic_content = config.suppress_diagnostic_content;
@@ -486,39 +516,64 @@ impl AcpProvider {
             Arc::new(Mutex::new(HashMap::new()));
         let context_size = Arc::new(AtomicU64::new(0));
         let effort = AcpEffortState::new();
-        let client_loop = AcpClientLoop::new(
-            config,
-            goose_mode_shared.clone(),
-            pending_tool_updates.clone(),
-            context_size.clone(),
-            effort.clone(),
-        );
-        let (cancel_tx, cancel_rx) = oneshot::channel();
-        let loop_thread = spawn_client_loop(run(client_loop, rx, init_tx, cancel_rx));
-        let mut client_loop_guard = ClientLoopGuard {
-            tx: Some(tx),
-            cancel_tx: Some(cancel_tx),
-            thread: Some(loop_thread),
+        let state = Arc::new(AcpSessionState {
+            config: config.clone(),
+            goose_mode: goose_mode_shared.clone(),
+            pending_tool_updates: pending_tool_updates.clone(),
+            context_size: context_size.clone(),
+            effort: effort.clone(),
+            prompt_response_tx: Mutex::new(None),
+        });
+        let mut private = None;
+        let mut shared = match &process {
+            Some(process) => Some(process.0.lock().await),
+            None => None,
         };
-
-        let _init_response = init_rx
-            .await
-            .context("ACP client initialization cancelled")??;
-
-        // Create the ACP session eagerly during connect.
-        let (session_tx, session_rx) = oneshot::channel();
-        client_loop_guard
-            .tx
+        let slot = shared.as_deref_mut().unwrap_or(&mut private);
+        if slot
             .as_ref()
-            .unwrap()
-            .send(ClientRequest::NewSession {
-                response_tx: session_tx,
-            })
-            .await
-            .context("ACP client is unavailable")?;
+            .and_then(|g: &ClientLoopGuard| g.tx.as_ref())
+            .is_none_or(mpsc::Sender::is_closed)
+        {
+            let (tx, rx) = mpsc::channel(32);
+            let (init_tx, init_rx) = oneshot::channel();
+            let (cancel_tx, cancel_rx) = oneshot::channel();
+            let thread = spawn_client_loop(run(AcpClientLoop { config }, rx, init_tx, cancel_rx));
+            let guard = ClientLoopGuard {
+                #[cfg(feature = "acp-http")]
+                models: None,
+                tx: Some(tx),
+                cancel_tx: Some(cancel_tx),
+                thread: Some(thread),
+            };
+            init_rx
+                .await
+                .context("ACP client initialization cancelled")??;
+            *slot = Some(guard);
+        }
+        let tx = slot.as_ref().unwrap().tx.as_ref().unwrap().clone();
+        drop(shared);
+        let (session_tx, session_rx) = oneshot::channel();
+        tx.send(ClientRequest::NewSession {
+            state,
+            response_tx: session_tx,
+        })
+        .await
+        .context("ACP client is unavailable")?;
         let response = session_rx
             .await
             .context("ACP session creation cancelled")??;
+
+        #[cfg(feature = "acp-http")]
+        if let (Some(process), Some(_)) = (&process, &model_config_option_id) {
+            let mut slot = process.0.lock().await;
+            if let Some(guard) = slot
+                .as_mut()
+                .filter(|g| g.tx.as_ref().is_some_and(|sender| sender.same_channel(&tx)))
+            {
+                guard.models = resolve_model_info(&name, &response).ok();
+            }
+        }
 
         let session = AcpSession {
             id: response.session_id.clone(),
@@ -539,9 +594,10 @@ impl AcpProvider {
             effort,
             suppress_diagnostic_content,
             require_permission_confirmation,
-            tx: client_loop_guard.tx.take(),
-            cancel_tx: client_loop_guard.cancel_tx.take(),
-            loop_thread: client_loop_guard.thread.take(),
+            tx: Some(tx),
+            cancel_tx: private.as_mut().and_then(|g| g.cancel_tx.take()),
+            shared_process: process,
+            loop_thread: private.as_mut().and_then(|g| g.thread.take()),
         })
     }
 
@@ -555,6 +611,7 @@ impl AcpProvider {
             .as_ref()
             .unwrap()
             .send(ClientRequest::LoadSession {
+                previous_id: self.acp_session_id(),
                 session_id,
                 response_tx,
             })
@@ -1222,7 +1279,13 @@ impl Provider for AcpProvider {
 
 impl Drop for AcpProvider {
     fn drop(&mut self) {
-        self.tx.take();
+        if let Some(tx) = self.tx.take() {
+            if self.shared_process.is_some() {
+                let _ = tx.try_send(ClientRequest::CloseSession {
+                    session_id: self.acp_session_id(),
+                });
+            }
+        }
         let _cancel_tx = self.cancel_tx.take();
         if let Some(h) = self.loop_thread.take() {
             if h.join().is_err() {
@@ -1234,31 +1297,9 @@ impl Drop for AcpProvider {
 
 struct AcpClientLoop {
     config: AcpProviderConfig,
-    goose_mode: Arc<Mutex<GooseMode>>,
-    prompt_response_tx: Arc<Mutex<Option<mpsc::Sender<AcpUpdate>>>>,
-    pending_tool_updates: Arc<Mutex<HashMap<String, AccumulatedToolCall>>>,
-    context_size: Arc<AtomicU64>,
-    effort: AcpEffortState,
 }
 
 impl AcpClientLoop {
-    fn new(
-        config: AcpProviderConfig,
-        goose_mode: Arc<Mutex<GooseMode>>,
-        pending_tool_updates: Arc<Mutex<HashMap<String, AccumulatedToolCall>>>,
-        context_size: Arc<AtomicU64>,
-        effort: AcpEffortState,
-    ) -> Self {
-        Self {
-            config,
-            goose_mode,
-            prompt_response_tx: Arc::new(Mutex::new(None)),
-            pending_tool_updates,
-            context_size,
-            effort,
-        }
-    }
-
     async fn spawn(
         self,
         mut rx: mpsc::Receiver<ClientRequest>,
@@ -1309,39 +1350,30 @@ impl AcpClientLoop {
         rx: &mut mpsc::Receiver<ClientRequest>,
         init_tx: oneshot::Sender<Result<InitializeResponse>>,
     ) -> Result<()> {
-        let AcpClientLoop {
-            config,
-            goose_mode,
-            prompt_response_tx,
-            pending_tool_updates,
-            context_size,
-            effort,
-        } = self;
+        let config = self.config;
+        let routes = SessionRoutes::default();
         let notification_callback = config.notification_callback.clone();
         let authentication_manager = config.authentication_manager.clone();
         let reverse_modes = reverse_mode_mapping(&config.mode_mapping);
-        let session_state = AcpSessionState::new(effort);
 
         Client
             .builder()
             .on_receive_notification(
                 {
-                    let prompt_response_tx = prompt_response_tx.clone();
-                    let reverse_modes = reverse_modes.clone();
-                    let goose_mode = goose_mode.clone();
-                    let pending_tool_updates = pending_tool_updates.clone();
-                    let context_size = context_size.clone();
-                    let session_state = session_state.clone();
+                    let routes = routes.clone();
                     async move |notification: SessionNotification, _cx| {
-                        let is_active_session =
-                            session_state.active_id.lock().is_ok_and(|active| {
-                                active
-                                    .as_ref()
-                                    .is_none_or(|id| id == &notification.session_id)
-                            });
-                        if !is_active_session {
+                        let Some(session_state) = routes
+                            .lock()
+                            .unwrap()
+                            .get(&notification.session_id)
+                            .cloned()
+                        else {
                             return Ok(());
-                        }
+                        };
+                        let goose_mode = session_state.goose_mode.clone();
+                        let pending_tool_updates = &session_state.pending_tool_updates;
+                        let context_size = &session_state.context_size;
+                        let prompt_response_tx = &session_state.prompt_response_tx;
                         if let Some(ref cb) = notification_callback {
                             cb(notification.clone());
                         }
@@ -1380,24 +1412,25 @@ impl AcpClientLoop {
                             }
                             _ => {}
                         }
-                        if let Some(tx) = prompt_response_tx
+                        let sender = prompt_response_tx
                             .lock()
                             .ok()
-                            .as_ref()
-                            .and_then(|g| g.as_ref())
-                        {
+                            .and_then(|guard| guard.clone());
+                        // ACP dispatches notifications in order. Apply backpressure here,
+                        // after releasing the session lock, so a burst cannot lose deltas.
+                        if let Some(tx) = sender {
                             match notification.update {
                                 SessionUpdate::AgentMessageChunk(ContentChunk {
                                     content: ContentBlock::Text(text),
                                     ..
                                 }) => {
-                                    let _ = tx.try_send(AcpUpdate::Text(text));
+                                    let _ = tx.send(AcpUpdate::Text(text)).await;
                                 }
                                 SessionUpdate::AgentThoughtChunk(ContentChunk {
                                     content: ContentBlock::Text(TextContent { text, .. }),
                                     ..
                                 }) => {
-                                    let _ = tx.try_send(AcpUpdate::Thought(text));
+                                    let _ = tx.send(AcpUpdate::Thought(text)).await;
                                 }
                                 SessionUpdate::ToolCall(tool_call) => {
                                     let id = tool_call.tool_call_id.0.to_string();
@@ -1429,27 +1462,31 @@ impl AcpClientLoop {
                                     // tool_meta for stable categorization, and the
                                     // goose.external_dispatch marker keeps `name` off the
                                     // agent loop's routing/auth paths.
-                                    let _ = tx.try_send(AcpUpdate::ToolCallStart {
-                                        id: id.clone(),
-                                        name: tool_call.title.clone(),
-                                        kind: tool_call.kind,
-                                        raw_input: tool_call.raw_input.clone(),
-                                    });
+                                    let _ = tx
+                                        .send(AcpUpdate::ToolCallStart {
+                                            id: id.clone(),
+                                            name: tool_call.title.clone(),
+                                            kind: tool_call.kind,
+                                            raw_input: tool_call.raw_input.clone(),
+                                        })
+                                        .await;
                                     if let Some(accumulated) = synchronous_accumulated {
                                         let content = if accumulated.content.is_empty() {
                                             None
                                         } else {
                                             Some(accumulated.content)
                                         };
-                                        let _ = tx.try_send(AcpUpdate::ToolCallComplete {
-                                            id,
-                                            raw_output: accumulated.raw_output,
-                                            content,
-                                            is_error: matches!(
-                                                initial_status,
-                                                ToolCallStatus::Failed
-                                            ),
-                                        });
+                                        let _ = tx
+                                            .send(AcpUpdate::ToolCallComplete {
+                                                id,
+                                                raw_output: accumulated.raw_output,
+                                                content,
+                                                is_error: matches!(
+                                                    initial_status,
+                                                    ToolCallStatus::Failed
+                                                ),
+                                            })
+                                            .await;
                                     }
                                 }
                                 SessionUpdate::ToolCallUpdate(update) => {
@@ -1487,12 +1524,14 @@ impl AcpClientLoop {
                                         } else {
                                             Some(accumulated.content)
                                         };
-                                        let _ = tx.try_send(AcpUpdate::ToolCallComplete {
-                                            id,
-                                            raw_output: accumulated.raw_output,
-                                            content,
-                                            is_error: matches!(status, ToolCallStatus::Failed),
-                                        });
+                                        let _ = tx
+                                            .send(AcpUpdate::ToolCallComplete {
+                                                id,
+                                                raw_output: accumulated.raw_output,
+                                                content,
+                                                is_error: matches!(status, ToolCallStatus::Failed),
+                                            })
+                                            .await;
                                     }
                                 }
                                 _ => {}
@@ -1533,11 +1572,18 @@ impl AcpClientLoop {
             )
             .on_receive_request(
                 {
-                    let prompt_response_tx = prompt_response_tx.clone();
+                    let routes = routes.clone();
                     async move |request: RequestPermissionRequest, responder, _connection_cx| {
                         let (response_tx, response_rx) = oneshot::channel();
 
-                        let handler = prompt_response_tx
+                        let route = routes
+                            .lock()
+                            .unwrap()
+                            .get(&request.session_id)
+                            .cloned()
+                            .ok_or_else(agent_client_protocol::Error::internal_error)?;
+                        let handler = route
+                            .prompt_response_tx
                             .lock()
                             .ok()
                             .as_ref()
@@ -1549,10 +1595,11 @@ impl AcpClientLoop {
                             return Err(agent_client_protocol::Error::internal_error());
                         }
 
-                        tx.try_send(AcpUpdate::PermissionRequest {
+                        tx.send(AcpUpdate::PermissionRequest {
                             request: Box::new(request),
                             response_tx,
                         })
+                        .await
                         .map_err(|_| agent_client_protocol::Error::internal_error())?;
 
                         let response = response_rx.await.unwrap_or_else(|_| {
@@ -1564,16 +1611,7 @@ impl AcpClientLoop {
                 agent_client_protocol::on_receive_request!(),
             )
             .connect_with(transport, async move |cx: ConnectionTo<Agent>| {
-                handle_requests(
-                    config,
-                    goose_mode,
-                    cx,
-                    rx,
-                    prompt_response_tx,
-                    session_state,
-                    init_tx,
-                )
-                .await
+                handle_requests(config, cx, rx, routes, init_tx).await
             })
             .await?;
 
@@ -1657,6 +1695,11 @@ async fn spawn_acp_process(config: &AcpProviderConfig) -> Result<Child> {
 
     for (key, value) in &config.env {
         cmd.env(key, value);
+    }
+    if config.clear_env && config.env.iter().any(|(key, _)| key == "CODEX_HOME") {
+        // Never inherit the operator's HOME. keep-id images can have no home
+        // entry for uid 10001, so Codex cannot rely on getpwuid for skills.
+        cmd.env("HOME", crate::runtime_plugins::MEMBER_HOME);
     }
 
     configure_subprocess(&mut cmd);
@@ -1757,11 +1800,9 @@ fn acp_method_error(
 
 async fn handle_requests(
     mut config: AcpProviderConfig,
-    goose_mode: Arc<Mutex<GooseMode>>,
     cx: ConnectionTo<Agent>,
     rx: &mut mpsc::Receiver<ClientRequest>,
-    prompt_response_tx: Arc<Mutex<Option<mpsc::Sender<AcpUpdate>>>>,
-    session_state: AcpSessionState,
+    routes: SessionRoutes,
     init_tx: oneshot::Sender<Result<InitializeResponse>>,
 ) -> Result<(), agent_client_protocol::Error> {
     let mut init_tx = Some(init_tx);
@@ -1787,9 +1828,10 @@ async fn handle_requests(
         })?;
 
     if let Some(authentication) = config.authentication.take() {
-        if let Some(manager) = config.authentication_manager.as_ref() {
-            manager.begin();
-        }
+        let attempt = config
+            .authentication_manager
+            .as_ref()
+            .map(|manager| manager.begin());
         let method_id = authentication.method_id.clone();
         let supported = init_response
             .auth_methods
@@ -1797,8 +1839,10 @@ async fn handle_requests(
             .find(|method| method.id() == &method_id)
             .is_some_and(|method| matches!(method, AuthMethod::Agent(_)));
         if !supported {
-            if let Some(manager) = config.authentication_manager.as_ref() {
-                manager.failed();
+            if let (Some(manager), Some(attempt)) =
+                (config.authentication_manager.as_ref(), attempt)
+            {
+                manager.finish_attempt(attempt, false);
             }
             let message =
                 "ACP agent does not advertise the required authentication method".to_string();
@@ -1811,12 +1855,8 @@ async fn handle_requests(
             .send_request(authentication.into_request())
             .block_task()
             .await;
-        if let Some(manager) = config.authentication_manager.as_ref() {
-            if authentication_result.is_ok() {
-                manager.authenticated();
-            } else {
-                manager.failed();
-            }
+        if let (Some(manager), Some(attempt)) = (config.authentication_manager.as_ref(), attempt) {
+            manager.finish_attempt(attempt, authentication_result.is_ok());
         }
         authentication_result.map_err(|_| {
             let message = format!("ACP {} failed", AGENT_METHOD_NAMES.authenticate);
@@ -1838,11 +1878,13 @@ async fn handle_requests(
         log_undelivered(tx.send(Ok(init_response)), AGENT_METHOD_NAMES.initialize);
     }
 
-    let mut session_ids: Vec<SessionId> = Vec::new();
-
     while let Some(request) = rx.recv().await {
         match request {
-            ClientRequest::NewSession { response_tx } => {
+            ClientRequest::NewSession {
+                state: session_state,
+                response_tx,
+            } => {
+                let config = &session_state.config;
                 let mcp_servers = filter_supported_servers(&config.mcp_servers, &mcp_capabilities);
                 let session = cx
                     .send_request(
@@ -1852,19 +1894,21 @@ async fn handle_requests(
                     .await;
                 let result = match session {
                     Ok(session) => {
-                        *session_state.active_id.lock().unwrap() = Some(session.session_id.clone());
-                        session_ids.push(session.session_id.clone());
+                        routes
+                            .lock()
+                            .unwrap()
+                            .insert(session.session_id.clone(), session_state.clone());
                         if let Some(config_options) = session.config_options.as_deref() {
                             publish_effort_state(&session_state.effort, config_options);
                         }
                         apply_session_config_options(
-                            &config,
+                            config,
                             &cx,
                             session.session_id.clone(),
                             &session_state.effort,
                         )
                         .await?;
-                        apply_session_mode(&config, &goose_mode, &cx, session).await
+                        apply_session_mode(config, &session_state.goose_mode, &cx, session).await
                     }
                     Err(error) => Err(acp_method_error(
                         AGENT_METHOD_NAMES.session_new,
@@ -1875,14 +1919,19 @@ async fn handle_requests(
                 log_undelivered(response_tx.send(result), AGENT_METHOD_NAMES.session_new);
             }
             ClientRequest::LoadSession {
+                previous_id,
                 session_id,
                 response_tx,
             } => {
-                let previous_session_id = session_state
-                    .active_id
-                    .lock()
-                    .unwrap()
-                    .replace(session_id.clone());
+                let Some(session_state) = routes.lock().unwrap().get(&previous_id).cloned() else {
+                    let _ = response_tx.send(Err(anyhow::anyhow!("ACP session unavailable")));
+                    continue;
+                };
+                let config = &session_state.config;
+                if routes.lock().unwrap().contains_key(&session_id) {
+                    let _ = response_tx.send(Err(anyhow::anyhow!("ACP session already attached")));
+                    continue;
+                }
                 let previous_effort_state = replace_effort_state(&session_state.effort, None);
                 let result = if supports_load {
                     let mcp_servers =
@@ -1911,21 +1960,23 @@ async fn handle_requests(
                 };
                 let result = match result {
                     Ok(session) => {
-                        session_ids.push(session.session_id.clone());
+                        routes
+                            .lock()
+                            .unwrap()
+                            .insert(session.session_id.clone(), session_state.clone());
                         if let Some(config_options) = session.config_options.as_deref() {
                             publish_effort_state(&session_state.effort, config_options);
                         }
                         apply_session_config_options(
-                            &config,
+                            config,
                             &cx,
                             session.session_id.clone(),
                             &session_state.effort,
                         )
                         .await?;
-                        apply_session_mode(&config, &goose_mode, &cx, session).await
+                        apply_session_mode(config, &session_state.goose_mode, &cx, session).await
                     }
                     Err(error) => {
-                        *session_state.active_id.lock().unwrap() = previous_session_id;
                         replace_effort_state(&session_state.effort, previous_effort_state);
                         Err(error)
                     }
@@ -1945,7 +1996,7 @@ async fn handle_requests(
                         "Failed to close replaced ACP session"
                     );
                 }
-                session_ids.retain(|id| id != &session_id);
+                routes.lock().unwrap().remove(&session_id);
             }
             ClientRequest::SetMode {
                 session_id,
@@ -1975,6 +2026,13 @@ async fn handle_requests(
                 value,
                 response_tx,
             } => {
+                let Some(session_state) = routes.lock().unwrap().get(&session_id).cloned() else {
+                    let _ = response_tx.send(Err(anyhow::anyhow!("ACP session unavailable")));
+                    continue;
+                };
+                let expected_model = (session_state.config.model_config_option_id.as_ref()
+                    == Some(&config_id))
+                .then(|| value.clone());
                 let value_id = agent_client_protocol::schema::v1::SessionConfigValueId::new(value);
                 let req = SetSessionConfigOptionRequest::new(session_id, config_id, value_id);
                 // The agent rebuilds per-model effort levels in this response,
@@ -1983,15 +2041,23 @@ async fn handle_requests(
                     .send_request(req)
                     .block_task()
                     .await
-                    .map(|response| {
-                        publish_effort_state(&session_state.effort, &response.config_options)
-                    })
                     .map_err(|error| {
                         acp_method_error(
                             AGENT_METHOD_NAMES.session_set_config_option,
                             error,
                             config.suppress_diagnostic_content,
                         )
+                    })
+                    .and_then(|response| {
+                        if let Some(expected) = expected_model {
+                            anyhow::ensure!(
+                                extract_model_info_from_config_options(&response.config_options)
+                                    .is_some_and(|(actual, _)| actual == expected),
+                                "Agent did not confirm requested model"
+                            );
+                        }
+                        publish_effort_state(&session_state.effort, &response.config_options);
+                        Ok(())
                     });
                 log_undelivered(
                     response_tx.send(result),
@@ -2003,27 +2069,37 @@ async fn handle_requests(
                 content,
                 response_tx,
             } => {
+                let Some(state) = routes.lock().unwrap().get(&session_id).cloned() else {
+                    let _ = response_tx.try_send(AcpUpdate::Error(
+                        agent_client_protocol::Error::internal_error(),
+                    ));
+                    continue;
+                };
+                if response_tx.is_closed() {
+                    continue;
+                }
+                let prompt_response_tx = &state.prompt_response_tx;
                 *prompt_response_tx.lock().unwrap() = Some(response_tx.clone());
 
-                let response: Result<PromptResponse, _> = cx
-                    .send_request(PromptRequest::new(session_id, content))
-                    .block_task()
-                    .await;
-
-                match response {
-                    Ok(r) => {
-                        log_undelivered(
-                            response_tx.try_send(AcpUpdate::Complete(r.stop_reason, r.usage)),
-                            AGENT_METHOD_NAMES.session_prompt,
-                        );
+                let prompt = cx
+                    .send_request(PromptRequest::new(session_id.clone(), content))
+                    .block_task();
+                tokio::pin!(prompt);
+                let response: Result<PromptResponse, _> = tokio::select! {
+                    biased;
+                    result = &mut prompt => result,
+                    _ = response_tx.closed() => {
+                        // Dropping a turn must interrupt only its ACP session. Drain the
+                        // terminal reply before routing another turn on this connection.
+                        cx.send_notification(CancelNotification::new(session_id))?;
+                        prompt.await
                     }
-                    Err(e) => {
-                        log_undelivered(
-                            response_tx.try_send(AcpUpdate::Error(e)),
-                            AGENT_METHOD_NAMES.session_prompt,
-                        );
-                    }
-                }
+                };
+                let update = match response {
+                    Ok(r) => AcpUpdate::Complete(r.stop_reason, r.usage),
+                    Err(e) => AcpUpdate::Error(e),
+                };
+                let _ = response_tx.send(update).await;
 
                 *prompt_response_tx.lock().unwrap() = None;
             }
@@ -2031,7 +2107,8 @@ async fn handle_requests(
     }
 
     if supports_close && !supports_load {
-        for session_id in session_ids {
+        let ids = routes.lock().unwrap().keys().cloned().collect::<Vec<_>>();
+        for session_id in ids {
             if cx
                 .send_request(CloseSessionRequest::new(session_id.clone()))
                 .block_task()
@@ -2799,6 +2876,8 @@ mod tests {
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let client_thread = std::thread::spawn(move || release_rx.recv().unwrap());
         let guard = ClientLoopGuard {
+            #[cfg(feature = "acp-http")]
+            models: None,
             tx: None,
             cancel_tx: None,
             thread: Some(client_thread),
@@ -2955,6 +3034,7 @@ mod tests {
                 tx,
                 cancel_tx: None,
                 loop_thread: None,
+                shared_process: None,
             },
             ModelConfig::new("test-model"),
         )
@@ -3215,6 +3295,7 @@ mod tests {
         });
 
         let ClientRequest::LoadSession {
+            previous_id: _,
             session_id,
             response_tx,
         } = rx.recv().await.expect("expected session/load")
@@ -4386,6 +4467,36 @@ mod tests {
         assert!(rx.try_recv().is_err());
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn managed_codex_uses_personal_home_and_ephemeral_auth() {
+        let _guard = env_lock::lock_env([
+            ("HTTPS_PROXY", Some(TEST_MANAGED_RUNTIME_HTTPS_PROXY)),
+            ("NO_PROXY", Some(RUNTIME_EGRESS_NO_PROXY)),
+            ("HTTP_PROXY", None),
+            ("ALL_PROXY", None),
+            ("all_proxy", None),
+            ("https_proxy", None),
+            ("http_proxy", None),
+            ("no_proxy", None),
+            ("HOME", Some("/never-inherit-this")),
+            ("CODEX_API_KEY", Some("never-inherit-this")),
+        ]);
+        let mut config = test_acp_config(HashMap::new(), None);
+        config.clear_env = true;
+        config.command = "/usr/bin/env".into();
+        config.env = vec![("CODEX_HOME".into(), MANAGED_RUNTIME_CODEX_HOME.into())];
+        let child = spawn_acp_process(&config).await.unwrap();
+        let output = child.wait_with_output().await.unwrap();
+        assert!(output.status.success());
+        let env = String::from_utf8(output.stdout).unwrap();
+        assert!(env.lines().any(|line| line == "HOME=/home/praxis"));
+        assert!(env.lines().any(|line| line == "CODEX_HOME=/run/praxis-runtime/state/codex"));
+        assert!(!env.contains("never-inherit-this"));
+        config.env.push(("HOME".into(), "/wrong".into()));
+        assert!(spawn_acp_process(&config).await.is_err());
+    }
+
     #[tokio::test]
     async fn runtime_provider_without_in_band_authentication_fails_before_start() {
         let mut config = test_acp_config(HashMap::new(), None);
@@ -4395,6 +4506,7 @@ mod tests {
             "test-acp".to_string(),
             GooseMode::Auto,
             config,
+            None,
             Box::new(|_, _, _, _| {
                 Box::pin(async move {
                     panic!("ACP process loop must not start without Runtime authentication")
@@ -4434,6 +4546,268 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dropped_prompt_cancels_only_its_session_and_releases_the_shared_loop() {
+        use agent_client_protocol::ByteStreams;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::time::{timeout, Duration};
+
+        let (client, agent) = tokio::io::duplex(8192);
+        let (reader, writer) = tokio::io::split(client);
+        let (agent_read, mut agent_write) = tokio::io::split(agent);
+        let (started, running) = oneshot::channel();
+        let peer = tokio::spawn(async move {
+            let mut lines = BufReader::new(agent_read).lines();
+            let mut started = Some(started);
+            for (method, result) in [
+                (
+                    "initialize",
+                    serde_json::json!({"protocolVersion":1,"agentCapabilities":{},"authMethods":[]}),
+                ),
+                ("session/new", serde_json::json!({"sessionId":"active"})),
+                (
+                    "session/prompt",
+                    serde_json::json!({"stopReason":"cancelled"}),
+                ),
+                (
+                    "session/prompt",
+                    serde_json::json!({"stopReason":"end_turn"}),
+                ),
+            ] {
+                let request: serde_json::Value =
+                    serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                assert_eq!(request["method"], method);
+                if result["stopReason"] == "cancelled" {
+                    started.take().unwrap().send(()).unwrap();
+                    let cancel: serde_json::Value =
+                        serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                    assert_eq!(cancel["method"], "session/cancel");
+                    assert_eq!(cancel["params"]["sessionId"], "active");
+                }
+                let reply = serde_json::json!({"jsonrpc":"2.0","id":request["id"],"result":result});
+                agent_write
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+            let _ = lines.next_line().await;
+        });
+        timeout(Duration::from_secs(5), async {
+            let provider = AcpProvider::connect_with_transport(
+                "test".into(),
+                GooseMode::Approve,
+                test_acp_config(HashMap::new(), None),
+                ByteStreams::new(writer.compat_write(), reader.compat()),
+            )
+            .await
+            .unwrap();
+            let first = provider
+                .prompt(provider.acp_session_id(), vec![])
+                .await
+                .unwrap();
+            running.await.unwrap();
+            drop(first);
+            let mut second = provider
+                .prompt(provider.acp_session_id(), vec![])
+                .await
+                .unwrap();
+            assert!(matches!(
+                second.recv().await,
+                Some(AcpUpdate::Complete(StopReason::EndTurn, _))
+            ));
+            drop(provider);
+            peer.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn prompt_burst_preserves_order_while_consumer_is_paused() {
+        use agent_client_protocol::ByteStreams;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::time::{timeout, Duration};
+
+        timeout(Duration::from_secs(10), async {
+            let (client, agent) = tokio::io::duplex(256 * 1024);
+            let (reader, writer) = tokio::io::split(client);
+            let (agent_read, mut agent_write) = tokio::io::split(agent);
+            let (sent, ready) = oneshot::channel();
+            let peer = tokio::spawn(async move {
+                let mut lines = BufReader::new(agent_read).lines();
+                for (method, result) in [
+                    ("initialize", serde_json::json!({"protocolVersion":1,"agentCapabilities":{},"authMethods":[]})),
+                    ("session/new", serde_json::json!({"sessionId":"s"})),
+                    ("session/prompt", serde_json::json!({"stopReason":"end_turn"})),
+                ] {
+                    let request: serde_json::Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                    assert_eq!(request["method"],method);
+                    if method == "session/prompt" {
+                        for i in 0..256 {
+                            let frame = serde_json::json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":format!("片段{i}")}}}});
+                            agent_write.write_all(format!("{frame}\n").as_bytes()).await.unwrap();
+                        }
+                    }
+                    let reply = serde_json::json!({"jsonrpc":"2.0","id":request["id"],"result":result});
+                    agent_write.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+                }
+                sent.send(()).unwrap();
+                let _ = lines.next_line().await;
+            });
+            let transport=ByteStreams::new(writer.compat_write(),reader.compat());
+            let provider=AcpProvider::start("test".into(), GooseMode::Approve,test_acp_config(HashMap::new(),None),None,
+                Box::new(move |cl,mut rx,init_tx,mut cancel| Box::pin(async move {
+                    tokio::select! {
+                        _=&mut cancel=>{},
+                        _=cl.run(transport,&mut rx,init_tx)=>{},
+                    }
+                }))).await.unwrap();
+            let mut updates=provider.prompt(provider.acp_session_id(),vec!["hello".into()]).await.unwrap();
+            ready.await.unwrap();
+            while updates.capacity()!=0 { tokio::task::yield_now().await; }
+            for i in 0..256 {
+                let Some(AcpUpdate::Text(text))=updates.recv().await else {panic!("missing chunk {i}")};
+                assert_eq!(text.text, format!("片段{i}"));
+            }
+            assert!(matches!(updates.recv().await,Some(AcpUpdate::Complete(..))));
+            drop(provider);
+            peer.await.unwrap();
+        }).await.unwrap();
+    }
+
+    #[cfg(feature = "acp-http")]
+    #[tokio::test]
+    async fn shared_model_catalog_requires_agent_confirmation_before_switching() {
+        use agent_client_protocol::ByteStreams;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::time::{timeout, Duration};
+
+        let process = Arc::new(SharedAcpProcess::default());
+        assert!(process.models().is_none());
+        let (client, agent) = tokio::io::duplex(8192);
+        let (reader, writer) = tokio::io::split(client);
+        let (agent_read, mut agent_write) = tokio::io::split(agent);
+        let peer = tokio::spawn(async move {
+            let mut lines = BufReader::new(agent_read).lines();
+            let options = |model: &str| {
+                serde_json::json!([{
+                    "id":"model","category":"model","type":"select","name":"Model",
+                    "currentValue":model,"options":[{"value":"a","name":"A"},{"value":"b","name":"B"}]
+                }])
+            };
+            for (method, result) in [
+                (
+                    "initialize",
+                    serde_json::json!({"protocolVersion":1,"agentCapabilities":{},"authMethods":[]}),
+                ),
+                (
+                    "session/new",
+                    serde_json::json!({"sessionId":"s","configOptions":options("a")}),
+                ),
+                (
+                    "session/set_config_option",
+                    serde_json::json!({"configOptions":options("a")}),
+                ),
+                (
+                    "session/set_config_option",
+                    serde_json::json!({"configOptions":options("b")}),
+                ),
+            ] {
+                let request: serde_json::Value =
+                    serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                assert_eq!(request["method"], method);
+                if method == "session/set_config_option" {
+                    assert_eq!(request["params"]["sessionId"], "s");
+                    assert_eq!(request["params"]["value"], "b");
+                }
+                let reply = serde_json::json!({"jsonrpc":"2.0","id":request["id"],"result":result});
+                agent_write
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+            let _ = lines.next_line().await;
+        });
+        timeout(Duration::from_secs(5), async {
+            let mut config = test_acp_config(HashMap::new(), None);
+            config.model_config_option_id = Some("model".into());
+            let transport = ByteStreams::new(writer.compat_write(), reader.compat());
+            let provider = AcpProvider::start(
+                "test".into(),
+                GooseMode::Approve,
+                config,
+                Some(process.clone()),
+                Box::new(move |cl, mut rx, init_tx, mut cancel| {
+                    Box::pin(async move {
+                        tokio::select! {
+                            _=&mut cancel=>{},
+                            _=cl.run(transport,&mut rx,init_tx)=>{},
+                        }
+                    })
+                }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                process.models(),
+                Some(("a".into(), vec!["a".into(), "b".into()]))
+            );
+            assert!(provider.apply_requested_model("not-listed").await.is_err());
+            assert!(provider.apply_requested_model("b").await.is_err());
+            provider.apply_requested_model("b").await.unwrap();
+            assert_eq!(provider.applied_model.lock().unwrap().as_deref(), Some("b"));
+            drop(provider);
+            drop(process);
+            peer.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn runtime_reuses_one_process_but_opens_distinct_workspace_sessions() {
+        let process = Arc::new(SharedAcpProcess::default());
+        let starts = Arc::new(AtomicU64::new(0));
+        let open = |cwd: &str| {
+            let starts = starts.clone();
+            let mut config = test_acp_config(HashMap::new(), None);
+            config.work_dir = PathBuf::from(cwd);
+            AcpProvider::start(
+                "test".into(),
+                GooseMode::Approve,
+                config,
+                Some(process.clone()),
+                Box::new(move |_, mut rx, init_tx, _cancel| {
+                    starts.fetch_add(1, Ordering::SeqCst);
+                    Box::pin(async move {
+                        let _ = init_tx.send(Ok(InitializeResponse::new(ProtocolVersion::V1)));
+                        while let Some(request) = rx.recv().await {
+                            if let ClientRequest::NewSession { state, response_tx } = request {
+                                let id = state.config.work_dir.to_string_lossy().into_owned();
+                                let _ = response_tx.send(Ok(NewSessionResponse::new(id)));
+                            }
+                        }
+                    })
+                }),
+            )
+        };
+        let (a, b) = tokio::join!(open("/workspaces/a"), open("/workspaces/b"));
+        let (a, b) = (a.unwrap(), b.unwrap());
+        assert_eq!(a.acp_session_id().to_string(), "/workspaces/a");
+        assert_eq!(b.acp_session_id().to_string(), "/workspaces/b");
+        assert!(!Arc::ptr_eq(
+            &a.pending_confirmations,
+            &b.pending_confirmations
+        ));
+        assert!(!Arc::ptr_eq(
+            &a.pending_tool_updates,
+            &b.pending_tool_updates
+        ));
+        drop((a, b));
+        let _third = open("/workspaces/c").await.unwrap();
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
     async fn cancelling_start_stops_client_loop() {
         let stopped = Arc::new(AtomicBool::new(false));
         let stopped_in_loop = stopped.clone();
@@ -4441,6 +4815,7 @@ mod tests {
             "acp-test".to_string(),
             GooseMode::Auto,
             test_acp_config(HashMap::new(), None),
+            None,
             Box::new(move |_, _, init_tx, cancel_rx| {
                 Box::pin(async move {
                     let _init_tx = init_tx;

@@ -16,33 +16,68 @@ use crate::providers::base::{
     ProviderExecutionRoute, ProviderMetadata,
 };
 use crate::providers::catalog::ProviderSetupMetadata;
-use crate::providers::external_agent_authentication::ExternalAgentAuthenticationSession;
 
 pub(crate) const CODEX_ACP_PROVIDER_NAME: &str = "codex-acp";
 const CODEX_ACP_DOC_URL: &str = "https://github.com/agentclientprotocol/codex-acp";
-const CODEX_RUNTIME_CONFIG: &str = r#"cli_auth_credentials_store = "ephemeral"
-mcp_oauth_credentials_store = "disabled"
+pub(crate) const CODEX_RUNTIME_CONFIG: &str = r#"cli_auth_credentials_store = "ephemeral"
+mcp_oauth_credentials_store = "keyring"
 default_permissions = "praxis-runtime"
 allow_login_shell = false
-
-[permissions.praxis-runtime.filesystem]
-":minimal" = "read"
-":workspace_roots" = { "." = "write", ".praxis" = "deny" }
-"/home/praxis" = "deny"
-"/var/lib/praxis" = "deny"
-"/run/praxis-runtime" = "deny"
-"/run/secrets" = "deny"
-"/var/run/secrets" = "deny"
-"/workspaces/.praxis-runtime" = "deny"
-
-[permissions.praxis-runtime.network]
-enabled = false
 
 [features]
 apps = false
 plugins = false
 remote_plugin = false
 "#;
+
+// Runtime keeps Codex rollouts on tmpfs. A failed ACP load alone does not prove
+// the thread is gone (for example, another connection may still own it).
+pub(crate) async fn rollout_missing(workspace: &std::path::Path, id: &str) -> anyhow::Result<bool> {
+    let home = runtime_codex_home(workspace)?;
+    let id = uuid::Uuid::parse_str(id)?;
+    tokio::task::spawn_blocking(move || check_rollouts(&home, id)).await?
+}
+
+fn check_rollouts(home: &std::path::Path, id: uuid::Uuid) -> anyhow::Result<bool> {
+    std::fs::read_dir(home)?;
+    let suffix = format!("-{id}.jsonl");
+    for name in ["sessions", "archived_sessions"] {
+        let root = home.join(name);
+        if !root.try_exists()? {
+            continue;
+        }
+        for entry in ignore::WalkBuilder::new(root)
+            .standard_filters(false)
+            .build()
+        {
+            let entry = entry?;
+            let kind = entry
+                .file_type()
+                .ok_or_else(|| anyhow::anyhow!("Unknown rollout file type"))?;
+            anyhow::ensure!(!kind.is_symlink(), "Unexpected link in Codex sessions");
+            if entry.file_name().to_string_lossy().ends_with(&suffix) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+#[test]
+fn rollout_lookup_distinguishes_removed_threads_from_unreadable_storage() {
+    let home = tempfile::tempdir().unwrap();
+    let id = uuid::Uuid::now_v7();
+    assert!(check_rollouts(home.path(), id).unwrap());
+    for dir in ["sessions/2026/12/16", "archived_sessions"] {
+        let folder = home.path().join(dir);
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join(format!("rollout-2026-12-16-{id}.jsonl"));
+        std::fs::write(&file, "").unwrap();
+        assert!(!check_rollouts(home.path(), id).unwrap());
+        std::fs::remove_file(file).unwrap();
+    }
+    assert!(check_rollouts(home.path().join("missing").as_path(), id).is_err());
+}
 
 pub struct CodexAcpProvider;
 
@@ -96,7 +131,7 @@ impl ProviderDef for CodexAcpProvider {
         working_dir: PathBuf,
         _tls_config: Option<crate::providers::api_client::TlsConfig>,
     ) -> BoxFuture<'static, Result<AcpProvider>> {
-        connect(extensions, working_dir, None)
+        connect(extensions, working_dir, ProviderCreationContext::default())
     }
 
     fn from_env_with_working_dir_and_context(
@@ -105,23 +140,20 @@ impl ProviderDef for CodexAcpProvider {
         _tls_config: Option<crate::providers::api_client::TlsConfig>,
         context: ProviderCreationContext,
     ) -> BoxFuture<'static, Result<AcpProvider>> {
-        connect(
-            extensions,
-            working_dir,
-            context.external_agent_authentication(),
-        )
+        connect(extensions, working_dir, context)
     }
 }
 
 fn connect(
     extensions: Vec<crate::config::ExtensionConfig>,
     working_dir: PathBuf,
-    authentication_manager: Option<Arc<dyn ExternalAgentAuthenticationSession>>,
+    context: ProviderCreationContext,
 ) -> BoxFuture<'static, Result<AcpProvider>> {
     Box::pin(async move {
         let config = Config::global();
         let goose_mode = config.resolve_goose_mode()?;
         let mcp_servers = extension_configs_to_mcp_servers(&extensions);
+        let authentication_manager = context.external_agent_authentication();
         let runtime = authentication_manager.is_some();
         let resolved_command = if runtime {
             resolve_runtime_acp_command(CODEX_ACP_PROVIDER_NAME)?
@@ -161,7 +193,9 @@ fn connect(
             clear_env: runtime,
             suppress_diagnostic_content: runtime,
             require_permission_confirmation: runtime,
-            authentication: runtime.then(|| AcpAuthentication::new("chat-gpt")),
+            authentication: authentication_manager
+                .as_ref()
+                .map(|manager| AcpAuthentication::new(manager.method())),
             authentication_manager,
             work_dir: working_dir,
             mcp_servers,
@@ -173,16 +207,19 @@ fn connect(
         };
 
         let metadata = CodexAcpProvider::metadata();
-        AcpProvider::connect(metadata.name, goose_mode, provider_config).await
+        AcpProvider::connect_scoped(
+            metadata.name,
+            goose_mode,
+            provider_config,
+            runtime.then_some(context.process),
+        )
+        .await
     })
 }
 
 fn prepare_managed_runtime(workspace_path: &Path) -> Result<ManagedRuntimePreparation> {
     let codex_home = runtime_codex_home(workspace_path)?;
-    crate::providers::private_file::write_private_file(
-        &codex_home.join("config.toml"),
-        CODEX_RUNTIME_CONFIG,
-    )?;
+    crate::runtime_plugins::prepare_codex(&codex_home)?;
     let authentication_manager = Arc::new(CodingAgentAuthenticationManager::new(
         CODEX_ACP_PROVIDER_NAME,
         "chat-gpt",
@@ -212,8 +249,17 @@ mod tests {
 
     #[test]
     fn managed_runtime_profile_denies_user_state_and_secret_mounts() {
-        assert!(CODEX_RUNTIME_CONFIG
+        let requirements = include_str!("../../../../deploy/runtime/codex-requirements.toml");
+        assert!(!CODEX_RUNTIME_CONFIG.contains("[permissions."));
+        assert!(CODEX_RUNTIME_CONFIG.contains(r#"default_permissions = "praxis-runtime""#));
+        assert!(requirements
             .contains("\":workspace_roots\" = { \".\" = \"write\", \".praxis\" = \"deny\" }"));
+        for (package, arch) in [("arm64", "aarch64"), ("x64", "x86_64")] {
+            let binary = format!(
+                "/opt/praxis-coding-agents/node_modules/@openai/codex-linux-{package}/vendor/{arch}-unknown-linux-musl/bin/codex"
+            );
+            assert!(requirements.contains(&format!(r#""{binary}" = "read""#)));
+        }
         for path in [
             "/home/praxis",
             "/var/lib/praxis",
@@ -223,15 +269,12 @@ mod tests {
             "/workspaces/.praxis-runtime",
         ] {
             assert!(
-                CODEX_RUNTIME_CONFIG.contains(&format!("\"{path}\" = \"deny\"")),
+                requirements.contains(&format!("\"{path}\" = \"deny\"")),
                 "Codex Runtime profile does not deny {path}"
             );
         }
-        assert!(!CODEX_RUNTIME_CONFIG.contains("\":root\" = \"read\""));
-        assert!(!CODEX_RUNTIME_CONFIG.contains("\":root\" = \"write\""));
-
-        let requirements = include_str!("../../../../deploy/runtime/codex-requirements.toml");
-        assert!(requirements.contains("\"/workspaces/*/.praxis\""));
+        assert!(!requirements.contains("\":root\" = \"read\""));
+        assert!(!requirements.contains("\":root\" = \"write\""));
     }
 
     #[cfg(unix)]

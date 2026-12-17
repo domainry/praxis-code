@@ -26,7 +26,7 @@ pub use provider::{
     extension_configs_to_mcp_servers, AcpAuthentication, AcpProvider, AcpProviderConfig,
     ACP_CURRENT_MODEL,
 };
-pub(crate) use provider::{resolve_acp_command, resolve_runtime_acp_command};
+pub(crate) use provider::{resolve_acp_command, resolve_runtime_acp_command, SharedAcpProcess};
 
 /// `data.reason` on a prompt error raised because the agent's account is out of credits.
 /// Set by the ACP server, read by the provider to tell a spent account apart from a

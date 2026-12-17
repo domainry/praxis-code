@@ -4,7 +4,7 @@ use praxis_protocol::{
     RuntimeWorkspaceCommandResult, RuntimeWorkspacePolicy, SafeCheckpoint, UnixMillis,
 };
 use sha2::{Digest, Sha256};
-use sqlx::{Pool, Postgres, Row};
+use sqlx::{Row, Sqlite};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -24,7 +24,7 @@ pub(crate) struct StoredWorkspaceCommand {
 }
 
 pub(crate) struct RuntimeMetadataStore {
-    pool: Pool<Postgres>,
+    db: std::sync::Arc<crate::database::Database>,
     private_root: PathBuf,
 }
 
@@ -36,13 +36,8 @@ impl RuntimeMetadataStore {
     ) -> Result<Self> {
         let private_root = workspaces_root.join(RUNTIME_METADATA_DIRECTORY);
         prepare_private_directory(&private_root)?;
-        let pool = crate::database::open(
-            &private_root,
-            "runtime-metadata",
-            crate::runtime::managed_database_active(),
-        )
-        .await?;
-        let store = Self { pool, private_root };
+        let db = crate::database::open(&private_root, "runtime-metadata").await?;
+        let store = Self { db, private_root };
         store.initialize(runtime_id, runtime_owner_key).await?;
         Ok(store)
     }
@@ -52,7 +47,7 @@ impl RuntimeMetadataStore {
         runtime_id: &RuntimeId,
         runtime_owner_key: &RuntimeOwnerKey,
     ) -> Result<()> {
-        let mut transaction = crate::database::begin_storage_write(&self.pool).await?;
+        let mut transaction = crate::database::begin_storage_write(&self.db.writer).await?;
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS runtime_binding (\
                 singleton BIGINT PRIMARY KEY CHECK (singleton = 1), \
@@ -105,7 +100,7 @@ impl RuntimeMetadataStore {
         );
         sqlx::query(
             "INSERT INTO runtime_activity (singleton, occurred_at) VALUES (1, $1) \
-             ON CONFLICT(singleton) DO UPDATE SET occurred_at = GREATEST(runtime_activity.occurred_at, excluded.occurred_at)",
+             ON CONFLICT(singleton) DO UPDATE SET occurred_at = MAX(runtime_activity.occurred_at, excluded.occurred_at)",
         )
         .bind(now_unix_millis().0)
         .execute(&mut *transaction)
@@ -121,10 +116,10 @@ impl RuntimeMetadataStore {
     async fn store_activity(&self, occurred_at: UnixMillis) -> Result<()> {
         anyhow::ensure!(occurred_at.0 > 0, "Runtime activity timestamp is invalid");
         sqlx::query(
-            "UPDATE runtime_activity SET occurred_at = GREATEST(occurred_at, $1) WHERE singleton = 1",
+            "UPDATE runtime_activity SET occurred_at = MAX(occurred_at, $1) WHERE singleton = 1",
         )
         .bind(occurred_at.0)
-        .execute(&self.pool)
+        .execute(&self.db.writer)
         .await?;
         Ok(())
     }
@@ -132,7 +127,7 @@ impl RuntimeMetadataStore {
     pub(crate) async fn last_activity_at(&self) -> Result<UnixMillis> {
         let occurred_at: i64 =
             sqlx::query_scalar("SELECT occurred_at FROM runtime_activity WHERE singleton = 1")
-                .fetch_one(&self.pool)
+                .fetch_one(&self.db.readers)
                 .await?;
         anyhow::ensure!(occurred_at > 0, "Runtime activity timestamp is invalid");
         Ok(UnixMillis(occurred_at))
@@ -143,7 +138,7 @@ impl RuntimeMetadataStore {
             "SELECT workspace_json, policy_json, checkpoint_json \
              FROM runtime_workspaces ORDER BY workspace_id",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&self.db.readers)
         .await?;
         rows.into_iter()
             .map(|row| {
@@ -168,7 +163,7 @@ impl RuntimeMetadataStore {
              FROM runtime_workspaces WHERE workspace_id = $1",
         )
         .bind(workspace_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.db.readers)
         .await?;
         row.map(|row| {
             Ok(StoredRuntimeWorkspace {
@@ -195,13 +190,13 @@ impl RuntimeMetadataStore {
         )
         .bind(command_id)
         .bind(&command_json)
-        .execute(&self.pool)
+        .execute(&self.db.writer)
         .await?;
         let row = sqlx::query(
             "SELECT command_json, result_json FROM runtime_workspace_commands WHERE command_id = $1",
         )
         .bind(command_id)
-        .fetch_one(&self.pool)
+        .fetch_one(&self.db.readers)
         .await?;
         let stored_command_json: String = row.try_get("command_json")?;
         anyhow::ensure!(
@@ -222,7 +217,7 @@ impl RuntimeMetadataStore {
             "SELECT command_json, result_json FROM runtime_workspace_commands \
              WHERE result_json IS NULL ORDER BY command_id",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&self.db.readers)
         .await?;
         rows.into_iter()
             .map(|row| {
@@ -238,7 +233,7 @@ impl RuntimeMetadataStore {
     }
 
     pub(crate) async fn save_workspace(&self, stored: &StoredRuntimeWorkspace) -> Result<()> {
-        self.upsert_workspace(&self.pool, stored).await?;
+        self.upsert_workspace(&self.db.writer, stored).await?;
         Ok(())
     }
 
@@ -247,7 +242,7 @@ impl RuntimeMetadataStore {
         stored: &StoredRuntimeWorkspace,
         result: &RuntimeWorkspaceCommandResult,
     ) -> Result<()> {
-        let mut transaction = self.pool.begin().await?;
+        let mut transaction = crate::database::begin_storage_write(&self.db.writer).await?;
         self.upsert_workspace(&mut *transaction, stored).await?;
         complete_command(&mut transaction, result).await?;
         transaction.commit().await?;
@@ -257,28 +252,13 @@ impl RuntimeMetadataStore {
     pub(crate) async fn delete_workspace_and_complete(
         &self,
         workspace_id: &str,
-        delete_data: bool,
         result: &RuntimeWorkspaceCommandResult,
     ) -> Result<()> {
-        let mut transaction = self.pool.begin().await?;
+        let mut transaction = crate::database::begin_storage_write(&self.db.writer).await?;
         sqlx::query("DELETE FROM runtime_workspaces WHERE workspace_id = $1")
             .bind(workspace_id)
             .execute(&mut *transaction)
             .await?;
-        if delete_data {
-            let directory = self
-                .private_root
-                .parent()
-                .ok_or_else(|| anyhow::anyhow!("Runtime Workspace root is unavailable"))?
-                .join(workspace_id)
-                .join(".praxis/state/sessions");
-            let schema = crate::database::storage_schema(&directory, "sessions");
-            sqlx::query(sqlx::AssertSqlSafe(format!(
-                "DROP SCHEMA IF EXISTS {schema} CASCADE"
-            )))
-            .execute(&mut *transaction)
-            .await?;
-        }
         complete_command(&mut transaction, result).await?;
         transaction.commit().await?;
         Ok(())
@@ -288,9 +268,9 @@ impl RuntimeMetadataStore {
         &self,
         executor: E,
         stored: &StoredRuntimeWorkspace,
-    ) -> Result<sqlx::postgres::PgQueryResult>
+    ) -> Result<sqlx::sqlite::SqliteQueryResult>
     where
-        E: sqlx::Executor<'e, Database = Postgres>,
+        E: sqlx::Executor<'e, Database = Sqlite>,
     {
         Ok(sqlx::query(
             "INSERT INTO runtime_workspaces \
@@ -331,7 +311,7 @@ impl RuntimeMetadataStore {
 }
 
 async fn complete_command(
-    transaction: &mut sqlx::Transaction<'_, Postgres>,
+    transaction: &mut sqlx::Transaction<'_, Sqlite>,
     result: &RuntimeWorkspaceCommandResult,
 ) -> Result<()> {
     let updated = sqlx::query(

@@ -4,12 +4,12 @@ use crate::conversation::message::{Message, MessageMetadata};
 use crate::conversation::Conversation;
 use anyhow::Result;
 use rmcp::model::Role;
-use sqlx::{Pool, Postgres};
+use sqlx::{Pool, Sqlite};
 use std::collections::HashMap;
 
 impl SessionStorage {
     pub(super) async fn get_conversation(&self, session_id: &str) -> Result<Conversation> {
-        let pool = self.pool().await?;
+        let pool = self.read_pool().await?;
         let rows = sqlx::query_as::<_, (String, String, i64, Option<String>, Option<String>)>(
             // Order by created_timestamp, then by id to break ties. created_timestamp is in seconds,
             // so messages created in the same second (e.g., tool request and response) need to
@@ -92,7 +92,7 @@ impl SessionStorage {
     }
 
     async fn replace_conversation_inner(
-        pool: &Pool<Postgres>,
+        pool: &Pool<Sqlite>,
         session_id: &str,
         conversation: &Conversation,
     ) -> Result<()> {

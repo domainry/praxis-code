@@ -19,7 +19,7 @@ use chrono::{DateTime, Duration, Utc};
 use futures::FutureExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sqlx::{Postgres, Row, Transaction};
+use sqlx::{Row, Sqlite, Transaction};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -477,7 +477,7 @@ impl ProviderInventoryService {
         let models = enrich_model_ids_with_canonical(&identity.provider_family, model_ids);
         let now = Utc::now();
         let pool = self.storage.pool().await?;
-        let mut tx = pool.begin().await?;
+        let mut tx = crate::database::begin_storage_write(pool).await?;
 
         sqlx::query(
             r#"
@@ -786,7 +786,7 @@ impl ProviderInventoryService {
         &self,
         identity: &InventoryIdentity,
     ) -> Result<Option<InventorySnapshot>> {
-        let pool = self.storage.pool().await?;
+        let pool = self.storage.read_pool().await?;
         let entry = sqlx::query(
             r#"
             SELECT last_updated_at, last_refresh_attempt_at, last_refresh_error
@@ -1196,7 +1196,7 @@ fn enriched_model(
     }
 }
 
-pub async fn create_tables(tx: &mut Transaction<'_, Postgres>) -> Result<()> {
+pub async fn create_tables(tx: &mut Transaction<'_, Sqlite>) -> Result<()> {
     sqlx::query(
         r#"
         CREATE TABLE IF NOT EXISTS provider_inventory_entries (
@@ -1206,8 +1206,8 @@ pub async fn create_tables(tx: &mut Transaction<'_, Postgres>) -> Result<()> {
             last_updated_at TEXT,
             last_refresh_attempt_at TEXT,
             last_refresh_error TEXT,
-            created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
-            updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
         )
         "#,
     )

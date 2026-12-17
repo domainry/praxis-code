@@ -10,7 +10,7 @@ use praxis_protocol::{
     SessionId, ToolRiskLevel, UnixMillis, WorkspaceEvent, WorkspaceEventData, WorkspaceId,
 };
 use sha2::Digest;
-use sqlx::{Postgres, Row, Transaction};
+use sqlx::{Row, Sqlite, Transaction};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tokio::sync::broadcast;
@@ -89,7 +89,7 @@ impl SessionStorage {
     }
 
     pub async fn conversation_revision(&self, session_id: &SessionId) -> Result<u64> {
-        let pool = self.pool().await?;
+        let pool = self.read_pool().await?;
         let session_workspace =
             sqlx::query_scalar::<_, String>("SELECT workspace_id FROM sessions WHERE id = $1")
                 .bind(&session_id.0)
@@ -667,7 +667,7 @@ impl SessionStorage {
     }
 
     pub async fn get_run(&self, run_id: &RunId) -> Result<Option<DurableRunRecord>> {
-        let pool = self.pool().await?;
+        let pool = self.read_pool().await?;
         let row = sqlx::query(
             r#"
             SELECT run_id, workspace_id, session_id, status, created_at,
@@ -682,11 +682,38 @@ impl SessionStorage {
         row.map(run_from_row).transpose()
     }
 
+    pub(crate) async fn latest_session_runs(
+        &self,
+        ids: &[&str],
+    ) -> Result<std::collections::HashMap<String, DurableRunRecord>> {
+        if ids.is_empty() {
+            return Ok(Default::default());
+        }
+        sqlx::query(
+            r#"
+            SELECT run_id, workspace_id, session_id, status,
+                   created_at, started_at, finished_at, error_json
+            FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY created_at DESC, run_id DESC) AS rank
+                  FROM runs WHERE session_id IN (SELECT value FROM json_each($1)))
+            WHERE rank = 1
+            "#,
+        )
+        .bind(sqlx::types::Json(ids))
+        .fetch_all(self.read_pool().await?)
+        .await?
+        .into_iter()
+        .map(|row| {
+            let run = run_from_row(row)?;
+            Ok((run.session_id.0.clone(), run))
+        })
+        .collect()
+    }
+
     pub async fn get_latest_run_for_session(
         &self,
         session_id: &SessionId,
     ) -> Result<Option<DurableRunRecord>> {
-        let pool = self.pool().await?;
+        let pool = self.read_pool().await?;
         let row = sqlx::query(
             r#"
             SELECT run_id, workspace_id, session_id, status, created_at,
@@ -704,7 +731,7 @@ impl SessionStorage {
     }
 
     pub async fn list_incomplete_runs(&self) -> Result<Vec<DurableRunRecord>> {
-        let pool = self.pool().await?;
+        let pool = self.read_pool().await?;
         sqlx::query(
             r#"
             SELECT run_id, workspace_id, session_id, status, created_at,
@@ -722,7 +749,7 @@ impl SessionStorage {
     }
 
     pub async fn last_activity_at(&self) -> Result<Option<UnixMillis>> {
-        let pool = self.pool().await?;
+        let pool = self.read_pool().await?;
         let occurred_at = sqlx::query_scalar::<_, Option<i64>>(
             r#"
             SELECT MAX(activity_at)
@@ -735,7 +762,7 @@ impl SessionStorage {
                 FROM runs
                 WHERE workspace_id = $2
                 UNION ALL
-                SELECT MAX(FLOOR(EXTRACT(EPOCH FROM updated_at) * 1000)::bigint) AS activity_at
+                SELECT MAX(CAST(unixepoch(updated_at, 'subsec') * 1000 AS INTEGER)) AS activity_at
                 FROM sessions
                 WHERE workspace_id = $3
             )
@@ -752,16 +779,16 @@ impl SessionStorage {
     pub(crate) async fn monitoring_counts(
         &self,
     ) -> Result<crate::runtime_monitoring::WorkspaceMonitoringCounts> {
-        let pool = self.pool().await?;
+        let pool = self.read_pool().await?;
         let row = sqlx::query(
             r#"
             SELECT
-                (SELECT COUNT(*)::bigint FROM runs WHERE workspace_id = $1 AND status IN ('queued', 'running', 'awaiting_input')) AS active_runs,
-                (SELECT COUNT(*)::bigint FROM approvals WHERE workspace_id = $1 AND status = 'pending') AS pending_approvals,
-                (SELECT COUNT(*)::bigint FROM external_agent_sessions) AS provider_sessions,
-                (SELECT COUNT(*)::bigint FROM workspace_events WHERE workspace_id = $1) AS workspace_events,
-                (SELECT COUNT(*)::bigint FROM runtime_fact_outbox WHERE workspace_id = $1) AS fact_outbox_entries,
-                (SELECT COUNT(*)::bigint FROM external_agent_usage_outbox WHERE workspace_id = $1) AS usage_outbox_entries
+                (SELECT COUNT(*) FROM runs WHERE workspace_id = $1 AND status IN ('queued', 'running', 'awaiting_input')) AS active_runs,
+                (SELECT COUNT(*) FROM approvals WHERE workspace_id = $1 AND status = 'pending') AS pending_approvals,
+                (SELECT COUNT(*) FROM external_agent_sessions) AS provider_sessions,
+                (SELECT COUNT(*) FROM workspace_events WHERE workspace_id = $1) AS workspace_events,
+                (SELECT COUNT(*) FROM runtime_fact_outbox WHERE workspace_id = $1) AS fact_outbox_entries,
+                (SELECT COUNT(*) FROM external_agent_usage_outbox WHERE workspace_id = $1) AS usage_outbox_entries
             "#,
         )
         .bind(&self.workspace_id.0)
@@ -853,7 +880,7 @@ impl SessionStorage {
         )
         .bind(&run.run_id.0)
         .bind(&run.session_id.0)
-        .fetch_one(self.pool().await?)
+        .fetch_one(self.read_pool().await?)
         .await?;
         Ok(count == 1)
     }
@@ -959,7 +986,7 @@ impl SessionStorage {
         &self,
         approval_id: &ApprovalId,
     ) -> Result<Option<ApprovalTarget>> {
-        let pool = self.pool().await?;
+        let pool = self.read_pool().await?;
         let row = sqlx::query(
             r#"
             SELECT a.workspace_id, a.run_id, a.action_id, r.session_id
@@ -1012,7 +1039,7 @@ impl SessionStorage {
             FROM approvals a
             JOIN runs r ON r.run_id = a.run_id
             WHERE a.approval_id = $1
-            FOR UPDATE OF a
+
             "#,
         )
         .bind(&command.approval_id.0)
@@ -1169,7 +1196,7 @@ impl SessionStorage {
         limit: u32,
     ) -> Result<Vec<WorkspaceEvent>> {
         ensure!((1..=1001).contains(&limit), "event limit must be 1-1001");
-        let pool = self.pool().await?;
+        let pool = self.read_pool().await?;
         let after = i64::try_from(after.unwrap_or(EventSequence(0)).0)?;
         let rows = sqlx::query(
             r#"
@@ -1191,7 +1218,7 @@ impl SessionStorage {
 }
 
 async fn ensure_conversation_revision(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Transaction<'_, Sqlite>,
     workspace_id: &WorkspaceId,
     session_id: &SessionId,
     expected_revision: u64,
@@ -1214,7 +1241,7 @@ async fn ensure_conversation_revision(
 }
 
 async fn cancel_pending_approvals_in_transaction(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Transaction<'_, Sqlite>,
     run: &DurableRunRecord,
     resolved_at: UnixMillis,
 ) -> Result<Vec<WorkspaceEvent>> {
@@ -1270,13 +1297,18 @@ async fn cancel_pending_approvals_in_transaction(
 }
 
 async fn append_event_in_transaction(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Transaction<'_, Sqlite>,
     workspace_id: WorkspaceId,
     session_id: Option<SessionId>,
     data: WorkspaceEventData,
 ) -> Result<WorkspaceEvent> {
     let sequence: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(MAX(event_seq), 0) + 1 FROM workspace_events WHERE workspace_id = $1",
+        r#"
+        SELECT MAX(
+            COALESCE((SELECT MAX(event_seq) FROM workspace_events WHERE workspace_id = $1), 0),
+            COALESCE((SELECT MAX(source_event_seq) FROM runtime_fact_outbox WHERE workspace_id = $1), 0)
+        ) + 1
+        "#,
     )
     .bind(&workspace_id.0)
     .fetch_one(&mut **tx)
@@ -1309,7 +1341,7 @@ async fn append_event_in_transaction(
     Ok(event)
 }
 
-fn run_from_row(row: sqlx::postgres::PgRow) -> Result<DurableRunRecord> {
+fn run_from_row(row: sqlx::sqlite::SqliteRow) -> Result<DurableRunRecord> {
     let error = row
         .try_get::<Option<String>, _>("error_json")?
         .map(|json| serde_json::from_str(&json))
@@ -1328,7 +1360,7 @@ fn run_from_row(row: sqlx::postgres::PgRow) -> Result<DurableRunRecord> {
     })
 }
 
-fn event_from_row(row: sqlx::postgres::PgRow) -> Result<WorkspaceEvent> {
+fn event_from_row(row: sqlx::sqlite::SqliteRow) -> Result<WorkspaceEvent> {
     let sequence = u64::try_from(row.try_get::<i64, _>("event_seq")?)?;
     Ok(WorkspaceEvent {
         event_id: EventId(row.try_get("event_id")?),
@@ -1422,13 +1454,13 @@ mod tests {
     use crate::session::schema;
     use praxis_protocol::{WorkspaceStatus, WorkspaceStatusChanged};
 
-    async fn local_pool() -> sqlx::Pool<Postgres> {
+    async fn local_pool() -> (tempfile::TempDir, sqlx::SqlitePool) {
         let directory = tempfile::tempdir().unwrap();
-        let pool = crate::database::open(directory.path(), "durable-test", false)
+        let pool = crate::database::open(directory.path(), "durable-test")
             .await
             .unwrap();
-        schema::create(&pool).await.unwrap();
-        pool
+        schema::create(&pool.writer).await.unwrap();
+        (directory, pool.writer.clone())
     }
 
     fn lifecycle_event() -> WorkspaceEventData {
@@ -1440,8 +1472,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn latest_session_runs_matches_single_reads_and_limits_scope() {
+        use crate::config::GooseMode;
+        use crate::session::{SessionManager, SessionType};
+
+        let root = tempfile::tempdir().unwrap();
+        let manager = SessionManager::new(root.path().to_path_buf());
+        let storage = manager.storage();
+        let mut ids = Vec::new();
+        for index in 0..3 {
+            let session = manager
+                .create_session(
+                    root.path().to_path_buf(),
+                    format!("Task {index}"),
+                    SessionType::User,
+                    GooseMode::Auto,
+                )
+                .await
+                .unwrap();
+            let id = SessionId(session.id);
+            storage
+                .create_run(&session.workspace_id, &id, &RunId(format!("run-{index}")))
+                .await
+                .unwrap();
+            ids.push(id);
+        }
+        let rows = storage
+            .latest_session_runs(&[&ids[0].0, &ids[1].0, "missing"])
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        for id in &ids[..2] {
+            assert_eq!(
+                rows.get(&id.0),
+                storage
+                    .get_latest_run_for_session(id)
+                    .await
+                    .unwrap()
+                    .as_ref()
+            );
+        }
+        assert!(storage.latest_session_runs(&[]).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn workspace_event_and_runtime_fact_commit_atomically() {
-        let pool = local_pool().await;
+        let (_dir, pool) = local_pool().await;
         let workspace_id = WorkspaceId("workspace-1".to_owned());
         let mut tx = crate::database::begin_storage_write(&pool).await.unwrap();
         append_event_in_transaction(&mut tx, workspace_id.clone(), None, lifecycle_event())
@@ -1491,7 +1567,7 @@ mod tests {
 
     #[tokio::test]
     async fn outbox_failure_rolls_back_the_source_event() {
-        let pool = local_pool().await;
+        let (_dir, pool) = local_pool().await;
         sqlx::query("DROP TABLE runtime_fact_outbox")
             .execute(&pool)
             .await

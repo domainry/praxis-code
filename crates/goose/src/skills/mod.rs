@@ -207,6 +207,10 @@ fn secure_session_skills(working_dir: &Path, discovered: Vec<SourceEntry>) -> Ve
                 warn!("Skipping unsafe skill prompt source");
                 return None;
             }
+            if !verify_skill_integrity(&canonical_dir, &content) {
+                warn!("Skipping revoked or tampered managed skill");
+                return None;
+            }
             let mut secured =
                 parse_skill_content(&content, &canonical_dir, source.global, source.writable)?;
             secured.supporting_files = discover_supporting_files(&canonical_dir);
@@ -214,6 +218,90 @@ fn secure_session_skills(working_dir: &Path, discovered: Vec<SourceEntry>) -> Ve
             Some(secured)
         })
         .collect()
+}
+
+const SKILL_INTEGRITY_MANIFEST: &str = ".praxis-skill-manifest.json";
+
+#[derive(Debug, Deserialize)]
+pub struct SkillIntegrityManifest {
+    pub source: String,
+    pub version: String,
+    pub sha256: String,
+    #[serde(default)]
+    pub revoked: bool,
+}
+
+/// D03: Verify integrity and revocation status of managed skills on load/reload.
+/// If a `.praxis-skill-manifest.json` is present, it must parse cleanly, not be
+/// revoked, and match the SHA-256 digest of `SKILL.md`.
+pub fn verify_skill_integrity(skill_dir: &Path, content: &str) -> bool {
+    let manifest_path = skill_dir.join(SKILL_INTEGRITY_MANIFEST);
+    let Ok(meta) = std::fs::symlink_metadata(&manifest_path) else {
+        return true;
+    };
+    if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > 16 * 1024 {
+        return false;
+    }
+    let Ok(raw) = std::fs::read_to_string(&manifest_path) else {
+        return false;
+    };
+    let Ok(manifest) = serde_json::from_str::<SkillIntegrityManifest>(&raw) else {
+        return false;
+    };
+    if manifest.revoked || manifest.source.trim().is_empty() || manifest.version.trim().is_empty() {
+        return false;
+    }
+    let expected = manifest
+        .sha256
+        .trim()
+        .strip_prefix("sha256:")
+        .unwrap_or(manifest.sha256.trim());
+    if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(content.as_bytes());
+    let actual = digest
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    actual.eq_ignore_ascii_case(expected)
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PersonalCliEntry {
+    pub name: String,
+    pub version: String,
+    pub arch: String,
+    pub sha256: String,
+}
+
+/// D04: Validate a personal CLI manifest entry under the controlled prefix.
+/// Rejects platform binary shadowing and architecture mismatches.
+pub fn validate_personal_cli_entry(entry: &PersonalCliEntry, host_arch: &str) -> bool {
+    const RESERVED_PLATFORM_BINS: &[&str] = &[
+        "sh", "bash", "dash", "zsh", "git", "codex", "goose", "curl", "wget", "ssh", "sudo", "su",
+        "env", "tar", "mount", "umount",
+    ];
+    let name = entry.name.trim();
+    if name.is_empty()
+        || name.len() > 64
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        || RESERVED_PLATFORM_BINS.contains(&name)
+    {
+        return false;
+    }
+    if entry.version.trim().is_empty() || entry.arch.trim() != host_arch {
+        return false;
+    }
+    let digest = entry
+        .sha256
+        .trim()
+        .strip_prefix("sha256:")
+        .unwrap_or(entry.sha256.trim());
+    digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 const MAX_SUPPORTING_FILE_ENTRIES: usize = 128;
@@ -1148,5 +1236,61 @@ mod tests {
 
         crate::sources::delete_source(SourceType::Skill, &skill.path).unwrap();
         assert!(!skill_dir.exists());
+    }
+
+    #[test]
+    fn managed_skill_integrity_rejects_tampered_and_revoked_skills() {
+        use sha2::{Digest, Sha256};
+        let dir = tempfile::tempdir().unwrap();
+        let content = "---\nname: demo\ndescription: safe skill\n---\nbody\n";
+        let digest: String = Sha256::digest(content.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+
+        // Valid manifest passes.
+        std::fs::write(
+            dir.path().join(SKILL_INTEGRITY_MANIFEST),
+            format!(
+                r#"{{"source":"catalog","version":"1.0.0","sha256":"sha256:{digest}","revoked":false}}"#
+            ),
+        )
+        .unwrap();
+        assert!(verify_skill_integrity(dir.path(), content));
+
+        // Tampered content fails.
+        assert!(!verify_skill_integrity(dir.path(), "tampered"));
+
+        // Revoked manifest fails even with matching digest.
+        std::fs::write(
+            dir.path().join(SKILL_INTEGRITY_MANIFEST),
+            format!(
+                r#"{{"source":"catalog","version":"1.0.0","sha256":"sha256:{digest}","revoked":true}}"#
+            ),
+        )
+        .unwrap();
+        assert!(!verify_skill_integrity(dir.path(), content));
+    }
+
+    #[test]
+    fn personal_cli_manifest_blocks_platform_shadowing_and_arch_mismatch() {
+        let valid = PersonalCliEntry {
+            name: "ripgrep-custom".into(),
+            version: "14.1.0".into(),
+            arch: "aarch64".into(),
+            sha256: "a".repeat(64),
+        };
+        assert!(validate_personal_cli_entry(&valid, "aarch64"));
+        assert!(!validate_personal_cli_entry(&valid, "x86_64"));
+
+        for reserved in ["git", "codex", "sh", "sudo"] {
+            let shadowed = PersonalCliEntry {
+                name: reserved.into(),
+                version: "1.0.0".into(),
+                arch: "aarch64".into(),
+                sha256: "b".repeat(64),
+            };
+            assert!(!validate_personal_cli_entry(&shadowed, "aarch64"));
+        }
     }
 }

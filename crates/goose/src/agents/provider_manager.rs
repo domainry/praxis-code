@@ -22,6 +22,11 @@ pub struct ProviderManager {
 }
 
 impl ProviderManager {
+    #[cfg(feature = "acp-http")]
+    pub(crate) fn agent_models(&self) -> Option<(String, Vec<String>)> {
+        self.creation_context.process.models()
+    }
+
     pub(super) fn with_disabled_extensions(disabled_extension_keys: Arc<HashSet<String>>) -> Self {
         Self {
             disabled_extension_keys,

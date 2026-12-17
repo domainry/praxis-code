@@ -523,7 +523,7 @@ async fn failed_or_invalid_decisions_never_propose_omission() -> Result<()> {
     Ok(())
 }
 
-/// Runs the operation directly because a paused clock stalls the PostgreSQL pool
+/// Runs the operation directly because a paused clock stalls the SQLite pool
 /// that the pipeline depends on.
 #[tokio::test(start_paused = true)]
 async fn a_decision_that_never_answers_times_out() {

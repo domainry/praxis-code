@@ -2,7 +2,7 @@ use crate::conversation::message::Message;
 use crate::session::session_manager::Session;
 use anyhow::Result;
 use rmcp::model::Role;
-use sqlx::{Pool, Postgres};
+use sqlx::{Pool, Sqlite};
 use std::collections::HashMap;
 
 const LAST_MESSAGE_SNIPPET_MAX_CHARS: usize = 128;
@@ -20,7 +20,7 @@ struct RecentMessageRow {
 }
 
 pub(super) async fn hydrate_last_message_snippets(
-    pool: &Pool<Postgres>,
+    pool: &Pool<Sqlite>,
     sessions: &mut [Session],
 ) -> Result<()> {
     if sessions.is_empty() {
@@ -57,7 +57,7 @@ pub(super) async fn hydrate_last_message_snippets(
 }
 
 async fn recent_message_rows(
-    pool: &Pool<Postgres>,
+    pool: &Pool<Sqlite>,
     session_ids: &[String],
 ) -> Result<Vec<RecentMessageRow>> {
     if session_ids.is_empty() {
@@ -68,17 +68,12 @@ async fn recent_message_rows(
         r#"
         SELECT recent.id AS row_id, recent.session_id, recent.role, recent.content_json,
                recent.created_timestamp, recent.metadata_json, recent.message_id
-        FROM unnest($1::text[]) AS requested(session_id)
-        CROSS JOIN LATERAL (
-            SELECT id, session_id, role, content_json, created_timestamp, metadata_json, message_id
-            FROM messages
-            WHERE session_id = requested.session_id
-            ORDER BY created_timestamp DESC, id DESC
-            LIMIT $2
-        ) AS recent
+        FROM (SELECT *, row_number() OVER (PARTITION BY session_id ORDER BY created_timestamp DESC, id DESC) AS rank
+              FROM messages WHERE session_id IN (SELECT value FROM json_each($1))) recent
+        WHERE recent.rank <= $2
         "#,
     )
-    .bind(session_ids)
+    .bind(sqlx::types::Json(session_ids))
     .bind(RECENT_MESSAGE_SNIPPET_SCAN_LIMIT as i64)
     .fetch_all(pool)
     .await?;

@@ -11,14 +11,24 @@ use std::path::Path;
 use std::sync::Arc;
 
 struct SignedArtifactAdmission {
+    tenant_id: String,
+    user_id: String,
     verifier: praxis_llm_guard_admission::AdmissionVerifier,
 }
 
-pub(crate) fn load_signed_artifact_admission(path: &Path) -> Result<Arc<dyn MessageAdmission>> {
+pub(crate) fn load_signed_artifact_admission(
+    path: &Path,
+) -> Result<goose::runtime::RuntimeAdmissionFactory> {
     let payload = read_admission_trust_bundle(path)?;
     let verifier = praxis_llm_guard_admission::AdmissionVerifier::from_trust_bundle_json(&payload)
         .context("Praxis Runtime Admission trust bundle is invalid")?;
-    Ok(Arc::new(SignedArtifactAdmission { verifier }))
+    Ok(Box::new(move |tenant_id, user_id| {
+        Arc::new(SignedArtifactAdmission {
+            tenant_id: tenant_id.to_owned(),
+            user_id: user_id.to_owned(),
+            verifier,
+        })
+    }))
 }
 
 #[async_trait]
@@ -58,7 +68,13 @@ impl MessageAdmission for SignedArtifactAdmission {
                 },
                 chrono::Utc::now().timestamp_millis(),
             )
-            .map(|_| ())
+            .and_then(|claims| {
+                ensure!(
+                    claims.tenant_id == self.tenant_id && claims.user_id == self.user_id,
+                    "Admission principal does not match Runtime owner"
+                );
+                Ok(())
+            })
             .map_err(|error| MessageAdmissionError::Rejected {
                 status: Some("artifact_rejected".to_string()),
                 source: error.context("signed Admission artifact did not match Runtime facts"),
@@ -157,7 +173,10 @@ mod tests {
             serde_json::to_vec(&trust_bundle).unwrap(),
         )
         .unwrap();
-        let admission = load_signed_artifact_admission(&trust_bundle_path).unwrap();
+        let bind = |tenant: &str, user: &str| {
+            load_signed_artifact_admission(&trust_bundle_path).unwrap()(tenant, user)
+        };
+        let admission = bind("tenant-1", "user-1");
         let message = CanonicalMessage {
             content: "implement the requested change".to_owned(),
             attachments: Vec::new(),
@@ -203,36 +222,75 @@ mod tests {
                 .encode(signing_key.sign(signed.as_bytes()).as_ref())
         );
 
-        admission
+        let request = |workspace_id| MessageAdmissionRequest {
+            workspace_id,
+            session_id: "session-1",
+            conversation_revision: 7,
+            message_id: "message-1",
+            admission_artifact: &artifact,
+            message: message.clone(),
+            message_digest: &message_digest,
+            use_kind: MessageAdmissionUse::Prompt,
+            proposed_run_id: "run-1",
+        };
+        admission.admit(request("workspace-1")).await.unwrap();
+
+        for (validator, workspace_id) in [
+            (admission, "workspace-2"),
+            (bind("tenant-2", "user-1"), "workspace-1"),
+            (bind("tenant-1", "user-2"), "workspace-1"),
+        ] {
+            let error = validator.admit(request(workspace_id)).await.unwrap_err();
+            assert_eq!(error.code(), "message_not_admitted");
+            assert!(!error.to_string().contains(&artifact));
+        }
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+#[ignore = "requires signed fixtures from praxis-llm-guard"]
+async fn guard_member_wire() -> Result<()> {
+    use goose::message_admission::{stable_run_id, CanonicalMessage};
+    #[derive(serde::Deserialize)]
+    struct Input {
+        bundle: serde_json::Value,
+        artifacts: Vec<String>,
+    }
+    let input: Input = serde_json::from_reader(std::io::stdin())?;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("trust.json");
+    std::fs::write(&path, serde_json::to_vec(&input.bundle)?)?;
+    let admission = load_signed_artifact_admission(&path)?("tenant-1", "user-1");
+
+    let message = CanonicalMessage {
+        content: "Explain this local function".into(),
+        attachments: vec![],
+    };
+    let digest = canonical_message_digest(&message)?;
+    assert_eq!(input.artifacts.len(), 4);
+    for (i, artifact) in input.artifacts.iter().enumerate() {
+        let message_id = ["message-1", "message-1", "message-2", "message-3"][i];
+        let run = stable_run_id("workspace-1", "session-1", message_id)?;
+        let result = admission
             .admit(MessageAdmissionRequest {
                 workspace_id: "workspace-1",
                 session_id: "session-1",
                 conversation_revision: 7,
-                message_id: "message-1",
-                admission_artifact: &artifact,
+                message_id,
+                admission_artifact: artifact,
                 message: message.clone(),
-                message_digest: &message_digest,
+                message_digest: &digest,
                 use_kind: MessageAdmissionUse::Prompt,
-                proposed_run_id: "run-1",
+                proposed_run_id: &run,
             })
-            .await
-            .unwrap();
-
-        let error = admission
-            .admit(MessageAdmissionRequest {
-                workspace_id: "workspace-2",
-                session_id: "session-1",
-                conversation_revision: 7,
-                message_id: "message-1",
-                admission_artifact: &artifact,
-                message,
-                message_digest: &message_digest,
-                use_kind: MessageAdmissionUse::Prompt,
-                proposed_run_id: "run-1",
-            })
-            .await
-            .unwrap_err();
-        assert_eq!(error.code(), "message_not_admitted");
-        assert!(!error.to_string().contains(&artifact));
+            .await;
+        if i == 0 {
+            result?;
+        } else {
+            assert_eq!(result.unwrap_err().code(), "message_not_admitted");
+        }
     }
+    println!("Guard signed member admission verified");
+    Ok(())
 }

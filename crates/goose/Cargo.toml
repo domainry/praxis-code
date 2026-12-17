@@ -64,7 +64,6 @@ rustls-tls = [
     "reqwest/rustls",
     "rmcp/reqwest",
     "smithy-transport-reqwest?/rustls",
-    "sqlx/tls-rustls",
     "oi-kit-providers/rustls-tls",
     "oi-kit-agent/rustls-tls",
     "oi-kit-context-management/rustls-tls",
@@ -80,7 +79,6 @@ native-tls = [
     "reqwest/native-tls",
     "rmcp/reqwest-native-tls",
     "smithy-transport-reqwest?/native-tls",
-    "sqlx/tls-native-tls",
     "oi-kit-providers/native-tls",
     "oi-kit-agent/native-tls",
     "oi-kit-context-management/native-tls",
@@ -100,7 +98,7 @@ portable-default = [
 platform-apps = []
 chat-recall = []
 scheduler = ["dep:tokio-cron-scheduler"]
-acp-http = ["dep:agent-client-protocol-http"]
+acp-http = ["dep:agent-client-protocol-http", "dep:flate2"]
 
 [lints]
 workspace = true
@@ -168,15 +166,7 @@ rand = { workspace = true }
 tokio-cron-scheduler = { version = "0.15", default-features = false, optional = true }
 urlencoding = { workspace = true }
 v_htmlescape = { version = "1.0", default-features = false, features = ["std"] }
-sqlx = { version = "0.9.0", default-features = false, features = [
-    "runtime-tokio",
-    "postgres",
-    "tls-rustls-ring-webpki",
-    "chrono",
-    "json",
-    "macros",
-    "migrate",
-] }
+sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio", "chrono", "json", "macros", "migrate", "sqlite"] }
 
 # For Bedrock provider (optional, behind "aws-providers" feature)
 aws-config = { version = "=1.12.0", default-features = false, features = ["credentials-process", "rt-tokio", "sso", "behavior-version-latest"], optional = true }
@@ -250,6 +240,7 @@ praxis-protocol = { git = "https://github.com/domainry/praxis-protocol", version
 zeroize = "1.8.2"
 git2 = { version = "0.20.3", default-features = false, features = ["vendored-libgit2"] }
 pulldown-cmark = { version = "0.13.6", default-features = false, features = ["html"] }
+flate2 = { version = "1.1.11", optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 winapi = { workspace = true, features = ["accctrl", "aclapi", "fileapi", "handleapi", "jobapi2", "minwinbase", "processthreadsapi", "sddl", "securitybaseapi", "synchapi", "winbase", "winerror"] }

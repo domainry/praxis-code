@@ -12,6 +12,20 @@ const MAX_DIFF_BYTES: usize = 1024 * 1024;
 const MAX_DIFF_FILE_BYTES: i64 = 512 * 1024;
 const RUNTIME_PRIVATE_DIRECTORY: &str = ".praxis";
 
+pub(crate) async fn project_git_status(path: &Path) -> Result<Option<WorkspaceGitStatus>> {
+    match tokio::fs::symlink_metadata(path.join(".git")).await {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            ensure!(
+                tokio::fs::metadata(path).await?.is_dir(),
+                "project directory is unavailable"
+            );
+            Ok(None)
+        }
+        Err(error) => Err(error.into()),
+        Ok(_) => collect_workspace_git_status(path).await.map(Some),
+    }
+}
+
 pub(crate) async fn collect_workspace_git_status(
     workspace_path: &Path,
 ) -> Result<WorkspaceGitStatus> {
@@ -124,6 +138,14 @@ fn collect_workspace_diff_blocking(workspace_path: &Path) -> Result<WorkspaceDif
         }
         if truncated {
             return false;
+        }
+        // libgit2 supplies the hunk marker separately from the line bytes.
+        if matches!(line.origin(), '+' | '-' | ' ') {
+            if bytes.len() == MAX_DIFF_BYTES {
+                truncated = true;
+                return false;
+            }
+            bytes.push(line.origin() as u8);
         }
         let content = line.content();
         let remaining = MAX_DIFF_BYTES.saturating_sub(bytes.len());
@@ -321,6 +343,21 @@ fn workspace_path_visibility(path: &Path) -> Option<bool> {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn plain_project_does_not_inherit_parent_git_or_mask_broken_repositories() {
+        let parent = tempfile::tempdir().unwrap();
+        Repository::init(parent.path()).unwrap();
+        let project = parent.path().join("独立目录");
+        assert!(project_git_status(&project).await.is_err());
+        std::fs::create_dir(&project).unwrap();
+        assert!(project_git_status(&project).await.unwrap().is_none());
+        std::fs::write(project.join(".git"), "gitdir: ../.git").unwrap();
+        assert!(project_git_status(&project).await.is_err());
+        std::fs::remove_file(project.join(".git")).unwrap();
+        Repository::init(&project).unwrap();
+        assert!(project_git_status(&project).await.unwrap().is_some());
+    }
+
     #[test]
     fn porcelain_status_preserves_index_and_worktree_columns() {
         assert_eq!(porcelain_status(Status::INDEX_NEW), "A ");
@@ -348,6 +385,24 @@ mod tests {
         );
         assert_eq!(workspace_path_visibility(Path::new("../state.db")), None);
         assert_eq!(workspace_path_visibility(Path::new("")), None);
+    }
+
+    #[test]
+    fn workspace_diff_preserves_unified_hunk_markers() {
+        let workspace = tempfile::tempdir().unwrap();
+        let repo = Repository::init(workspace.path()).unwrap();
+        let file = workspace.path().join("demo");
+        std::fs::write(&file, "same\nold\n").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("demo")).unwrap();
+        index.write().unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let author = git2::Signature::now("Test", "test@example.com").unwrap();
+        repo.commit(Some("HEAD"), &author, &author, "base", &tree, &[])
+            .unwrap();
+        std::fs::write(file, "same\nnew\n").unwrap();
+        let diff = collect_workspace_diff_blocking(workspace.path()).unwrap();
+        assert!(diff.patch.contains("\n same\n-old\n+new\n"));
     }
 
     #[test]

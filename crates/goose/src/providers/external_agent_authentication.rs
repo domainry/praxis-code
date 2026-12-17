@@ -34,7 +34,9 @@ pub enum CodingAgentAuthenticationDecision {
 
 pub trait ExternalAgentAuthenticationSession: Send + Sync {
     fn status(&self) -> CodingAgentAuthenticationStatus;
-    fn begin(&self);
+    fn method(&self) -> String;
+    fn set_method(&self, method: &str) -> Result<CodingAgentAuthenticationStatus>;
+    fn begin(&self) -> u64;
     fn request_user(
         &self,
         challenge: CodingAgentAuthenticationChallenge,
@@ -45,6 +47,7 @@ pub trait ExternalAgentAuthenticationSession: Send + Sync {
         decision: CodingAgentAuthenticationDecision,
     ) -> Result<CodingAgentAuthenticationStatus>;
     fn authorize_browser_callback(&self, callback_state: &str) -> Result<()>;
+    fn finish_attempt(&self, attempt: u64, succeeded: bool);
     fn authenticated(&self);
     fn failed(&self);
 }

@@ -30,7 +30,7 @@ use oi_kit_providers::model::ModelConfig;
 use rmcp::model::Role;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use sqlx::Postgres;
+use sqlx::Sqlite;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
@@ -77,6 +77,30 @@ pub fn token_state_from_session_and_totals(
             .unwrap_or(0),
         accumulated_cost: totals.accumulated_cost,
     }
+}
+
+#[cfg(feature = "acp-http")]
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TaskSummary {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    project_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    directory: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    history: Option<HistoryRange>,
+    session_id: String,
+    title: String,
+    updated_at: i64,
+}
+
+#[cfg(feature = "acp-http")]
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HistoryRange {
+    sequence: i64,
+    last_sequence: i64,
+    run_id: String,
 }
 
 pub struct SessionUpdateBuilder<'a> {
@@ -302,7 +326,7 @@ fn keyword_terms(query: Option<&str>) -> Vec<String> {
 
 fn message_keyword_clause(keyword_count: usize) -> String {
     let keyword_clauses = (0..keyword_count)
-        .map(|_| "strpos(lower(value ->> 'text'), ?) > 0")
+        .map(|_| "instr(lower(value ->> 'text'), ?) > 0")
         .collect::<Vec<_>>()
         .join(" OR ");
 
@@ -315,7 +339,7 @@ fn message_keyword_clause(keyword_count: usize) -> String {
             WHERE {visible}
               AND EXISTS (
                   SELECT 1
-                  FROM jsonb_array_elements(mq.content_json::jsonb) AS parts(value)
+                  FROM json_each(mq.content_json) AS parts
                   WHERE value ->> 'type' = 'text'
                     AND ({keyword_clauses})
               )
@@ -439,6 +463,53 @@ impl SessionManager {
         self.storage
             .save_compacted_conversation(id, conversation)
             .await
+    }
+
+    #[cfg(feature = "acp-http")]
+    pub(crate) async fn task_summaries(&self, base: &std::path::Path) -> Result<Vec<TaskSummary>> {
+        let rows = sqlx::query_as::<_, (String, String, DateTime<Utc>, Option<i64>, Option<i64>, Option<String>, Option<String>, String)>(
+            r#"WITH bounds AS (
+                SELECT session_id, MIN(event_seq) AS first_seq, MAX(event_seq) AS last_seq
+                FROM workspace_events WHERE workspace_id = $1 GROUP BY session_id
+            )
+            SELECT s.id, s.name, s.updated_at, b.first_seq, b.last_seq,
+                CASE WHEN json_extract(e.event_json,'$.event') = 'run_created'
+                     THEN json_extract(e.event_json,'$.payload.runId') END,s.project_id,s.working_dir
+            FROM sessions s
+            LEFT JOIN bounds b ON s.id = b.session_id
+            LEFT JOIN workspace_events e ON e.workspace_id = s.workspace_id AND e.event_seq = b.first_seq
+            WHERE s.workspace_id = $1 AND s.session_type = $2
+            ORDER BY s.updated_at DESC, s.id DESC"#,
+        )
+        .bind(&self.storage.workspace_id().0)
+        .bind(SessionType::User.to_string())
+        .fetch_all(self.storage.read_pool().await?)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(session_id, title, updated_at, first, last, run, project_id, cwd)| TaskSummary {
+                    directory: std::path::Path::new(&cwd)
+                        .strip_prefix(base)
+                        .ok()
+                        .and_then(|p| p.to_str())
+                        .filter(|p| !p.is_empty())
+                        .map(str::to_owned),
+                    project_id,
+                    history: first
+                        .zip(last)
+                        .zip(run)
+                        .map(|((sequence, last_sequence), run_id)| HistoryRange {
+                            sequence,
+                            last_sequence,
+                            run_id,
+                        }),
+                    session_id,
+                    title,
+                    updated_at: updated_at.timestamp_millis(),
+                },
+            )
+            .collect())
     }
 
     pub async fn list_sessions(&self) -> Result<Vec<Session>> {
@@ -782,7 +853,7 @@ fn normalized_message_timestamp_sql(column: &str) -> String {
 }
 
 fn user_visible_message_sql(column: &str) -> String {
-    format!("COALESCE(({column}::jsonb ->> 'userVisible')::boolean, true)")
+    format!("COALESCE(json_extract({column}, '$.userVisible'), true)")
 }
 
 fn session_sort_at(session: &Session) -> DateTime<Utc> {
@@ -810,8 +881,8 @@ fn deserialize_session_model_config(
     Ok(model_config)
 }
 
-impl sqlx::FromRow<'_, sqlx::postgres::PgRow> for Session {
-    fn from_row(row: &sqlx::postgres::PgRow) -> Result<Self, sqlx::Error> {
+impl sqlx::FromRow<'_, sqlx::sqlite::SqliteRow> for Session {
+    fn from_row(row: &sqlx::sqlite::SqliteRow) -> Result<Self, sqlx::Error> {
         use sqlx::Row;
 
         let recipe_json: Option<String> = row.try_get("recipe_json")?;
@@ -903,7 +974,7 @@ impl sqlx::FromRow<'_, sqlx::postgres::PgRow> for Session {
 }
 
 async fn insert_usage_ledger_row(
-    tx: &mut sqlx::Transaction<'_, Postgres>,
+    tx: &mut sqlx::Transaction<'_, Sqlite>,
     session_id: &str,
     model: Option<&str>,
     usage: &MessageUsage,
@@ -920,7 +991,7 @@ async fn insert_usage_ledger_row(
             cache_read_tokens, cache_write_tokens,
             cost, cost_source, is_compaction
         )
-        VALUES ($1, FLOOR(EXTRACT(EPOCH FROM CURRENT_TIMESTAMP))::bigint, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+        VALUES ($1, unixepoch(CURRENT_TIMESTAMP), $2, $3, $4, $5, $6, $7, $8, $9, $10)
         RETURNING id
         "#,
     )
@@ -976,7 +1047,7 @@ impl SessionStorage {
                     COALESCE($1, $2 || '_' || CAST(COALESCE((
                         SELECT MAX(CAST(SUBSTR(id, 10) AS BIGINT))
                         FROM sessions
-                        WHERE left(id, 9) = $3 || '_' AND SUBSTR(id, 10) ~ '^[0-9]{1,9}$'
+                        WHERE substr(id,1,9) = $3 || '_' AND length(id) BETWEEN 10 AND 18 AND substr(id,10) NOT GLOB '*[^0-9]*'
                     ), 0) + 1 AS TEXT)),
                     $4,
                     $5,
@@ -1024,7 +1095,7 @@ impl SessionStorage {
     }
 
     async fn get_session(&self, id: &str, include_messages: bool) -> Result<Session> {
-        let pool = self.pool().await?;
+        let pool = self.read_pool().await?;
         let mut session = sqlx::query_as::<_, Session>(
             r#"
         SELECT id, workspace_id, working_dir, name, user_set_name, session_type, created_at, updated_at, extension_data,
@@ -1278,7 +1349,7 @@ impl SessionStorage {
         let mut having_clauses = Vec::new();
         let normalized_message_timestamp = normalized_message_timestamp_sql("m.created_timestamp");
         let sort_timestamp_sql =
-            format!("COALESCE(MAX({normalized_message_timestamp}), FLOOR(EXTRACT(EPOCH FROM s.updated_at))::bigint)");
+            format!("COALESCE(MAX({normalized_message_timestamp}), unixepoch(s.updated_at))");
         if let Some(types) = filters.types {
             let placeholders = types.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
             where_clauses.push(format!("s.session_type IN ({})", placeholders));
@@ -1320,7 +1391,7 @@ impl SessionStorage {
         let limit_clause = if query.limit.is_some() { "LIMIT ?" } else { "" };
 
         let message_count_sql = if has_limit {
-            "0::bigint".to_string()
+            "0".to_string()
         } else {
             format!(
                 "COUNT(m.id) FILTER (WHERE {})",
@@ -1391,7 +1462,7 @@ impl SessionStorage {
             q = q.bind(limit as i64);
         }
 
-        let pool = self.pool().await?;
+        let pool = self.read_pool().await?;
         if has_limit {
             let mut tx = pool.begin().await?;
             let mut sessions = q.fetch_all(&mut *tx).await?;
@@ -1404,7 +1475,7 @@ impl SessionStorage {
     }
 
     async fn populate_visible_message_counts(
-        tx: &mut sqlx::Transaction<'_, Postgres>,
+        tx: &mut sqlx::Transaction<'_, Sqlite>,
         sessions: &mut [Session],
     ) -> Result<()> {
         let mut counts = HashMap::with_capacity(sessions.len());
@@ -1484,7 +1555,7 @@ impl SessionStorage {
             sessions.truncate(page_size);
         }
         if include_last_message_snippet {
-            let pool = self.pool().await?;
+            let pool = self.read_pool().await?;
             super::last_message_snippet::hydrate_last_message_snippets(pool, &mut sessions).await?;
         }
 
@@ -1549,14 +1620,14 @@ impl SessionStorage {
         let query = format!(
             r#"
             SELECT COUNT(*) as total_sessions,
-                   COALESCE(SUM(COALESCE(accumulated_total_tokens, total_tokens)), 0)::bigint as total_tokens
+                   COALESCE(SUM(COALESCE(accumulated_total_tokens, total_tokens)), 0) as total_tokens
             FROM sessions
             WHERE session_type IN ({})
             "#,
             placeholders
         );
 
-        let pool = self.pool().await?;
+        let pool = self.read_pool().await?;
         let mut q =
             sqlx::query_as::<_, (i64, Option<i64>)>(crate::database::numbered_parameters(&query));
         for t in types {
@@ -1656,7 +1727,7 @@ impl SessionStorage {
     }
 
     async fn get_session_usage_totals(&self, session_id: &str) -> Result<SessionUsageTotals> {
-        let pool = self.pool().await?;
+        let pool = self.read_pool().await?;
         let (input, output, total, cache_read, cache_write, cost) = sqlx::query_as::<
             _,
             (
@@ -1675,8 +1746,8 @@ impl SessionStorage {
                 SELECT s.id FROM sessions s JOIN tree ON s.parent_session_id = tree.id
             )
             SELECT
-                SUM(u.input_tokens)::bigint, SUM(u.output_tokens)::bigint, SUM(u.total_tokens)::bigint,
-                SUM(u.cache_read_tokens)::bigint, SUM(u.cache_write_tokens)::bigint, SUM(u.cost)
+                SUM(u.input_tokens), SUM(u.output_tokens), SUM(u.total_tokens),
+                SUM(u.cache_read_tokens), SUM(u.cache_write_tokens), SUM(u.cost)
             FROM usage_ledger u
             WHERE u.session_id IN (SELECT id FROM tree)
             "#,
@@ -1857,7 +1928,7 @@ impl SessionStorage {
     ) -> Result<crate::session::chat_history_search::ChatRecallResults> {
         use crate::session::chat_history_search::ChatHistorySearch;
 
-        let pool = self.pool().await?;
+        let pool = self.read_pool().await?;
         ChatHistorySearch::new(
             pool,
             query,
@@ -2218,6 +2289,77 @@ mod tests {
             .unwrap()
     }
 
+    #[cfg(feature = "acp-http")]
+    #[tokio::test]
+    async fn directory_access_project_retains_session_path() {
+        use super::projects::ProjectChange;
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let sm = SessionManager::new(base.to_owned());
+        let save = |id, root: &str| ProjectChange::Save {
+            id,
+            name: "Example".into(),
+            roots: vec![root.into()],
+            pinned: false,
+        };
+        let id = sm
+            .change_project(save(None, "src"), base)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(sm.change_project(save(None, "src"), base).await.is_err());
+        let task = sm
+            .create_session(
+                base.join("src"),
+                "task".into(),
+                SessionType::User,
+                GooseMode::default(),
+            )
+            .await
+            .unwrap();
+        sm.update(&task.id)
+            .project_id(Some(id.clone()))
+            .apply()
+            .await
+            .unwrap();
+        sm.change_project(save(Some(id.clone()), "other"), base)
+            .await
+            .unwrap();
+        sm.change_project(ProjectChange::Delete { id: id.clone() }, base)
+            .await
+            .unwrap();
+        assert!(sm.workspace_projects().await.unwrap()[0].deleted);
+        sm.change_project(ProjectChange::Restore { id: id.clone() }, base)
+            .await
+            .unwrap();
+        let tasks = sm.task_summaries(base).await.unwrap();
+        assert_eq!(tasks[0].directory.as_deref(), Some("src"));
+        assert_eq!(tasks[0].project_id.as_ref(), Some(&id));
+    }
+
+    #[cfg(feature = "acp-http")]
+    #[tokio::test]
+    async fn directory_access_returns_only_user_summaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let sm = SessionManager::new(dir.path().to_owned());
+        let user = create_session_for_list(&sm, "/tmp/tasks", true).await;
+        sm.create_session(
+            dir.path().to_owned(),
+            "not user".to_owned(),
+            SessionType::Acp,
+            GooseMode::default(),
+        )
+        .await
+        .unwrap();
+        let tasks = sm.task_summaries(dir.path()).await.unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].session_id, user);
+        let json = serde_json::to_value(&tasks[0]).unwrap();
+        assert_eq!(json.as_object().unwrap().len(), 3);
+        assert_eq!(json["title"], "Session in /tmp/tasks");
+        assert!(json["updatedAt"].is_i64());
+    }
+
     async fn create_session_for_list(
         sm: &SessionManager,
         working_dir: &str,
@@ -2434,7 +2576,7 @@ mod tests {
         let pool = sm.storage.pool().await.unwrap();
 
         let index_exists: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_indexes WHERE schemaname = current_schema() AND indexname = 'idx_messages_session_created')",
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_messages_session_created')",
         )
         .fetch_one(pool)
         .await
@@ -3376,8 +3518,7 @@ mod tests {
         let pool = sm.storage().pool().await.unwrap();
 
         let index_exists: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_indexes
-             WHERE schemaname = current_schema() AND indexname = 'idx_session_tags_key_value')",
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_session_tags_key_value')",
         )
         .fetch_one(pool)
         .await
@@ -4429,13 +4570,15 @@ mod tests {
                 .unwrap();
         assert_eq!(source_sequence, ledger_id);
 
-        let columns = sqlx::query("SELECT column_name AS name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'external_agent_usage_outbox' ORDER BY ordinal_position")
-            .fetch_all(pool)
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|row| row.try_get::<String, _>("name").unwrap())
-            .collect::<Vec<_>>();
+        let columns = sqlx::query(
+            "SELECT name FROM pragma_table_info('external_agent_usage_outbox') ORDER BY cid",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.try_get::<String, _>("name").unwrap())
+        .collect::<Vec<_>>();
         for forbidden in [
             "cost",
             "tenant_id",
@@ -4586,3 +4729,6 @@ mod tests {
         assert_eq!(remaining, 0);
     }
 }
+
+#[cfg(feature = "acp-http")]
+pub(crate) mod projects;

@@ -39,6 +39,13 @@ impl RuntimeLocalState {
         self.storage.get_run(run_id).await
     }
 
+    pub(crate) async fn latest_session_runs(
+        &self,
+        ids: &[&str],
+    ) -> Result<std::collections::HashMap<String, DurableRunRecord>> {
+        self.storage.latest_session_runs(ids).await
+    }
+
     pub(crate) async fn get_latest_run_for_session(
         &self,
         session_id: &SessionId,

@@ -862,7 +862,24 @@ impl StateMachineServices {
             Some((bound_provider, bound_session)) if bound_provider == provider.get_name() => {
                 if let Err(error) = provider.resume(&bound_session).await {
                     if matches!(&self.goose_platform, GoosePlatform::PraxisRuntime) {
-                        return Err(anyhow!("Could not restore external Coding Agent session"));
+                        if bound_provider != crate::providers::codex_acp::CODEX_ACP_PROVIDER_NAME
+                            || !crate::providers::codex_acp::rollout_missing(
+                                &session.working_dir,
+                                &bound_session,
+                            )
+                            .await?
+                        {
+                            return Err(anyhow!("Could not restore external Coding Agent session"));
+                        }
+                        // The fresh ACP session still has its first-prompt handoff pending.
+                        storage
+                            .replace_missing_codex_thread(
+                                session_id,
+                                &bound_session,
+                                &created_provider_session_id,
+                            )
+                            .await?;
+                        return Ok(provider);
                     }
                     drop(error);
                     warn!("Could not resume provider session; replacing the local binding");
@@ -917,11 +934,14 @@ impl StateMachineServices {
         &self,
         session_id: &str,
     ) -> Result<oi_kit_providers::model::ModelConfig> {
-        let model_config = self.model_config_for_session(session_id).await?;
+        let session = self.session_manager.get_session(session_id, false).await?;
+        let model_config = crate::agents::provider_manager::model_config_for(&session)?;
         let provider_name = self.provider(session_id).await?.get_name().to_string();
-        crate::providers::get_from_registry(&provider_name)
-            .await?
-            .normalize_model_config(model_config)
+        match crate::providers::get_from_registry(&provider_name).await {
+            Ok(entry) => entry.normalize_model_config(model_config),
+            Err(_) if self.providers.pinned(&session).await.is_some() => Ok(model_config),
+            Err(error) => Err(error),
+        }
     }
 
     pub async fn list_tools(
@@ -1472,11 +1492,20 @@ impl StateMachineServices {
         model_config: oi_kit_providers::model::ModelConfig,
     ) -> Result<()> {
         let mut session = self.session_manager.get_session(session_id, false).await?;
-        let registry_entry = crate::providers::get_from_registry(provider_name).await?;
+        session.provider_name = Some(provider_name.to_string());
+        let registry_entry = match crate::providers::get_from_registry(provider_name).await {
+            Ok(entry) => Some(entry),
+            Err(error) => {
+                if self.providers.pinned(&session).await.is_some() {
+                    None
+                } else {
+                    return Err(error);
+                }
+            }
+        };
         let model_config =
             crate::model_config::materialize_model_config(provider_name, model_config)?;
 
-        session.provider_name = Some(provider_name.to_string());
         session.model_config = Some(model_config.clone());
         let provider = self
             .providers
@@ -1488,7 +1517,10 @@ impl StateMachineServices {
             model_config,
             &provider.thinking_effort_support(),
         )?;
-        let effective_model_config = registry_entry.normalize_model_config(model_config.clone())?;
+        let effective_model_config = match &registry_entry {
+            Some(entry) => entry.normalize_model_config(model_config.clone())?,
+            None => model_config.clone(),
+        };
 
         // A provider that manages its own model has to accept the selection
         // before the session persists it.

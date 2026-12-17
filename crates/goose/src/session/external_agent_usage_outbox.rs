@@ -2,7 +2,7 @@ use super::session_manager::SessionStorage;
 use anyhow::{anyhow, ensure, Result};
 use praxis_protocol::{RunId, SessionId, UnixMillis, WorkspaceId};
 use sha2::{Digest, Sha256};
-use sqlx::{Postgres, Row, Transaction};
+use sqlx::{Row, Sqlite, Transaction};
 
 const OBSERVATION_ID_CONTEXT: &str = "praxis-external-agent-usage-observation-v1";
 
@@ -60,7 +60,7 @@ pub(super) struct ExternalAgentUsageCandidate<'a> {
 }
 
 pub(super) async fn prepare_external_agent_usage_observation(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Transaction<'_, Sqlite>,
     candidate: ExternalAgentUsageCandidate<'_>,
 ) -> Result<ExternalAgentUsagePreparation> {
     let (Some(message_id), Some(agent_provider)) = (candidate.message_id, candidate.agent_provider)
@@ -123,7 +123,7 @@ pub(super) async fn prepare_external_agent_usage_observation(
 }
 
 pub(super) async fn append_external_agent_usage_observation(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut Transaction<'_, Sqlite>,
     pending: PendingExternalAgentUsageObservation,
     source_sequence: i64,
     observed_at: UnixMillis,
@@ -228,7 +228,7 @@ impl PendingExternalAgentUsageObservation {
         })
     }
 
-    fn matches_row(&self, row: &sqlx::postgres::PgRow) -> Result<bool> {
+    fn matches_row(&self, row: &sqlx::sqlite::SqliteRow) -> Result<bool> {
         Ok(
             self.workspace_id.0 == row.try_get::<String, _>("workspace_id")?
                 && self.session_id.0 == row.try_get::<String, _>("session_id")?
@@ -267,14 +267,14 @@ impl SessionStorage {
         .bind(&self.workspace_id().0)
         .bind(i64::try_from(after)?)
         .bind(i64::from(limit))
-        .fetch_all(self.pool().await?)
+        .fetch_all(self.read_pool().await?)
         .await?;
         rows.into_iter().map(observation_from_row).collect()
     }
 }
 
 #[allow(dead_code)]
-fn observation_from_row(row: sqlx::postgres::PgRow) -> Result<ExternalAgentUsageObservation> {
+fn observation_from_row(row: sqlx::sqlite::SqliteRow) -> Result<ExternalAgentUsageObservation> {
     Ok(ExternalAgentUsageObservation {
         observation_id: row.try_get("observation_id")?,
         workspace_id: WorkspaceId(row.try_get("workspace_id")?),

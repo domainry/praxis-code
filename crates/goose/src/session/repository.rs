@@ -2,7 +2,7 @@ use super::durable::WorkspaceEventHub;
 use super::model::LOCAL_WORKSPACE_ID;
 use crate::action_required_manager::ActionRequiredManager;
 use anyhow::Result;
-use sqlx::{PgPool, Row};
+use sqlx::{Row, SqlitePool};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -10,9 +10,8 @@ use std::sync::Arc;
 pub const SESSIONS_FOLDER: &str = "sessions";
 
 pub struct SessionStorage {
-    pub(super) pool: tokio::sync::OnceCell<PgPool>,
+    database: tokio::sync::OnceCell<Arc<crate::database::Database>>,
     session_dir: PathBuf,
-    managed: bool,
     pub(super) workspace_id: praxis_protocol::WorkspaceId,
     pub(super) action_required: Arc<ActionRequiredManager>,
     pub(super) event_hub: Arc<WorkspaceEventHub>,
@@ -37,9 +36,8 @@ impl SessionStorage {
     ) -> Self {
         let session_dir = data_dir.join(SESSIONS_FOLDER);
         Self {
-            pool: tokio::sync::OnceCell::new(),
+            database: tokio::sync::OnceCell::new(),
             session_dir,
-            managed: managed_runtime(),
             workspace_id,
             action_required: Arc::new(ActionRequiredManager::new()),
             event_hub: Arc::new(WorkspaceEventHub::default()),
@@ -47,16 +45,25 @@ impl SessionStorage {
         }
     }
 
-    #[doc(hidden)]
-    pub async fn pool(&self) -> Result<&PgPool> {
-        self.pool
+    async fn database(&self) -> Result<&crate::database::Database> {
+        let db = self
+            .database
             .get_or_try_init(|| async {
-                let pool =
-                    crate::database::open(&self.session_dir, "sessions", self.managed).await?;
-                super::schema::create(&pool).await?;
-                Ok(pool)
+                let db = crate::database::open(&self.session_dir, "sessions").await?;
+                super::schema::create(&db.writer).await?;
+                Ok::<_, anyhow::Error>(db)
             })
-            .await
+            .await?;
+        Ok(db)
+    }
+
+    #[doc(hidden)]
+    pub async fn pool(&self) -> Result<&SqlitePool> {
+        Ok(&self.database().await?.writer)
+    }
+
+    pub(crate) async fn read_pool(&self) -> Result<&SqlitePool> {
+        Ok(&self.database().await?.readers)
     }
 
     pub(crate) async fn external_agent_session_binding(
@@ -67,7 +74,7 @@ impl SessionStorage {
             "SELECT provider_name, provider_session_id FROM external_agent_sessions WHERE session_id = $1",
         )
         .bind(session_id)
-        .fetch_optional(self.pool().await?)
+        .fetch_optional(self.read_pool().await?)
         .await?;
         row.map(|row| {
             Ok((
@@ -76,6 +83,29 @@ impl SessionStorage {
             ))
         })
         .transpose()
+    }
+
+    pub(crate) async fn replace_missing_codex_thread(
+        &self,
+        session_id: &str,
+        previous: &str,
+        replacement: &str,
+    ) -> Result<()> {
+        let result = sqlx::query(
+            "UPDATE external_agent_sessions SET provider_session_id = $1, updated_at = CURRENT_TIMESTAMP
+             WHERE session_id = $2 AND provider_name = $3 AND provider_session_id = $4",
+        )
+        .bind(replacement)
+        .bind(session_id)
+        .bind(crate::providers::codex_acp::CODEX_ACP_PROVIDER_NAME)
+        .bind(previous)
+        .execute(self.pool().await?)
+        .await?;
+        anyhow::ensure!(
+            result.rows_affected() == 1,
+            "Codex thread binding changed during recovery"
+        );
+        Ok(())
     }
 
     pub(crate) async fn bind_external_agent_session(
@@ -140,11 +170,4 @@ impl SessionStorage {
         tx.commit().await?;
         Ok(())
     }
-}
-
-fn managed_runtime() -> bool {
-    #[cfg(feature = "acp-http")]
-    return crate::runtime::managed_database_active();
-    #[cfg(not(feature = "acp-http"))]
-    false
 }

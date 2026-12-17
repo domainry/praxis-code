@@ -31,11 +31,95 @@ enum PraxisRunStart {
 }
 
 impl RuntimeApplication {
+    pub(crate) fn project_manager(&self) -> &crate::session::SessionManager {
+        &self.services.session_manager
+    }
+    fn model_lock(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.model_changes.lock().unwrap();
+        locks.retain(|_, l| l.strong_count() > 0);
+        if let Some(lock) = locks.get(id).and_then(std::sync::Weak::upgrade) {
+            return lock;
+        }
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        locks.insert(id.into(), Arc::downgrade(&lock));
+        lock
+    }
+
+    pub(crate) async fn agent_catalog(
+        &self,
+        id: Option<&str>,
+        selection: Option<&str>,
+    ) -> Result<serde_json::Value, agent_client_protocol::Error> {
+        use crate::acp::ACP_CURRENT_MODEL;
+        let reject = agent_client_protocol::Error::invalid_params;
+        let RuntimeApplicationProvider::ExternalAgent(provider) = &self.route.provider else {
+            return Err(reject());
+        };
+        let pinned = &self.route.model_config.model_name;
+        let (default, models) = if pinned == ACP_CURRENT_MODEL {
+            self.services.providers.agent_models().ok_or_else(reject)?
+        } else {
+            (pinned.clone(), vec![pinned.clone()])
+        };
+        let mut current = default;
+        if let Some(id) = id {
+            let _guard = self.model_lock(id).try_lock_owned().map_err(|_| reject())?;
+            let mut config = self
+                .services
+                .model_config_for_session(id)
+                .await
+                .map_err(|_| reject())?;
+            if let Some(model) = selection {
+                if pinned != ACP_CURRENT_MODEL
+                    || !models.iter().any(|m| m == model)
+                    || self.runs().agent_run_id(id).is_some()
+                {
+                    return Err(reject());
+                }
+                config.model_name = model.to_owned();
+                self.services
+                    .switch_provider(id, provider, config.clone())
+                    .await
+                    .map_err(|_| reject())?;
+            }
+            if pinned == ACP_CURRENT_MODEL && config.model_name != ACP_CURRENT_MODEL {
+                current = config.model_name
+            }
+        } else if selection.is_some() {
+            return Err(reject());
+        }
+        Ok(
+            serde_json::json!({"workspaceId":self.route.workspace_id,"sessionId":id,"provider":provider,"models":models,"currentModelId":current,"canSwitch":pinned==ACP_CURRENT_MODEL && models.len()>1}),
+        )
+    }
+
     pub(crate) async fn create_praxis_session(
         &self,
         request: CreateConversationSessionRequest,
     ) -> Result<ConversationSession, agent_client_protocol::Error> {
-        let cwd = self.session_cwd.clone();
+        let project_id = request.tags.get("praxis.projectId").cloned();
+        let cwd = if let Some(id) = &project_id {
+            let invalid = || {
+                agent_client_protocol::Error::invalid_params().data("Project directory unavailable")
+            };
+            let projects = self
+                .project_manager()
+                .workspace_projects()
+                .await
+                .internal_err_ctx("Failed to load projects")?;
+            let root = projects
+                .iter()
+                .find(|p| !p.deleted && p.id == *id)
+                .and_then(|p| p.roots.first())
+                .ok_or_else(invalid)?;
+            if request.tags.get("praxis.directory") != Some(root) {
+                return Err(invalid());
+            }
+            crate::acp::transport::praxis::project_directory(&self.session_cwd, root)
+                .map_err(|_| invalid())?
+        } else {
+            self.session_cwd.clone()
+        };
         validate_absolute_cwd(&cwd)?;
         let title = request
             .title
@@ -68,6 +152,8 @@ impl RuntimeApplication {
             self.services
                 .session_manager
                 .update(&session.id)
+                .project_id(project_id)
+                .user_provided_name(request.title.unwrap_or_default())
                 .provider_name(provider)
                 .model_config(model_config)
                 .extension_data(extension_data)
@@ -87,26 +173,19 @@ impl RuntimeApplication {
                 .get_session(&session.id, false)
                 .await
                 .internal_err_ctx("Failed to reload Praxis Session")?;
-            match &self.route.provider {
-                RuntimeApplicationProvider::ExternalAgent(_) => {
-                    self.services.provider(&session.id).await.map_err(|_| {
+            // External agents authenticate on first prompt, once a cancellable run exists.
+            if let RuntimeApplicationProvider::NativeModel(provider) = &self.route.provider {
+                self.services
+                    .update_provider(
+                        Arc::clone(provider),
+                        self.route.model_config.clone(),
+                        &session.id,
+                    )
+                    .await
+                    .map_err(|_| {
                         agent_client_protocol::Error::internal_error()
-                            .data("Failed to start external Coding Agent Provider")
+                            .data("Failed to start native Model Gateway Provider")
                     })?;
-                }
-                RuntimeApplicationProvider::NativeModel(provider) => {
-                    self.services
-                        .update_provider(
-                            Arc::clone(provider),
-                            self.route.model_config.clone(),
-                            &session.id,
-                        )
-                        .await
-                        .map_err(|_| {
-                            agent_client_protocol::Error::internal_error()
-                                .data("Failed to start native Model Gateway Provider")
-                        })?;
-                }
             }
             Ok::<_, agent_client_protocol::Error>(session)
         }
@@ -126,6 +205,19 @@ impl RuntimeApplication {
         }
     }
 
+    pub(crate) async fn task_summaries(
+        &self,
+        id: &praxis_protocol::WorkspaceId,
+    ) -> Result<Vec<crate::session::session_manager::TaskSummary>, agent_client_protocol::Error>
+    {
+        self.ensure_workspace(id)?;
+        self.services
+            .session_manager
+            .task_summaries(&self.session_cwd)
+            .await
+            .internal_err_ctx("Failed to read task directory")
+    }
+
     pub(crate) async fn list_praxis_sessions(
         &self,
     ) -> Result<ConversationSessionList, agent_client_protocol::Error> {
@@ -135,10 +227,19 @@ impl RuntimeApplication {
             .list_sessions_by_types(&[SessionType::User])
             .await
             .internal_err_ctx("Failed to list Praxis Sessions")?;
-        let mut result = Vec::with_capacity(sessions.len());
-        for session in sessions {
-            result.push(self.praxis_session(&session).await?);
-        }
+        let ids = sessions.iter().map(|s| s.id.as_str()).collect::<Vec<_>>();
+        let mut runs = self
+            .local_state
+            .latest_session_runs(&ids)
+            .await
+            .internal_err_ctx("Failed to load Praxis Session Runs")?;
+        let result = sessions
+            .iter()
+            .map(|session| {
+                let last = runs.remove(&session.id).map(protocol_run);
+                Self::session_summary(session, last)
+            })
+            .collect();
         Ok(ConversationSessionList {
             workspace_id: self.local_state.workspace_id().clone(),
             sessions: result,
@@ -214,14 +315,18 @@ impl RuntimeApplication {
             .await
             .internal_err_ctx("Failed to load Praxis Session Run")?
             .map(protocol_run);
-        Ok(ConversationSession {
+        Ok(Self::session_summary(session, last_run))
+    }
+
+    fn session_summary(session: &Session, last_run: Option<ProtocolRun>) -> ConversationSession {
+        ConversationSession {
             workspace_id: session.workspace_id.clone(),
             session_id: DurableSessionId(session.id.clone()),
             title: session.name.clone(),
             created_at: DurableUnixMillis(session.created_at.timestamp_millis()),
             updated_at: DurableUnixMillis(session.updated_at.timestamp_millis()),
             last_run,
-        })
+        }
     }
 
     pub(crate) async fn start_praxis_prompt(
@@ -248,13 +353,27 @@ impl RuntimeApplication {
         session_id: &str,
         request: SubmitConversationPromptRequest,
     ) -> Result<PreparedPraxisPrompt, agent_client_protocol::Error> {
-        self.services
+        let task = self
+            .services
             .session_manager
             .get_session(session_id, false)
             .await
             .map_err(|_| {
                 agent_client_protocol::Error::resource_not_found(Some(session_id.to_string()))
             })?;
+        if task.working_dir != self.session_cwd {
+            let invalid = || {
+                agent_client_protocol::Error::invalid_params().data("Task directory unavailable")
+            };
+            let path = task
+                .working_dir
+                .strip_prefix(&self.session_cwd)
+                .ok()
+                .and_then(std::path::Path::to_str)
+                .ok_or_else(invalid)?;
+            crate::acp::transport::praxis::project_directory(&self.session_cwd, path)
+                .map_err(|_| invalid())?;
+        }
         validate_praxis_content(&request.content)?;
         crate::message_admission::validate_message_id(&request.message_id)
             .invalid_params_err_ctx("Invalid Praxis HTTP message ID")?;
@@ -354,6 +473,7 @@ impl RuntimeApplication {
         run_id: &str,
         cancel_token: CancellationToken,
     ) -> Result<PraxisRunStart, agent_client_protocol::Error> {
+        let _guard = self.model_lock(session_id).lock_owned().await;
         self.services
             .start_prompt_run(
                 session_id,
@@ -399,6 +519,29 @@ impl RuntimeApplication {
             run_id: run_id.clone(),
             cancel_token: cancel_token.clone(),
         };
+        if let RuntimeApplicationProvider::NativeModel(provider) = &self.route.provider {
+            if let Err(_) = self
+                .services
+                .update_provider(
+                    Arc::clone(provider),
+                    self.route.model_config.clone(),
+                    &session_id,
+                )
+                .await
+            {
+                let durable_error = DurableRunError {
+                    code: "provider_bind_failed".to_string(),
+                    message: "Native Model Gateway provider could not be bound".to_string(),
+                    retryable: false,
+                };
+                let _ = self
+                    .finish_durable_run(&run_id, DurableRunStatus::Failed, Some(&durable_error))
+                    .await;
+                self.clear_active_run(&session_id, &run_id).await;
+                return Err(agent_client_protocol::Error::internal_error()
+                    .data("Native Model Gateway provider could not be bound"));
+            }
+        }
         let reply = self
             .services
             .reply(
@@ -414,17 +557,24 @@ impl RuntimeApplication {
         let stream = match reply {
             Ok(stream) => stream,
             Err(_) => {
+                let message = match &self.route.provider {
+                    RuntimeApplicationProvider::ExternalAgent(_) => {
+                        "External Coding Agent failed to start the Run"
+                    }
+                    RuntimeApplicationProvider::NativeModel(_) => {
+                        "Model Gateway failed to start the Run"
+                    }
+                };
                 let durable_error = DurableRunError {
                     code: "reply_start_failed".to_string(),
-                    message: "External Coding Agent failed to start the Run".to_string(),
+                    message: message.to_string(),
                     retryable: false,
                 };
                 let _ = self
                     .finish_durable_run(&run_id, DurableRunStatus::Failed, Some(&durable_error))
                     .await;
                 self.clear_active_run(&session_id, &run_id).await;
-                return Err(agent_client_protocol::Error::internal_error()
-                    .data("External Coding Agent failed to start the Run"));
+                return Err(agent_client_protocol::Error::internal_error().data(message));
             }
         };
         let result = self
@@ -433,14 +583,22 @@ impl RuntimeApplication {
         let (status, durable_error) = match &result {
             Ok(outcome) if outcome.was_cancelled => (DurableRunStatus::Cancelled, None),
             Ok(_) => (DurableRunStatus::Completed, None),
-            Err(_) => (
-                DurableRunStatus::Failed,
-                Some(DurableRunError {
-                    code: "agent_stream_failed".to_string(),
-                    message: "External Coding Agent stream failed".to_string(),
-                    retryable: false,
-                }),
-            ),
+            Err(_) => {
+                let message = match &self.route.provider {
+                    RuntimeApplicationProvider::ExternalAgent(_) => {
+                        "External Coding Agent stream failed"
+                    }
+                    RuntimeApplicationProvider::NativeModel(_) => "Model Gateway stream failed",
+                };
+                (
+                    DurableRunStatus::Failed,
+                    Some(DurableRunError {
+                        code: "agent_stream_failed".to_string(),
+                        message: message.to_string(),
+                        retryable: false,
+                    }),
+                )
+            }
         };
         let durable_result = self
             .finish_durable_run(&run_id, status, durable_error.as_ref())
@@ -457,10 +615,36 @@ impl RuntimeApplication {
         cancel_token: &CancellationToken,
         mut stream: BoxStream<'_, Result<crate::agents::AgentEvent>>,
     ) -> Result<AgentStreamOutcome, agent_client_protocol::Error> {
+        // The agent can yield a queued delta while its own SQLite write is pending.
+        // Keep polling it during persistence so it can release the sole writer.
+        // A bounded send here could recreate the same wait cycle during a burst.
+        let (tx, rx) = mpsc::unbounded_channel();
+        let produce = async move {
+            while let Some(event) = stream.next().await {
+                tokio::task::coop::consume_budget().await;
+                let failed = event.is_err();
+                if tx.send(event).is_err() || failed {
+                    break;
+                }
+            }
+            Ok::<_, agent_client_protocol::Error>(())
+        };
+        let persist = self.persist_praxis_agent_events(session_id, run_id, cancel_token, rx);
+        let (_, outcome) = tokio::try_join!(produce, persist)?;
+        Ok(outcome)
+    }
+
+    async fn persist_praxis_agent_events(
+        &self,
+        session_id: &str,
+        run_id: &str,
+        cancel_token: &CancellationToken,
+        mut stream: mpsc::UnboundedReceiver<Result<crate::agents::AgentEvent>>,
+    ) -> Result<AgentStreamOutcome, agent_client_protocol::Error> {
         let mut output_token_limit_reached = false;
         let mut output_limit = OutputTokenLimitTracker::default();
         let mut last_message_was_error = false;
-        while let Some(event) = stream.next().await {
+        while let Some(event) = stream.recv().await {
             if cancel_token.is_cancelled() {
                 continue;
             }
@@ -1214,6 +1398,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn workspace_model_policy_blocks_selection_and_cold_catalog_does_not_start_an_agent() {
+        let root = tempfile::tempdir().unwrap();
+        let services = StateMachineServices::with_config(acp_services_config(
+            Arc::new(SessionManager::new(root.path().to_path_buf())),
+            root.path().to_path_buf(),
+            true,
+            GoosePlatform::PraxisRuntime,
+        ));
+        let mut application = RuntimeApplication::new(
+            services.clone(),
+            AcpBuiltinSelection::default(),
+            root.path().to_path_buf(),
+            runtime_application_config(&services),
+            None,
+        );
+        let pinned = application.agent_catalog(None, None).await.unwrap();
+        assert_eq!(pinned["models"], serde_json::json!(["test-model"]));
+        assert_eq!(pinned["canSwitch"], false);
+        assert!(application
+            .agent_catalog(None, Some("other"))
+            .await
+            .is_err());
+        application.route.model_config.model_name = crate::acp::ACP_CURRENT_MODEL.to_owned();
+        assert!(application.agent_catalog(None, None).await.is_err());
+        let lock = application.model_lock("one");
+        let _held = lock.lock().await;
+        assert!(application.model_lock("one").try_lock().is_err());
+        assert!(application.model_lock("two").try_lock().is_ok());
+    }
+
+    #[tokio::test]
+    async fn only_explicit_session_titles_are_protected_from_automatic_naming() {
+        let root = tempfile::tempdir().unwrap();
+        let services = StateMachineServices::with_config(acp_services_config(
+            Arc::new(SessionManager::new(root.path().to_path_buf())),
+            root.path().to_path_buf(),
+            true,
+            GoosePlatform::PraxisRuntime,
+        ));
+        let application = RuntimeApplication::new(
+            services.clone(),
+            AcpBuiltinSelection::default(),
+            root.path().to_path_buf(),
+            runtime_application_config(&services),
+            None,
+        );
+        for (title, expected, protected) in [
+            (Some("  验收计划  "), "验收计划", true),
+            (Some(" "), "New Chat", false),
+            (None, "New Chat", false),
+        ] {
+            let created = application
+                .create_praxis_session(CreateConversationSessionRequest {
+                    title: title.map(str::to_owned),
+                    tags: Default::default(),
+                })
+                .await
+                .unwrap();
+            let stored = services
+                .session_manager
+                .get_session(&created.session_id.0, false)
+                .await
+                .unwrap();
+            assert_eq!(stored.name, expected);
+            assert_eq!(stored.user_set_name, protected);
+        }
+    }
+
+    #[tokio::test]
     async fn conversation_revision_preflight_reads_the_authoritative_event_sequence() {
         let root = tempfile::tempdir().unwrap();
         let services = StateMachineServices::with_config(acp_services_config(
@@ -1247,6 +1500,62 @@ mod tests {
         assert_eq!(revision.workspace_id, session.workspace_id);
         assert_eq!(revision.session_id.0, session.id);
         assert_eq!(revision.event_sequence.0, 0);
+    }
+
+    #[tokio::test]
+    async fn praxis_stream_releases_writer_before_the_next_event_is_persisted() {
+        let root = tempfile::tempdir().unwrap();
+        let services = StateMachineServices::with_config(acp_services_config(
+            Arc::new(SessionManager::new(root.path().to_path_buf())),
+            root.path().to_path_buf(),
+            true,
+            GoosePlatform::PraxisRuntime,
+        ));
+        let application = RuntimeApplication::new(
+            services.clone(),
+            AcpBuiltinSelection::default(),
+            root.path().to_path_buf(),
+            runtime_application_config(&services),
+            None,
+        );
+        let session = services
+            .session_manager
+            .create_session(
+                root.path().to_path_buf(),
+                "Coding only".to_string(),
+                SessionType::User,
+                GooseMode::Auto,
+            )
+            .await
+            .unwrap();
+        let writer = services.session_manager.storage().pool().await.unwrap();
+        let stream = async_stream::stream! {
+            let tx = crate::database::begin_storage_write(writer).await.unwrap();
+            yield Ok(crate::agents::AgentEvent::Message(Message::assistant().with_text("first")));
+            tx.commit().await.unwrap();
+            yield Ok(crate::agents::AgentEvent::Message(Message::assistant().with_text("last")));
+        };
+        let cancel = CancellationToken::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            application.forward_praxis_agent_stream(
+                &session.id,
+                "run-test",
+                &cancel,
+                Box::pin(stream),
+            ),
+        )
+        .await
+        .expect("event persistence must not block the producer holding the writer")
+        .unwrap();
+        let chunks = sqlx::query_scalar::<_, String>(
+            "SELECT json_extract(event_json, '$.payload.update.body.content[0].text') FROM workspace_events WHERE session_id = ? AND json_extract(event_json, '$.payload.runId') = 'run-test' ORDER BY event_seq",
+        )
+        .bind(&session.id)
+        .fetch_all(writer)
+        .await
+        .unwrap();
+        assert_eq!(chunks, ["first", "last"]);
     }
 
     #[tokio::test]

@@ -20,6 +20,28 @@ const CONTROL_TOKEN_CONTEXT: &str = "praxis-runtime-control-v1";
 pub(super) struct PraxisRuntimeSecret(Arc<Zeroizing<String>>);
 
 impl PraxisRuntimeSecret {
+    pub(super) fn verify_directory(
+        &self,
+        accesses: &[praxis_protocol::WorkspaceAccess],
+        now: praxis_protocol::UnixMillis,
+    ) -> Result<(), StatusCode> {
+        if accesses.is_empty() || accesses.len() > 100 {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let mut seen = std::collections::HashSet::new();
+        for access in accesses {
+            let verified = praxis_protocol::verify_workspace_access(self.expose(), access, now)
+                .map_err(|_| StatusCode::FORBIDDEN)?;
+            let path = format!("/praxis/v1/workspaces/{}/sessions", verified.workspace_id.0);
+            if !praxis_protocol::workspace_request_allowed(&verified, "GET", &path)
+                || !seen.insert(verified.workspace_id.0)
+            {
+                return Err(StatusCode::FORBIDDEN);
+            }
+        }
+        Ok(())
+    }
+
     fn expose(&self) -> &str {
         self.0.as_str()
     }
@@ -159,6 +181,44 @@ pub async fn check_acp_token(
     }
 }
 
+fn workspace_token_matches(token: &str, secret: &str, method: &str, path: &str) -> bool {
+    use praxis_protocol::{UnixMillis, verify_workspace_access_token, workspace_request_allowed};
+    let now = UnixMillis(chrono::Utc::now().timestamp_millis());
+    let Ok(access) = verify_workspace_access_token(secret, token, now) else {
+        return false;
+    };
+    if path.split('/').any(|segment| matches!(segment, "." | "..")) {
+        return false;
+    }
+    // session_directory independently verifies every workspace grant in the body.
+    if method == "POST" && path == "/praxis/v1/runtime/session-directory" {
+        return true;
+    }
+    if workspace_request_allowed(&access, method, path) {
+        return true;
+    }
+    // These client operations share the scope of the corresponding session
+    // and workspace reads. Apply the same canonical identifier checks.
+    let prefix = format!("/praxis/v1/workspaces/{}/", access.workspace_id.0);
+    let Some(route) = path.strip_prefix(&prefix) else {
+        return false;
+    };
+    match (method, route) {
+        ("GET", "coding-agent/models")
+        | ("POST", "projects" | "coding-agent/authentication/method") => {
+            workspace_request_allowed(&access, "GET", &format!("{prefix}sessions"))
+        }
+        ("POST", _) => route
+            .strip_prefix("sessions/")
+            .and_then(|rest| rest.strip_suffix("/model"))
+            .is_some_and(|id| {
+                !id.contains('/')
+                    && workspace_request_allowed(&access, "GET", &format!("{prefix}sessions/{id}"))
+            }),
+        _ => false,
+    }
+}
+
 pub(super) async fn check_praxis_token(
     State(state): State<PraxisRuntimeSecret>,
     request: Request,
@@ -171,6 +231,12 @@ pub(super) async fn check_praxis_token(
     if !query_contains_credential(&request)
         && header_token.is_some_and(|token| {
             temporary_token_matches(token, state.expose(), TEMPORARY_TOKEN_CONTEXT)
+                || workspace_token_matches(
+                    token,
+                    state.expose(),
+                    request.method().as_str(),
+                    request.uri().path(),
+                )
         })
     {
         Ok(next.run(request).await)
@@ -201,9 +267,9 @@ pub(super) async fn check_control_token(
 #[cfg(test)]
 mod tests {
     use super::{
-        activity_or_control_token_matches, query_contains_credential, temporary_token_matches,
-        PraxisRuntimeSecret, ACTIVITY_TOKEN_CONTEXT, CONTROL_TOKEN_CONTEXT,
-        TEMPORARY_TOKEN_CONTEXT,
+        ACTIVITY_TOKEN_CONTEXT, CONTROL_TOKEN_CONTEXT, PraxisRuntimeSecret,
+        TEMPORARY_TOKEN_CONTEXT, activity_or_control_token_matches, query_contains_credential,
+        temporary_token_matches,
     };
     use axum::body::Body;
     use axum::extract::Request;
@@ -211,6 +277,70 @@ mod tests {
     use base64::Engine;
     use hmac::{Hmac, KeyInit, Mac};
     use sha2::Sha256;
+
+    #[test]
+    fn scoped_client_cannot_change_workspace_or_reach_control_routes() {
+        use praxis_protocol::*;
+        let secret = "workspace-test";
+        let parent = issue_runtime_access(
+            secret,
+            UnixMillis(chrono::Utc::now().timestamp_millis() + 60_000),
+        )
+        .unwrap();
+        let scoped = attenuate_workspace_access(
+            &parent,
+            WorkspaceId("one".into()),
+            WorkspaceAccessProfile::WorkspaceClientV1,
+        )
+        .unwrap();
+        let allowed =
+            |method, path| super::workspace_token_matches(&scoped.token, secret, method, path);
+        assert!(allowed("GET", "/praxis/v1/workspaces/one/events"));
+        assert!(allowed(
+            "GET",
+            "/praxis/v1/workspaces/one/coding-agent/models"
+        ));
+        assert!(allowed(
+            "POST",
+            "/praxis/v1/workspaces/one/sessions/s/model"
+        ));
+        assert!(allowed("POST", "/praxis/v1/runtime/session-directory"));
+        for path in [
+            "/praxis/v1/workspaces/two/events",
+            "/praxis/v1/workspaces/two/projects",
+            "/praxis/v1/workspaces/one/sessions/../model",
+            "/praxis/v1/workspaces/one/sessions/x/runs/y/model",
+            "/praxis/v1/workspaces/one/approvals/a/resolve",
+            "/praxis/v1/runtime/identity",
+            "/praxis/v1/runtime/workspaces/command",
+            "/praxis/v1/principal",
+        ] {
+            assert!(!allowed("GET", path) && !allowed("POST", path), "{path}");
+        }
+    }
+
+    #[test]
+    fn directory_access_is_scoped_and_expires() {
+        use praxis_protocol::*;
+        let secret = PraxisRuntimeSecret::from("directory-test".to_string());
+        let access = issue_runtime_access(secret.expose(), UnixMillis(3000)).unwrap();
+        let scoped = |id: &str| {
+            attenuate_workspace_access(
+                &access,
+                WorkspaceId(id.into()),
+                WorkspaceAccessProfile::WorkspaceClientV1,
+            )
+            .unwrap()
+        };
+        let mut group = vec![scoped("a"), scoped("b")];
+        assert!(secret.verify_directory(&group, UnixMillis(2999)).is_ok());
+        assert!(secret.verify_directory(&group, UnixMillis(3000)).is_err());
+        assert!(secret.verify_directory(&[], UnixMillis(1)).is_err());
+        group[1] = scoped("a");
+        assert!(secret.verify_directory(&group, UnixMillis(1)).is_err());
+        group[1].workspace_id = WorkspaceId("b".into());
+        assert!(secret.verify_directory(&group, UnixMillis(1)).is_err());
+    }
 
     #[test]
     fn runtime_secret_debug_is_redacted() {

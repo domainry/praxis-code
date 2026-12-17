@@ -30,7 +30,7 @@ pub enum ProviderExecutionRoute {
 
 #[derive(Clone, Default)]
 pub struct ManagedRuntimePreparation {
-    authentication: Option<Arc<dyn ExternalAgentAuthenticationSession>>,
+    pub(crate) context: ProviderCreationContext,
 }
 
 impl ManagedRuntimePreparation {
@@ -38,17 +38,20 @@ impl ManagedRuntimePreparation {
         authentication: Arc<dyn ExternalAgentAuthenticationSession>,
     ) -> Self {
         Self {
-            authentication: Some(authentication),
+            context: ProviderCreationContext::with_external_agent_authentication(Some(
+                authentication,
+            )),
         }
     }
 
     pub fn authentication(&self) -> Option<Arc<dyn ExternalAgentAuthenticationSession>> {
-        self.authentication.clone()
+        self.context.external_agent_authentication()
     }
 }
 
 #[derive(Clone, Default)]
 pub struct ProviderCreationContext {
+    pub(crate) process: Arc<crate::acp::SharedAcpProcess>,
     external_agent_authentication: Option<Arc<dyn ExternalAgentAuthenticationSession>>,
 }
 
@@ -58,6 +61,7 @@ impl ProviderCreationContext {
     ) -> Self {
         Self {
             external_agent_authentication: authentication,
+            ..Self::default()
         }
     }
 
