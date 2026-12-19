@@ -194,6 +194,7 @@ fn praxis_event_content(content: MessageContent) -> MessageContent {
                             | "think"
                             | "fetch"
                             | "switch_mode"
+                            | "permissions"
                             | "other"
                     )
                 })
@@ -210,7 +211,18 @@ fn praxis_event_content(content: MessageContent) -> MessageContent {
                 .map(|result| result.is_error.unwrap_or(false))
                 .unwrap_or(true);
             response.tool_result = Ok(if is_error {
-                CallToolResult::error(Vec::new())
+                let mut error = CallToolResult::error(Vec::new());
+                let denied = response
+                    .tool_result
+                    .as_ref()
+                    .ok()
+                    .and_then(|result| result.structured_content.as_ref())
+                    .is_some_and(|info| info["reason"] == "workspace_permission_denied");
+                if denied {
+                    error.structured_content =
+                        Some(serde_json::json!({"reason": "workspace_permission_denied"}));
+                }
+                error
             } else {
                 CallToolResult::success(Vec::new())
             });
@@ -413,6 +425,7 @@ impl RuntimeApplicationProvider {
 #[cfg(feature = "acp-http")]
 #[derive(Clone)]
 pub(crate) struct RuntimeApplicationConfig {
+    pub codex: Arc<crate::local_service::cli_models::managed_codex::WorkspaceCodex>,
     pub workspace_id: praxis_protocol::WorkspaceId,
     pub provider: RuntimeApplicationProvider,
     pub model_config: oi_kit_providers::model::ModelConfig,

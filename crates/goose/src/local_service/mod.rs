@@ -1,6 +1,22 @@
+pub mod checkpoint;
+mod files;
+#[cfg(feature = "acp-http")]
+pub(crate) use files::search;
+mod claude_session;
 pub mod cli_discovery;
+mod cli_images;
+pub(crate) mod cli_models;
+mod cli_skills;
 pub mod codex_runner;
+mod codex_session;
+mod deck_skills;
+mod history;
+mod mcp;
+mod personal_rules;
+mod picked;
 pub mod project_inspector;
+mod subagents;
+mod web;
 
 use axum::{
     extract::{Path as AxumPath, State},
@@ -15,12 +31,7 @@ use codex_runner::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{
-    collections::BTreeMap,
-    net::SocketAddr,
-    path::PathBuf,
-    sync::Arc,
-};
+use std::{collections::BTreeMap, net::SocketAddr, path::PathBuf, sync::Arc};
 use tokio::{
     net::TcpListener,
     sync::{Mutex, Notify},
@@ -49,10 +60,12 @@ pub struct LocalAuditEntry {
 }
 
 struct LocalServiceInner {
+    mcp_calls: mcp::Approvals,
     bearer_token: String,
     data_dir: PathBuf,
     grant: Option<LocalDeviceGrant>,
     projects: LocalProjectRegistry,
+    picked: std::collections::BTreeSet<PathBuf>,
     confirmed_mcp_servers: BTreeMap<PathBuf, Vec<String>>,
     project_locks: BTreeMap<PathBuf, Arc<Mutex<()>>>,
     background_worker_enabled: bool,
@@ -67,9 +80,9 @@ struct LocalServiceInner {
 
 #[derive(Clone)]
 pub struct LocalServiceState {
+    policy_access: Arc<tokio::sync::RwLock<()>>,
     inner: Arc<Mutex<LocalServiceInner>>,
     running_pids: Arc<std::sync::Mutex<BTreeMap<String, u32>>>,
-    live_events: Arc<std::sync::Mutex<BTreeMap<String, Vec<String>>>>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -105,11 +118,14 @@ impl LocalServiceState {
     pub fn new(cfg: LocalServiceConfig, shutdown: Arc<Notify>) -> Self {
         let persisted = load_persisted_agent_selection(&cfg.data_dir);
         Self {
+            policy_access: Default::default(),
             inner: Arc::new(Mutex::new(LocalServiceInner {
+                mcp_calls: mcp::Approvals::new(cfg.port),
                 bearer_token: cfg.bearer_token,
                 data_dir: cfg.data_dir,
                 grant: cfg.initial_grant,
                 projects: LocalProjectRegistry::default(),
+                picked: Default::default(),
                 confirmed_mcp_servers: BTreeMap::new(),
                 project_locks: BTreeMap::new(),
                 background_worker_enabled: false,
@@ -122,14 +138,23 @@ impl LocalServiceState {
                 shutdown,
             })),
             running_pids: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
-            live_events: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
         }
     }
 }
 
-fn push_audit(inner: &mut LocalServiceInner, action: &str, decision: &str, project_dir: Option<&str>, detail: impl Into<String>) {
+fn push_audit(
+    inner: &mut LocalServiceInner,
+    action: &str,
+    decision: &str,
+    project_dir: Option<&str>,
+    detail: impl Into<String>,
+) {
     let (tenant_id, user_id, device_id) = match &inner.grant {
-        Some(g) => (Some(g.tenant_id.clone()), Some(g.user_id.clone()), Some(g.device_id.clone())),
+        Some(g) => (
+            Some(g.tenant_id.clone()),
+            Some(g.user_id.clone()),
+            Some(g.device_id.clone()),
+        ),
         None => (None, None, None),
     };
     inner.audit_log.push(LocalAuditEntry {
@@ -269,7 +294,11 @@ async fn handle_select_agent(
             .insert(req.agent_id.clone(), resolved.clone());
     }
     guard.selected_cli_paths.insert(req.agent_id, resolved);
-    save_persisted_agent_selection(&guard.data_dir, &guard.custom_cli_paths, &guard.selected_cli_paths);
+    save_persisted_agent_selection(
+        &guard.data_dir,
+        &guard.custom_cli_paths,
+        &guard.selected_cli_paths,
+    );
     let authorized = guard
         .grant
         .as_ref()
@@ -289,6 +318,48 @@ async fn handle_select_agent(
 #[serde(rename_all = "camelCase")]
 struct AuthorizeProjectRequest {
     project_dir: String,
+}
+
+async fn handle_default_project(
+    State(state): State<LocalServiceState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let mut guard = state.inner.lock().await;
+    check_bearer(&headers, &guard.bearer_token)?;
+    let grant = guard
+        .grant
+        .as_ref()
+        .filter(|g| g.validate_active(now_unix_secs()).is_ok())
+        .ok_or_else(|| {
+            (
+                StatusCode::FORBIDDEN,
+                Json(json!({"error":"本机授权已失效"})),
+            )
+        })?;
+    let scope = json!([grant.tenant_id, grant.user_id]).to_string();
+    let dir = guard.data_dir.join(format!(
+        "workspace-{}",
+        blake3::hash(scope.as_bytes()).to_hex()
+    ));
+    let fail = || {
+        (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error":"无法安全打开默认工作区"})),
+        )
+    };
+    if !dir.exists() {
+        std::fs::create_dir(&dir).map_err(|_| fail())?;
+    }
+    if dir
+        .symlink_metadata()
+        .map_err(|_| fail())?
+        .file_type()
+        .is_symlink()
+    {
+        return Err(fail());
+    }
+    let project = guard.projects.authorize(&dir).map_err(|_| fail())?;
+    Ok(Json(json!({"authorizedDir": project})))
 }
 
 async fn handle_authorize_project(
@@ -403,17 +474,20 @@ async fn handle_update_grant(
     headers: HeaderMap,
     Json(grant): Json<LocalDeviceGrant>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let _write = state.policy_access.write().await;
     let mut guard = state.inner.lock().await;
     check_bearer(&headers, &guard.bearer_token)?;
     // Switching account or revoking clears in-memory tasks AND authorized project roots
     // so sessions, projects, and Skills never mix across accounts (B09c).
-    let switched = guard.grant.as_ref().is_some_and(|old| {
-        old.tenant_id != grant.tenant_id || old.user_id != grant.user_id
-    });
+    let switched = guard
+        .grant
+        .as_ref()
+        .is_some_and(|old| old.tenant_id != grant.tenant_id || old.user_id != grant.user_id);
     if switched || grant.revoked {
         guard.tasks.clear();
         guard.idempotency_index.clear();
         guard.projects = LocalProjectRegistry::default();
+        guard.picked.clear();
         guard.confirmed_mcp_servers.clear();
         guard.project_locks.clear();
         guard.background_worker_enabled = false;
@@ -476,6 +550,8 @@ async fn handle_verify_project_path(
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ListSkillsRequest {
+    detail: Option<String>,
+    agent: Option<cli_skills::Agent>,
     #[serde(default)]
     project_dir: Option<String>,
 }
@@ -493,7 +569,12 @@ async fn handle_list_skills(
             Json(json!({ "error": "缺少企业设备授权，无法加载 Skill 与插件权限" })),
         )
     })?;
-    let auth_project = match req.project_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let auth_project = match req
+        .project_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(dir) => Some(
             guard
                 .projects
@@ -502,6 +583,31 @@ async fn handle_list_skills(
         ),
         None => None,
     };
+    if let Some(agent) = req.agent {
+        grant
+            .validate_active(now_unix_secs())
+            .map_err(|e| (StatusCode::FORBIDDEN, Json(json!({ "error": e }))))?;
+        let approved = grant.approved_plugins.clone();
+        let packages = deck_skills::root(&guard.data_dir, grant);
+        drop(guard);
+        let skills = tokio::task::spawn_blocking(move || {
+            cli_skills::catalog_with_packages(
+                agent,
+                auth_project.as_deref(),
+                &approved,
+                req.detail.as_deref(),
+                &packages,
+            )
+        })
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error":"无法读取本机 Skill"})),
+            )
+        })?;
+        return Ok(Json(json!({"skills": skills})));
+    }
     let skills = load_authorized_skills(&guard.data_dir, grant, auth_project.as_deref())
         .map_err(|e| (StatusCode::FORBIDDEN, Json(json!({ "error": e }))))?;
     Ok(Json(json!({
@@ -559,24 +665,17 @@ async fn handle_list_task_events(
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let guard = state.inner.lock().await;
     check_bearer(&headers, &guard.bearer_token)?;
-    let rec = guard
-        .tasks
-        .get(&task_id)
-        .ok_or_else(|| (StatusCode::NOT_FOUND, Json(json!({ "error": "任务不存在" }))))?;
-    let source_events: Vec<String> = if rec.events.is_empty() {
-        state
-            .live_events
-            .lock()
-            .ok()
-            .and_then(|m| m.get(&task_id).cloned())
-            .unwrap_or_default()
-    } else {
-        rec.events.clone()
-    };
-    let events: Vec<Value> = source_events
+    let rec = guard.tasks.get(&task_id).ok_or_else(|| {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "任务不存在" })),
+        )
+    })?;
+    let events: Vec<Value> = rec
+        .events
         .iter()
         .enumerate()
-        .filter(|(idx, _)| idx + 1 > after_seq)
+        .skip(after_seq)
         .map(|(idx, line)| json!({ "seq": idx + 1, "line": line }))
         .collect();
     Ok(Json(json!({
@@ -584,6 +683,7 @@ async fn handle_list_task_events(
         "status": rec.status,
         "stopReason": rec.stop_reason,
         "events": events,
+        "approval": guard.mcp_calls.pending(&task_id, guard.grant.as_ref()),
     })))
 }
 
@@ -599,6 +699,12 @@ async fn handle_list_audit(
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SubmitTaskRequest {
+    fork_task_id: Option<String>,
+    #[serde(default)]
+    cli_options: cli_models::Options,
+    commit_message_repo: Option<std::path::PathBuf>,
+    #[serde(default)]
+    stream: bool,
     #[serde(default)]
     session_id: Option<String>,
     #[serde(default)]
@@ -608,10 +714,6 @@ struct SubmitTaskRequest {
     prompt: String,
     #[serde(default)]
     model_route: Option<String>,
-    #[serde(default)]
-    enterprise_route_url: Option<String>,
-    #[serde(default)]
-    ephemeral_bearer: Option<String>,
     #[serde(default)]
     reject_dirty_worktree: bool,
     #[serde(default)]
@@ -631,6 +733,7 @@ async fn verify_remote_control_admission(
     model_route: Option<&str>,
 ) -> Result<(), (bool, String)> {
     let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(5))
         .build()
         .map_err(|e| (false, format!("无法初始化 Control 准入客户端：{e}")))?;
@@ -652,7 +755,14 @@ async fn verify_remote_control_admission(
         .await
         .map_err(|e| (false, format!("Control 准入校验不可达：{e}")))?;
     if resp.status().is_success() {
-        return Ok(());
+        if resp
+            .json::<Value>()
+            .await
+            .is_ok_and(|v| v["authorized"] == true)
+        {
+            return Ok(());
+        }
+        return Err((false, "Control 未确认设备授权".into()));
     }
     let body = resp.text().await.unwrap_or_default();
     let revoked = body.contains("device_grant_revoked") || body.contains("device_grant_expired");
@@ -677,14 +787,28 @@ fn prompt_contains_blocked_secret(prompt: &str) -> Option<&'static str> {
 async fn handle_submit_task(
     State(state): State<LocalServiceState>,
     headers: HeaderMap,
-    Json(req): Json<SubmitTaskRequest>,
+    Json(mut req): Json<SubmitTaskRequest>,
 ) -> Result<Json<LocalTaskRecord>, (StatusCode, Json<Value>)> {
-    let (codex_path, canonical_project, project_lock, route, task_id, session_id, remote_check) = {
+    let (
+        codex_path,
+        canonical_project,
+        project_lock,
+        route,
+        task_id,
+        session_id,
+        remote_check,
+        task_prompt,
+        owner,
+    ) = {
         let mut guard = state.inner.lock().await;
         check_bearer(&headers, &guard.bearer_token)?;
 
         // 1. Idempotency: reconnect with same key returns existing task without re-executing (B07d).
-        if let Some(key) = req.idempotency_key.as_deref().filter(|k| !k.trim().is_empty()) {
+        if let Some(key) = req
+            .idempotency_key
+            .as_deref()
+            .filter(|k| !k.trim().is_empty())
+        {
             if let Some(existing_id) = guard.idempotency_index.get(key) {
                 if let Some(existing) = guard.tasks.get(existing_id) {
                     return Ok(Json(existing.clone()));
@@ -693,7 +817,13 @@ async fn handle_submit_task(
         }
 
         if let Some(guard_err) = prompt_contains_blocked_secret(&req.prompt) {
-            push_audit(&mut guard, "task.guard_admission", "deny", Some(req.project_dir.trim()), guard_err);
+            push_audit(
+                &mut guard,
+                "task.guard_admission",
+                "deny",
+                Some(req.project_dir.trim()),
+                guard_err,
+            );
             return Err((StatusCode::FORBIDDEN, Json(json!({ "error": guard_err }))));
         }
 
@@ -705,22 +835,79 @@ async fn handle_submit_task(
             )
         })?;
         if let Err(e) = grant.validate_active(now_unix_secs()) {
-            push_audit(&mut guard, "task.submit", "deny", Some(req.project_dir.trim()), &e);
+            push_audit(
+                &mut guard,
+                "task.submit",
+                "deny",
+                Some(req.project_dir.trim()),
+                &e,
+            );
             return Err((StatusCode::FORBIDDEN, Json(json!({ "error": e }))));
         }
-        let route = match grant.validate_route(req.model_route.as_deref()) {
+        if req.fork_task_id.is_some()
+            && ((req.agent_id == "codex" && req.cli_options.approval_mode.is_none())
+                || req.commit_message_repo.is_some())
+        {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error":"此客户端不支持从指定消息复制任务"})),
+            ));
+        }
+        if req.cli_options.images.len() > 10
+            || (req.commit_message_repo.is_some() && !req.cli_options.images.is_empty())
+        {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error":"图片数量过多或任务不支持图片"})),
+            ));
+        }
+        if (req.cli_options.review
+            && (req.fork_task_id.is_some() || req.commit_message_repo.is_some()))
+            || (req.cli_options.approval_mode.is_some() && req.agent_id != "codex")
+            || !req.cli_options.validate()
+            || (req.cli_options.model.is_some() && req.model_route.is_some())
+        {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error":"无效的 CLI 模型选择"})),
+            ));
+        }
+        let route = match req
+            .model_route
+            .as_deref()
+            .map(|r| grant.validate_route(Some(r)))
+            .transpose()
+            .map(Option::flatten)
+        {
             Ok(r) => r,
             Err(e) => {
-                push_audit(&mut guard, "task.submit", "deny", Some(req.project_dir.trim()), &e);
+                push_audit(
+                    &mut guard,
+                    "task.submit",
+                    "deny",
+                    Some(req.project_dir.trim()),
+                    &e,
+                );
                 return Err((StatusCode::FORBIDDEN, Json(json!({ "error": e }))));
             }
         };
         if grant.require_tool_approval
             && req.requires_tool_approval
-            && req.approval_id.as_deref().map(str::trim).unwrap_or("").is_empty()
+            && req
+                .approval_id
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
         {
             let msg = "当前企业策略要求高风险工具操作必须先获得审批（缺少 approvalId）";
-            push_audit(&mut guard, "task.submit", "deny", Some(req.project_dir.trim()), msg);
+            push_audit(
+                &mut guard,
+                "task.submit",
+                "deny",
+                Some(req.project_dir.trim()),
+                msg,
+            );
             return Err((StatusCode::FORBIDDEN, Json(json!({ "error": msg }))));
         }
 
@@ -731,7 +918,13 @@ async fn handle_submit_task(
         {
             Ok(p) => p,
             Err(e) => {
-                push_audit(&mut guard, "task.submit", "deny", Some(req.project_dir.trim()), &e);
+                push_audit(
+                    &mut guard,
+                    "task.submit",
+                    "deny",
+                    Some(req.project_dir.trim()),
+                    &e,
+                );
                 return Err((StatusCode::FORBIDDEN, Json(json!({ "error": e }))));
             }
         };
@@ -757,10 +950,10 @@ async fn handle_submit_task(
             .clone();
 
         // 4. Resolve verified native CLI path (B07a/B07c).
-        if req.agent_id != "codex" {
+        if !matches!(req.agent_id.as_str(), "codex" | "claude") {
             return Err((
                 StatusCode::BAD_REQUEST,
-                Json(json!({ "error": format!("当前版本仅开放原生 Codex CLI 执行，暂不支持 {}", req.agent_id) })),
+                Json(json!({ "error": format!("暂不支持 {}", req.agent_id) })),
             ));
         }
         let agents = discover_agents(
@@ -773,12 +966,12 @@ async fn handle_submit_task(
         );
         let codex = agents
             .into_iter()
-            .find(|a| a.id == "codex")
+            .find(|a| a.id == req.agent_id)
             .and_then(|a| a.selected_path)
             .ok_or_else(|| {
                 (
                     StatusCode::PRECONDITION_FAILED,
-                    Json(json!({ "error": "本机未找到可用的 Codex CLI，请先安装或手动指定路径" })),
+                    Json(json!({ "error": "本机未找到所选客户端，请先安装" })),
                 )
             })?;
 
@@ -798,6 +991,29 @@ async fn handle_submit_task(
             .clone()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| format!("sess-{}", Uuid::new_v4()));
+        if req.agent_id == "claude" && req.commit_message_repo.is_none() {
+            req.cli_options.claude_permissions = personal_rules::task_permissions(
+                &guard.data_dir,
+                &grant,
+                req.cli_options.read_only,
+            )?;
+        }
+        if req.commit_message_repo.is_none()
+            && !req.cli_options.read_only
+            && (req.agent_id == "claude" || req.cli_options.approval_mode.is_some())
+        {
+            req.cli_options.roles = personal_rules::task_roles(&guard.data_dir, &grant)?;
+        }
+        let task_prompt = if req.commit_message_repo.is_some() {
+            req.prompt.clone()
+        } else if req.cli_options.review {
+            personal_rules::review_prompt(&guard.data_dir, &grant, &req.prompt)?
+        } else {
+            let prompt = subagents::resolve(&req.cli_options.roles, &req.prompt)
+                .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({"error":e}))))?;
+            let prompt = deck_skills::expand(&guard.data_dir, &grant, &prompt)?;
+            personal_rules::task_prompt(&guard.data_dir, &grant, &prompt)?
+        };
         let rec = LocalTaskRecord {
             task_id: task_id.clone(),
             session_id: session_id.clone(),
@@ -808,6 +1024,7 @@ async fn handle_submit_task(
             status: LocalTaskStatus::Running,
             events: vec![],
             diff: String::new(),
+            checkpoint: Default::default(),
             stop_reason: "running".into(),
             error: None,
             started_at_unix: now_unix_secs(),
@@ -826,7 +1043,22 @@ async fn handle_submit_task(
             Some(&canonical_project.to_string_lossy()),
             format!("task {task_id} admitted"),
         );
-        (codex, canonical_project, project_lock, route, task_id, session_id, remote_check)
+        (
+            codex,
+            canonical_project,
+            project_lock,
+            route,
+            task_id,
+            session_id,
+            remote_check,
+            task_prompt,
+            (
+                grant.tenant_id,
+                grant.user_id,
+                grant.device_id,
+                grant.grant_id,
+            ),
+        )
     };
 
     // B09b: Live Control admission verification before execution when bound to Control.
@@ -864,102 +1096,272 @@ async fn handle_submit_task(
         }
     }
 
-    // J06: Serialize writes per project directory and verify pre-execution Git baseline.
-    let _write_guard = project_lock.lock().await;
-    if req.reject_dirty_worktree {
-        let baseline = codex_runner::capture_git_baseline(&canonical_project);
-        if !baseline.dirty_files.is_empty() {
-            let mut guard = state.inner.lock().await;
-            if let Some(rec) = guard.tasks.get_mut(&task_id) {
-                rec.status = LocalTaskStatus::Failed;
-                rec.stop_reason = "dirty_worktree_conflict".into();
-                rec.error = Some("项目存在未提交变更，已阻止后台任务自动覆盖用户改动".into());
-                rec.finished_at_unix = Some(now_unix_secs());
+    let initial = state
+        .inner
+        .lock()
+        .await
+        .tasks
+        .get(&task_id)
+        .cloned()
+        .ok_or_else(|| (StatusCode::FORBIDDEN, Json(json!({"error":"会话已失效"}))))?;
+    let stream = req.stream;
+    let state_for_stream = state.clone();
+    let execute = async move {
+        // J06: Serialize writes per project directory and verify pre-execution Git baseline.
+        let _write_guard = project_lock.lock().await;
+        if req.reject_dirty_worktree {
+            let baseline = codex_runner::capture_git_baseline(&canonical_project);
+            if !baseline.dirty_files.is_empty() {
+                let mut guard = state.inner.lock().await;
+                if let Some(rec) = guard.tasks.get_mut(&task_id) {
+                    rec.status = LocalTaskStatus::Failed;
+                    rec.stop_reason = "dirty_worktree_conflict".into();
+                    rec.error = Some("项目存在未提交变更，已阻止后台任务自动覆盖用户改动".into());
+                    rec.finished_at_unix = Some(now_unix_secs());
+                }
+                return Err((
+                    StatusCode::CONFLICT,
+                    Json(json!({ "error": "项目存在未提交变更，已阻止后台任务自动覆盖用户改动" })),
+                ));
             }
-            return Err((
-                StatusCode::CONFLICT,
-                Json(json!({ "error": "项目存在未提交变更，已阻止后台任务自动覆盖用户改动" })),
-            ));
         }
-    }
 
-    // Execute native Codex CLI outside the state lock with live PID tracking for real process-kill cancellation (B07d/J07/B09c).
-    let (personal_skills_dir, approved_plugins) = {
-        let guard = state.inner.lock().await;
-        match &guard.grant {
-            Some(g) => (Some(g.personal_skills_dir(&guard.data_dir)), g.approved_plugins.clone()),
-            None => (None, Vec::new()),
+        // Execute native Codex CLI outside the state lock with live PID tracking for real process-kill cancellation (B07d/J07/B09c).
+        let (personal_skills_dir, approved_plugins, session_file, fork_points, mcp_config) = {
+            let guard = state.inner.lock().await;
+            let Some(g) = &guard.grant else {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    Json(json!({"error":"设备授权已失效"})),
+                ));
+            };
+            if !guard
+                .tasks
+                .get(&task_id)
+                .is_some_and(|r| r.status == LocalTaskStatus::Running)
+                || (&g.tenant_id, &g.user_id, &g.device_id, &g.grant_id)
+                    != (&owner.0, &owner.1, &owner.2, &owner.3)
+                || g.validate_active(now_unix_secs()).is_err()
+                || guard
+                    .projects
+                    .verify_authorized_root(&canonical_project)
+                    .is_err()
+            {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    Json(json!({"error":"任务已取消或授权已失效"})),
+                ));
+            }
+            let dir = guard.data_dir.join(if req.agent_id == "claude" {
+                "claude-threads"
+            } else {
+                "local-threads"
+            });
+            let fork_path = |id: &str| {
+                let key =
+                    json!([g.tenant_id, g.user_id, g.device_id, canonical_project, id]).to_string();
+                dir.join(format!("fork-{}", blake3::hash(key.as_bytes())))
+            };
+            let scope = json!([
+                g.tenant_id,
+                g.user_id,
+                g.device_id,
+                canonical_project,
+                session_id
+            ])
+            .to_string();
+            std::fs::create_dir_all(&dir).map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"error":e.to_string()})),
+                )
+            })?;
+            (
+                Some(g.personal_skills_dir(&guard.data_dir)),
+                g.approved_plugins.clone(),
+                dir.join(blake3::hash(scope.as_bytes()).to_hex().as_str()),
+                (
+                    fork_path(&task_id),
+                    req.fork_task_id.as_deref().map(fork_path),
+                ),
+                if req.commit_message_repo.is_none() && !req.cli_options.read_only {
+                    mcp::Config::for_task(&guard.data_dir, g).map_err(|e| {
+                        (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({"error":e.to_string()})),
+                        )
+                    })?
+                } else {
+                    mcp::Config::default()
+                },
+            )
+        };
+        let mut mcp_config = mcp_config;
+        if req.agent_id == "codex" {
+            state
+                .inner
+                .lock()
+                .await
+                .mcp_calls
+                .attach(&task_id, owner.clone(), &mut mcp_config);
         }
+        let prompt_clone = task_prompt;
+
+        let pids_for_spawn = state.running_pids.clone();
+        let task_state = state.inner.clone();
+        let task_id_for_spawn = task_id.clone();
+        let task_id_for_events = task_id.clone();
+        let worker = tokio::task::spawn_blocking(move || {
+            let summary = req.commit_message_repo.is_some();
+            let before = (!summary).then(|| checkpoint::Snapshot::capture(&canonical_project));
+            let prompt_clone = match req.commit_message_repo {
+                Some(path) => match files::message_prompt(&canonical_project, &path) {
+                    Ok(prompt) => prompt,
+                    Err(error) => return (Err(error.to_string()), Default::default()),
+                },
+                None => prompt_clone,
+            };
+            let running = || {
+                task_state
+                    .blocking_lock()
+                    .tasks
+                    .get(&task_id_for_spawn)
+                    .is_some_and(|rec| rec.status == LocalTaskStatus::Running)
+            };
+            if !running() {
+                return (Err("任务已取消".to_owned()), Default::default());
+            }
+            let on_spawn = |pid| {
+                // Serialize registration with cancellation, including the
+                // narrow interval between starting the CLI and receiving its PID.
+                let guard = task_state.blocking_lock();
+                if guard
+                    .tasks
+                    .get(&task_id_for_spawn)
+                    .is_some_and(|rec| rec.status == LocalTaskStatus::Running)
+                {
+                    if let Ok(mut map) = pids_for_spawn.lock() {
+                        map.insert(task_id_for_spawn.clone(), pid);
+                        return;
+                    }
+                }
+                let _ = kill_process_tree(pid);
+            };
+            let on_event = |line: &str| {
+                if let Some(rec) = task_state
+                    .blocking_lock()
+                    .tasks
+                    .get_mut(&task_id_for_events)
+                {
+                    if rec.status == LocalTaskStatus::Running {
+                        rec.events.push(line.to_owned());
+                    }
+                }
+            };
+            let res = if !summary && req.cli_options.approval_mode.is_some() {
+                codex_session::run(
+                    &codex_path,
+                    &canonical_project,
+                    &prompt_clone,
+                    &session_file,
+                    fork_points,
+                    &req.cli_options,
+                    &mcp_config,
+                    personal_skills_dir.as_deref(),
+                    &approved_plugins,
+                    on_spawn,
+                    on_event,
+                    |tool, args| {
+                        mcp::request_native(&task_state, &task_id_for_events, &owner, tool, args)
+                    },
+                )
+                .map_err(|e| e.to_string())
+            } else {
+                run_native_codex_exec_tracked(
+                    &codex_path,
+                    &canonical_project,
+                    &prompt_clone,
+                    None,
+                    None,
+                    None,
+                    personal_skills_dir.as_deref(),
+                    &approved_plugins,
+                    (!summary && !req.cli_options.review).then_some(session_file.as_path()),
+                    (!summary && !req.cli_options.review && req.agent_id == "claude")
+                        .then_some(fork_points),
+                    req.agent_id == "claude",
+                    summary,
+                    &mcp_config,
+                    &req.cli_options,
+                    on_spawn,
+                    on_event,
+                )
+            };
+            if let Ok(mut map) = pids_for_spawn.lock() {
+                map.remove(&task_id_for_spawn);
+            }
+            (
+                res,
+                before
+                    .map(|s| s.finish(&canonical_project))
+                    .unwrap_or_default(),
+            )
+        })
+        .await;
+        state.inner.lock().await.mcp_calls.remove(&task_id);
+        let (run_res, checkpoint) = worker.map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("任务执行线程异常：{e}") })),
+            )
+        })?;
+
+        let mut guard = state.inner.lock().await;
+        let rec = guard.tasks.get_mut(&task_id).ok_or_else(|| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "任务记录丢失" })),
+            )
+        })?;
+        rec.session_id = session_id;
+        rec.checkpoint = checkpoint;
+        // J07/B07d: Never overwrite an explicit Cancelled status after killing the child process.
+        if rec.status != LocalTaskStatus::Cancelled {
+            rec.finished_at_unix = Some(now_unix_secs());
+            match run_res {
+                Ok((events, diff, stop_reason)) => {
+                    rec.status = LocalTaskStatus::Completed;
+                    rec.events = events;
+                    rec.diff = diff;
+                    rec.stop_reason = stop_reason;
+                }
+                Err(err) => {
+                    rec.status = LocalTaskStatus::Failed;
+                    rec.stop_reason = "error".into();
+                    rec.error = Some(err);
+                }
+            }
+        }
+        Ok(Json(rec.clone()))
     };
-    let prompt_clone = req.prompt.clone();
-    let route_url = req.enterprise_route_url.clone();
-    let bearer = req.ephemeral_bearer.clone();
-    let pids_for_spawn = state.running_pids.clone();
-    let events_for_stream = state.live_events.clone();
-    let task_id_for_spawn = task_id.clone();
-    let task_id_for_events = task_id.clone();
-    let run_res = tokio::task::spawn_blocking(move || {
-        let res = run_native_codex_exec_tracked(
-            &codex_path,
-            &canonical_project,
-            &prompt_clone,
-            route.as_deref(),
-            route_url.as_deref(),
-            bearer.as_deref(),
-            personal_skills_dir.as_deref(),
-            &approved_plugins,
-            |pid| {
-                if let Ok(mut map) = pids_for_spawn.lock() {
-                    map.insert(task_id_for_spawn.clone(), pid);
-                }
-            },
-            |line| {
-                if let Ok(mut map) = events_for_stream.lock() {
-                    map.entry(task_id_for_events.clone())
-                        .or_default()
-                        .push(line.to_string());
-                }
-            },
-        );
-        if let Ok(mut map) = pids_for_spawn.lock() {
-            map.remove(&task_id_for_spawn);
-        }
-        res
-    })
-    .await
-    .map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": format!("任务执行线程异常：{e}") })),
-        )
-    })?;
-
-    let mut guard = state.inner.lock().await;
-    let rec = guard.tasks.get_mut(&task_id).ok_or_else(|| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": "任务记录丢失" })),
-        )
-    })?;
-    rec.session_id = session_id;
-    // J07/B07d: Never overwrite an explicit Cancelled status after killing the child process.
-    if rec.status != LocalTaskStatus::Cancelled {
-        rec.finished_at_unix = Some(now_unix_secs());
-        match run_res {
-            Ok((events, diff, stop_reason)) => {
-                rec.status = LocalTaskStatus::Completed;
-                rec.events = events;
-                rec.diff = diff;
-                rec.stop_reason = stop_reason;
-            }
-            Err(err) => {
-                rec.status = LocalTaskStatus::Failed;
-                rec.stop_reason = "error".into();
-                rec.error = Some(err);
-            }
-        }
+    if !stream {
+        return execute.await;
     }
-    Ok(Json(rec.clone()))
+    let worker_state = state_for_stream;
+    let id = initial.task_id.clone();
+    tokio::spawn(async move {
+        if let Err((_, Json(err))) = execute.await {
+            let mut guard = worker_state.inner.lock().await;
+            if let Some(rec) = guard.tasks.get_mut(&id) {
+                if rec.status == LocalTaskStatus::Running {
+                    rec.status = LocalTaskStatus::Failed;
+                    rec.error = err["error"].as_str().map(String::from);
+                    rec.finished_at_unix = Some(now_unix_secs());
+                }
+            }
+        }
+    });
+    Ok(Json(initial))
 }
 
 async fn handle_get_task(
@@ -969,12 +1371,12 @@ async fn handle_get_task(
 ) -> Result<Json<LocalTaskRecord>, (StatusCode, Json<Value>)> {
     let guard = state.inner.lock().await;
     check_bearer(&headers, &guard.bearer_token)?;
-    guard
-        .tasks
-        .get(&task_id)
-        .cloned()
-        .map(Json)
-        .ok_or_else(|| (StatusCode::NOT_FOUND, Json(json!({ "error": "任务不存在" }))))
+    guard.tasks.get(&task_id).cloned().map(Json).ok_or_else(|| {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "任务不存在" })),
+        )
+    })
 }
 
 async fn handle_cancel_task(
@@ -984,10 +1386,13 @@ async fn handle_cancel_task(
 ) -> Result<Json<LocalTaskRecord>, (StatusCode, Json<Value>)> {
     let mut guard = state.inner.lock().await;
     check_bearer(&headers, &guard.bearer_token)?;
-    let rec = guard
-        .tasks
-        .get_mut(&task_id)
-        .ok_or_else(|| (StatusCode::NOT_FOUND, Json(json!({ "error": "任务不存在" }))))?;
+    guard.mcp_calls.remove(&task_id);
+    let rec = guard.tasks.get_mut(&task_id).ok_or_else(|| {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "任务不存在" })),
+        )
+    })?;
     if rec.status == LocalTaskStatus::Running {
         if let Ok(mut map) = state.running_pids.lock() {
             if let Some(pid) = map.remove(&task_id) {
@@ -1045,7 +1450,9 @@ async fn handle_background_worker(
         old.abort();
     }
     if let (Some(control_url), Some(control_bearer)) = (
-        req.control_url.map(|s| s.trim_end_matches('/').to_string()).filter(|s| !s.is_empty()),
+        req.control_url
+            .map(|s| s.trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty()),
         req.control_bearer_token.filter(|s| !s.trim().is_empty()),
     ) {
         let executor_id = req
@@ -1096,7 +1503,11 @@ async fn run_outbound_long_poll_worker(
                     None
                 }
             });
-            (guard.background_worker_enabled && active, guard.projects.list(), renew_info)
+            (
+                guard.background_worker_enabled && active,
+                guard.projects.list(),
+                renew_info,
+            )
         };
         if !enabled {
             break;
@@ -1104,7 +1515,9 @@ async fn run_outbound_long_poll_worker(
         // J05: Automatically renew short-lived personal-device grant before expiry; stop immediately if revoked.
         if let Some((gid, dev_id)) = renew_info {
             let renew_resp = client
-                .post(format!("{control_url}/api/code/v1/personal-devices/grants/renew"))
+                .post(format!(
+                    "{control_url}/api/code/v1/personal-devices/grants/renew"
+                ))
                 .header("authorization", format!("Bearer {control_bearer}"))
                 .json(&json!({ "grantId": gid, "deviceId": dev_id, "ttlSeconds": 14400 }))
                 .send()
@@ -1115,7 +1528,13 @@ async fn run_outbound_long_poll_worker(
                     if let Some(g) = guard.grant.as_mut() {
                         g.expires_at_unix = now_unix_secs() + 14400;
                     }
-                    push_audit(&mut guard, "grant.auto_renew", "allow", None, "renewed background device grant");
+                    push_audit(
+                        &mut guard,
+                        "grant.auto_renew",
+                        "allow",
+                        None,
+                        "renewed background device grant",
+                    );
                 }
                 Ok(r) if r.status() == reqwest::StatusCode::FORBIDDEN => {
                     let mut guard = state.inner.lock().await;
@@ -1123,7 +1542,13 @@ async fn run_outbound_long_poll_worker(
                         g.revoked = true;
                     }
                     guard.background_worker_enabled = false;
-                    push_audit(&mut guard, "grant.auto_renew", "deny", None, "background grant revoked; stopped worker");
+                    push_audit(
+                        &mut guard,
+                        "grant.auto_renew",
+                        "deny",
+                        None,
+                        "background grant revoked; stopped worker",
+                    );
                     break;
                 }
                 _ => {}
@@ -1131,7 +1556,11 @@ async fn run_outbound_long_poll_worker(
         }
         let project_ids: Vec<String> = project_dirs
             .iter()
-            .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(ToOwned::to_owned))
+            .filter_map(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(ToOwned::to_owned)
+            })
             .collect();
         let poll_resp = client
             .post(format!("{control_url}/api/code/v1/delegated-jobs/poll"))
@@ -1161,10 +1590,12 @@ async fn run_outbound_long_poll_worker(
         let Some(job_id) = job.get("jobId").and_then(Value::as_str) else {
             continue;
         };
-        let lease_rev = job.get("leaseRevision").and_then(Value::as_u64).unwrap_or(0);
+        let lease_rev = job
+            .get("leaseRevision")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
         let project_id = job.get("projectId").and_then(Value::as_str).unwrap_or("");
         let prompt = job.get("prompt").and_then(Value::as_str).unwrap_or("");
-        let model_route = job.get("modelRoute").and_then(Value::as_str).map(ToOwned::to_owned);
 
         let target_dir = project_dirs
             .iter()
@@ -1218,7 +1649,10 @@ async fn run_outbound_long_poll_worker(
         let (personal_skills_dir, approved_plugins) = {
             let guard = state.inner.lock().await;
             match &guard.grant {
-                Some(g) => (Some(g.personal_skills_dir(&guard.data_dir)), g.approved_plugins.clone()),
+                Some(g) => (
+                    Some(g.personal_skills_dir(&guard.data_dir)),
+                    g.approved_plugins.clone(),
+                ),
                 None => (None, Vec::new()),
             }
         };
@@ -1229,11 +1663,17 @@ async fn run_outbound_long_poll_worker(
                 &codex_bin,
                 &dir_owned,
                 &prompt_owned,
-                model_route.as_deref(),
+                None,
                 None,
                 None,
                 personal_skills_dir.as_deref(),
                 &approved_plugins,
+                None,
+                None,
+                false,
+                false,
+                &mcp::Config::default(),
+                &cli_models::Options::default(),
                 |_| {},
                 |_| {},
             )
@@ -1258,7 +1698,9 @@ async fn run_outbound_long_poll_worker(
                     })]
                 };
                 let _ = client
-                    .post(format!("{control_url}/api/code/v1/delegated-jobs/{job_id}/complete"))
+                    .post(format!(
+                        "{control_url}/api/code/v1/delegated-jobs/{job_id}/complete"
+                    ))
                     .header("authorization", format!("Bearer {control_bearer}"))
                     .json(&json!({
                         "executorId": executor_id,
@@ -1271,7 +1713,9 @@ async fn run_outbound_long_poll_worker(
             }
             Ok(Err(err)) => {
                 let _ = client
-                    .post(format!("{control_url}/api/code/v1/delegated-jobs/{job_id}/fail"))
+                    .post(format!(
+                        "{control_url}/api/code/v1/delegated-jobs/{job_id}/fail"
+                    ))
                     .header("authorization", format!("Bearer {control_bearer}"))
                     .json(&json!({
                         "executorId": executor_id,
@@ -1283,7 +1727,9 @@ async fn run_outbound_long_poll_worker(
             }
             Err(join_err) => {
                 let _ = client
-                    .post(format!("{control_url}/api/code/v1/delegated-jobs/{job_id}/fail"))
+                    .post(format!(
+                        "{control_url}/api/code/v1/delegated-jobs/{job_id}/fail"
+                    ))
                     .header("authorization", format!("Bearer {control_bearer}"))
                     .json(&json!({
                         "executorId": executor_id,
@@ -1307,29 +1753,74 @@ async fn handle_shutdown(
     if let Some(handle) = guard.background_worker_task.take() {
         handle.abort();
     }
+    guard.mcp_calls.clear();
     guard.shutdown.notify_waiters();
     Ok(Json(json!({ "shuttingDown": true })))
 }
 
 pub fn build_router(state: LocalServiceState) -> Router {
     Router::new()
+        .nest("/v1/web", web::routes(state.clone()))
         .route("/health", get(handle_health))
+        .route("/v1/local/agents/{agent}/models", get(cli_models::list))
+        .route("/mcp/{capability}", post(mcp::relay))
+        .route("/v1/local/tasks/{task_id}/approval", post(mcp::decide))
         .route("/v1/local/agents", get(handle_list_agents))
         .route("/v1/local/agents/select", post(handle_select_agent))
+        .route(
+            "/v1/local/projects/picked",
+            get(picked::list).put(picked::add).post(picked::forget),
+        )
         .route("/v1/local/projects", get(handle_list_projects))
-        .route("/v1/local/projects/authorize", post(handle_authorize_project))
+        .route(
+            "/v1/local/projects/files",
+            post(files::handle).layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024)),
+        )
+        .route("/v1/local/personal-rules", post(personal_rules::handle))
+        .route(
+            "/v1/local/claude-permissions",
+            post(personal_rules::permissions),
+        )
+        .route("/v1/local/subagents", post(personal_rules::agents))
+        .route("/v1/local/review-rules", post(personal_rules::review))
+        .route(
+            "/v1/local/history",
+            post(history::handle).layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024)),
+        )
+        .route("/v1/local/projects/default", post(handle_default_project))
+        .route(
+            "/v1/local/projects/authorize",
+            post(handle_authorize_project),
+        )
         .route("/v1/local/projects/revoke", post(handle_revoke_project))
         .route("/v1/local/projects/inspect", post(handle_inspect_project))
         .route("/v1/local/projects/clone", post(handle_clone_project))
-        .route("/v1/local/projects/verify-path", post(handle_verify_project_path))
-        .route("/v1/local/projects/mcp/confirm", post(handle_confirm_mcp_servers))
+        .route(
+            "/v1/local/projects/verify-path",
+            post(handle_verify_project_path),
+        )
+        .route(
+            "/v1/local/projects/mcp/confirm",
+            post(handle_confirm_mcp_servers),
+        )
+        .route("/v1/local/mcp", post(mcp::handle))
         .route("/v1/local/skills", post(handle_list_skills))
+        .route("/v1/local/skill-packages", post(deck_skills::handle))
         .route("/v1/local/audit", get(handle_list_audit))
         .route("/v1/local/policy", post(handle_update_grant))
-        .route("/v1/local/background-worker", post(handle_background_worker))
-        .route("/v1/local/tasks", post(handle_submit_task))
+        .route(
+            "/v1/local/background-worker",
+            post(handle_background_worker),
+        )
+        .route(
+            "/v1/local/tasks",
+            post(handle_submit_task).layer(axum::extract::DefaultBodyLimit::max(15 * 1024 * 1024)),
+        )
         .route("/v1/local/tasks/{task_id}", get(handle_get_task))
-        .route("/v1/local/tasks/{task_id}/events/{after_seq}", get(handle_list_task_events))
+        .route(
+            "/v1/local/tasks/{task_id}/events/{after_seq}",
+            get(handle_list_task_events),
+        )
         .route("/v1/local/tasks/{task_id}/cancel", post(handle_cancel_task))
         .route("/v1/local/shutdown", post(handle_shutdown))
         .with_state(state)
@@ -1354,7 +1845,13 @@ pub async fn serve(cfg: LocalServiceConfig) -> anyhow::Result<SocketAddr> {
         let _ = std::fs::write(&lock_file, raw);
     }
     let shutdown = Arc::new(Notify::new());
-    let state = LocalServiceState::new(cfg, shutdown.clone());
+    let state = LocalServiceState::new(
+        LocalServiceConfig {
+            port: bound_addr.port(),
+            ..cfg
+        },
+        shutdown.clone(),
+    );
     let app = build_router(state);
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
@@ -1429,7 +1926,12 @@ mod tests {
         // 1. Unauthenticated /health is rejected (401).
         let unauth = app
             .clone()
-            .oneshot(Request::builder().uri("/health").body(Body::empty()).unwrap())
+            .oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
@@ -1599,7 +2101,11 @@ mod tests {
         std::fs::write(project.join("ok.txt"), "inside").unwrap();
         std::fs::write(project.join(".agents/skills/code-review.md"), "# review").unwrap();
         std::fs::write(project.join(".agents/skills/plugin-approved.md"), "# ok").unwrap();
-        std::fs::write(project.join(".agents/skills/plugin-unapproved.md"), "# blocked").unwrap();
+        std::fs::write(
+            project.join(".agents/skills/plugin-unapproved.md"),
+            "# blocked",
+        )
+        .unwrap();
 
         #[cfg(unix)]
         std::os::unix::fs::symlink(&outside, project.join("escape-link")).unwrap();
@@ -1613,7 +2119,10 @@ mod tests {
             "/api/code/v1/personal-devices/grants/verify",
             post(|Json(body): Json<Value>| async move {
                 if body.get("grantId").and_then(Value::as_str) == Some("grant-revoked") {
-                    (StatusCode::FORBIDDEN, Json(json!({ "error": "device_grant_revoked" })))
+                    (
+                        StatusCode::FORBIDDEN,
+                        Json(json!({ "error": "device_grant_revoked" })),
+                    )
                 } else {
                     (StatusCode::OK, Json(json!({ "authorized": true })))
                 }
@@ -1658,7 +2167,9 @@ mod tests {
                     .uri("/v1/local/projects/authorize")
                     .header("authorization", format!("Bearer {token}"))
                     .header("content-type", "application/json")
-                    .body(Body::from(serde_json::to_string(&json!({ "projectDir": project })).unwrap()))
+                    .body(Body::from(
+                        serde_json::to_string(&json!({ "projectDir": project })).unwrap(),
+                    ))
                     .unwrap(),
             )
             .await
@@ -1675,7 +2186,10 @@ mod tests {
                     .header("authorization", format!("Bearer {token}"))
                     .header("content-type", "application/json")
                     .body(Body::from(
-                        serde_json::to_string(&json!({ "projectDir": project, "targetPath": "ok.txt" })).unwrap(),
+                        serde_json::to_string(
+                            &json!({ "projectDir": project, "targetPath": "ok.txt" }),
+                        )
+                        .unwrap(),
                     ))
                     .unwrap(),
             )
@@ -1694,7 +2208,10 @@ mod tests {
                         .header("authorization", format!("Bearer {token}"))
                         .header("content-type", "application/json")
                         .body(Body::from(
-                            serde_json::to_string(&json!({ "projectDir": project, "targetPath": "escape-link" })).unwrap(),
+                            serde_json::to_string(
+                                &json!({ "projectDir": project, "targetPath": "escape-link" }),
+                            )
+                            .unwrap(),
                         ))
                         .unwrap(),
                 )
@@ -1712,20 +2229,30 @@ mod tests {
                     .uri("/v1/local/skills")
                     .header("authorization", format!("Bearer {token}"))
                     .header("content-type", "application/json")
-                    .body(Body::from(serde_json::to_string(&json!({ "projectDir": project })).unwrap()))
+                    .body(Body::from(
+                        serde_json::to_string(&json!({ "projectDir": project })).unwrap(),
+                    ))
                     .unwrap(),
             )
             .await
             .unwrap();
         assert_eq!(skills_resp.status(), StatusCode::OK);
         let skills_json: Value = serde_json::from_slice(
-            &axum::body::to_bytes(skills_resp.into_body(), 1024 * 1024).await.unwrap(),
+            &axum::body::to_bytes(skills_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
         )
         .unwrap();
         let skills_arr = skills_json["skills"].as_array().unwrap();
-        assert!(skills_arr.iter().any(|s| s["name"] == "alice-private.md" && s["authorized"] == true));
-        assert!(skills_arr.iter().any(|s| s["name"] == "plugin-approved.md" && s["authorized"] == true));
-        assert!(skills_arr.iter().any(|s| s["name"] == "plugin-unapproved.md" && s["authorized"] == false));
+        assert!(skills_arr
+            .iter()
+            .any(|s| s["name"] == "alice-private.md" && s["authorized"] == true));
+        assert!(skills_arr
+            .iter()
+            .any(|s| s["name"] == "plugin-approved.md" && s["authorized"] == true));
+        assert!(skills_arr
+            .iter()
+            .any(|s| s["name"] == "plugin-unapproved.md" && s["authorized"] == false));
 
         // B09b: Tool approval required blocks task without approvalId (403)
         let need_approval = app
@@ -1864,7 +2391,9 @@ mod tests {
             .unwrap();
         assert_eq!(bob_skills.status(), StatusCode::OK);
         let bob_json: Value = serde_json::from_slice(
-            &axum::body::to_bytes(bob_skills.into_body(), 1024 * 1024).await.unwrap(),
+            &axum::body::to_bytes(bob_skills.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
         )
         .unwrap();
         assert!(bob_json["skills"].as_array().unwrap().is_empty());

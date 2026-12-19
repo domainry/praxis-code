@@ -14,6 +14,8 @@ struct SignedArtifactAdmission {
     tenant_id: String,
     user_id: String,
     verifier: praxis_llm_guard_admission::AdmissionVerifier,
+    trust_path: std::path::PathBuf,
+    loaded_bundle: Vec<u8>,
 }
 
 pub(crate) fn load_signed_artifact_admission(
@@ -22,17 +24,35 @@ pub(crate) fn load_signed_artifact_admission(
     let payload = read_admission_trust_bundle(path)?;
     let verifier = praxis_llm_guard_admission::AdmissionVerifier::from_trust_bundle_json(&payload)
         .context("Praxis Runtime Admission trust bundle is invalid")?;
+    let trust_path = path.to_owned();
     Ok(Box::new(move |tenant_id, user_id| {
         Arc::new(SignedArtifactAdmission {
             tenant_id: tenant_id.to_owned(),
             user_id: user_id.to_owned(),
             verifier,
+            trust_path,
+            loaded_bundle: payload,
         })
     }))
 }
 
 #[async_trait]
 impl MessageAdmission for SignedArtifactAdmission {
+    fn probe_verifier(&self) -> Option<bool> {
+        // A valid replacement bundle still requires reloading the in-memory verifier.
+        Some(
+            !self.tenant_id.is_empty()
+                && !self.user_id.is_empty()
+                && read_admission_trust_bundle(&self.trust_path).is_ok_and(|bytes| {
+                    bytes == self.loaded_bundle
+                        && praxis_llm_guard_admission::AdmissionVerifier::from_trust_bundle_json(
+                            &bytes,
+                        )
+                        .is_ok()
+                }),
+        )
+    }
+
     async fn admit(
         &self,
         request: MessageAdmissionRequest<'_>,
@@ -177,6 +197,11 @@ mod tests {
             load_signed_artifact_admission(&trust_bundle_path).unwrap()(tenant, user)
         };
         let admission = bind("tenant-1", "user-1");
+        assert_eq!(admission.probe_verifier(), Some(true));
+        let original = std::fs::read(&trust_bundle_path).unwrap();
+        std::fs::write(&trust_bundle_path, b"{}").unwrap();
+        assert_eq!(admission.probe_verifier(), Some(false));
+        std::fs::write(&trust_bundle_path, original).unwrap();
         let message = CanonicalMessage {
             content: "implement the requested change".to_owned(),
             attachments: Vec::new(),

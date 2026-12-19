@@ -1,7 +1,6 @@
+use crate::confined_git::open_confined_repository;
 use anyhow::{anyhow, ensure, Result};
-use git2::{
-    DiffFormat, DiffOptions, ErrorCode, Repository, RepositoryOpenFlags, Status, StatusOptions,
-};
+use git2::{DiffFormat, DiffOptions, ErrorCode, Repository, Status, StatusOptions};
 use praxis_protocol::{
     WorkspaceDiff, WorkspaceGitChange, WorkspaceGitStatus, WorkspacePullRequestStatus,
 };
@@ -12,17 +11,36 @@ const MAX_DIFF_BYTES: usize = 1024 * 1024;
 const MAX_DIFF_FILE_BYTES: i64 = 512 * 1024;
 const RUNTIME_PRIVATE_DIRECTORY: &str = ".praxis";
 
-pub(crate) async fn project_git_status(path: &Path) -> Result<Option<WorkspaceGitStatus>> {
+async fn has_repository(path: &Path) -> Result<bool> {
     match tokio::fs::symlink_metadata(path.join(".git")).await {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             ensure!(
                 tokio::fs::metadata(path).await?.is_dir(),
                 "project directory is unavailable"
             );
-            Ok(None)
+            Ok(false)
         }
         Err(error) => Err(error.into()),
-        Ok(_) => collect_workspace_git_status(path).await.map(Some),
+        Ok(_) => Ok(true),
+    }
+}
+
+pub(crate) async fn project_git_branches(path: &Path, remote: bool) -> Result<serde_json::Value> {
+    if !has_repository(path).await? {
+        return Ok(serde_json::json!({"branches":[],"detached":false}));
+    }
+    let root = path.to_owned();
+    tokio::task::spawn_blocking(move || {
+        crate::confined_git::branches(&open_confined_repository(&root)?, remote)
+    })
+    .await?
+}
+
+pub(crate) async fn project_git_status(path: &Path) -> Result<Option<WorkspaceGitStatus>> {
+    if has_repository(path).await? {
+        collect_workspace_git_status(path).await.map(Some)
+    } else {
+        Ok(None)
     }
 }
 
@@ -168,87 +186,6 @@ fn collect_workspace_diff_blocking(workspace_path: &Path) -> Result<WorkspaceDif
     Ok(WorkspaceDiff { patch, truncated })
 }
 
-fn ensure_local_object_database(git_directory: &Path) -> Result<()> {
-    for forbidden in [
-        git_directory.join("commondir"),
-        git_directory.join("objects/info/alternates"),
-    ] {
-        match std::fs::symlink_metadata(forbidden) {
-            Ok(_) => return Err(anyhow!("workspace Git repository is unavailable")),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => return Err(anyhow!("workspace Git repository is unavailable")),
-        }
-    }
-
-    let objects = git_directory.join("objects");
-    let metadata = std::fs::symlink_metadata(&objects)
-        .map_err(|_| anyhow!("workspace Git repository is unavailable"))?;
-    ensure!(
-        metadata.is_dir() && !metadata.file_type().is_symlink(),
-        "workspace Git repository is unavailable"
-    );
-    let canonical_objects = objects
-        .canonicalize()
-        .map_err(|_| anyhow!("workspace Git repository is unavailable"))?;
-    ensure!(
-        canonical_objects.parent() == Some(git_directory),
-        "workspace Git repository is unavailable"
-    );
-    Ok(())
-}
-
-fn load_confined_object_database(repository: &Repository, git_directory: &Path) -> Result<()> {
-    ensure_local_object_database(git_directory)?;
-    repository
-        .odb()
-        .map_err(|_| anyhow!("workspace Git repository is unavailable"))?;
-    ensure_local_object_database(git_directory)
-}
-
-fn open_confined_repository(workspace_path: &Path) -> Result<Repository> {
-    let workspace = workspace_path
-        .canonicalize()
-        .map_err(|_| anyhow!("workspace Git repository is unavailable"))?;
-    let dot_git = workspace.join(".git");
-    let dot_git_metadata = std::fs::symlink_metadata(&dot_git)
-        .map_err(|_| anyhow!("workspace Git repository is unavailable"))?;
-    ensure!(
-        dot_git_metadata.is_dir() && !dot_git_metadata.file_type().is_symlink(),
-        "workspace Git repository is unavailable"
-    );
-    let git_directory = dot_git
-        .canonicalize()
-        .map_err(|_| anyhow!("workspace Git repository is unavailable"))?;
-    ensure!(
-        git_directory.parent() == Some(workspace.as_path()),
-        "workspace Git repository is unavailable"
-    );
-    ensure_local_object_database(&git_directory)?;
-    let repository = Repository::open_ext(
-        &workspace,
-        RepositoryOpenFlags::NO_SEARCH,
-        std::iter::empty::<&std::ffi::OsStr>(),
-    )
-    .map_err(|_| anyhow!("workspace Git repository is unavailable"))?;
-    let repository_directory = repository
-        .path()
-        .canonicalize()
-        .map_err(|_| anyhow!("workspace Git repository is unavailable"))?;
-    let work_directory = repository
-        .workdir()
-        .ok_or_else(|| anyhow!("workspace Git repository is unavailable"))?
-        .canonicalize()
-        .map_err(|_| anyhow!("workspace Git repository is unavailable"))?;
-    ensure!(
-        !repository.is_bare()
-            && repository_directory == git_directory
-            && work_directory == workspace,
-        "workspace Git repository is unavailable"
-    );
-    load_confined_object_database(&repository, &git_directory)?;
-    Ok(repository)
-}
-
 fn repository_head(repository: &Repository) -> Result<(Option<String>, Option<String>)> {
     let head = match repository.head() {
         Ok(head) => head,
@@ -351,11 +288,36 @@ mod tests {
         assert!(project_git_status(&project).await.is_err());
         std::fs::create_dir(&project).unwrap();
         assert!(project_git_status(&project).await.unwrap().is_none());
+        assert_eq!(
+            project_git_branches(&project, true).await.unwrap()["branches"],
+            serde_json::json!([])
+        );
         std::fs::write(project.join(".git"), "gitdir: ../.git").unwrap();
         assert!(project_git_status(&project).await.is_err());
+        assert!(project_git_branches(&project, true).await.is_err());
         std::fs::remove_file(project.join(".git")).unwrap();
         Repository::init(&project).unwrap();
         assert!(project_git_status(&project).await.unwrap().is_some());
+        let repo = Repository::open(&project).unwrap();
+        let sig = git2::Signature::now("Test", "test@example.invalid").unwrap();
+        let tree = repo
+            .find_tree(repo.index().unwrap().write_tree().unwrap())
+            .unwrap();
+        let id = repo
+            .commit(Some("HEAD"), &sig, &sig, "first", &tree, &[])
+            .unwrap();
+        repo.reference("refs/remotes/origin/other", id, false, "fixture")
+            .unwrap();
+        let branches = project_git_branches(&project, true).await.unwrap();
+        assert_eq!(branches["branches"][0]["isCurrent"], true);
+        assert_eq!(branches["branches"][1]["name"], "origin/other");
+        assert_eq!(
+            project_git_branches(&project, false).await.unwrap()["branches"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]

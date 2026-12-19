@@ -307,3 +307,6 @@ pub(crate) fn create_praxis_router(
         .layer(DefaultBodyLimit::max(MAX_RUNTIME_REQUEST_BYTES))
         .layer(axum::middleware::from_fn(apply_runtime_security_headers))
 }
+
+#[cfg(all(test, unix))]
+mod deck_wire;

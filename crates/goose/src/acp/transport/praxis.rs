@@ -1,3 +1,4 @@
+mod search;
 use super::auth;
 use crate::acp::praxis_workspace::{
     collect_workspace_diff, collect_workspace_pull_request_status, project_git_status,
@@ -8,6 +9,7 @@ use crate::acp::{
     CodingAgentAuthenticationState as CoreAuthenticationState,
     CodingAgentAuthenticationStatus as CoreAuthenticationStatus,
 };
+use crate::local_service::cli_models::managed_codex::Action;
 use crate::runtime::PraxisRuntimeHost;
 use crate::session::session_manager::projects::{ProjectChange, WorkspaceProject};
 use axum::extract::{Path, Query, State};
@@ -26,7 +28,7 @@ use praxis_protocol::{
     SteerConversationRunRequest, StopConversationRunRequest, SubmitConversationPromptRequest,
     WorkspaceActivity, WorkspaceDiff, WorkspaceDirectoryListing, WorkspaceEvent,
     WorkspaceFileContent, WorkspaceFileEncoding, WorkspaceFileEntry, WorkspaceFileKind,
-    WorkspaceGitStatus, WorkspaceId, WorkspacePullRequestStatus,
+    WorkspaceId, WorkspacePullRequestStatus,
 };
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -413,6 +415,8 @@ async fn runtime_monitoring_metrics(
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ModelQuery {
     session_id: Option<String>,
+    #[serde(default)]
+    native: bool,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -425,6 +429,20 @@ async fn coding_agent_models(
     Path(workspace_id): Path<String>,
     Query(query): Query<ModelQuery>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    if query.native {
+        if query.session_id.is_some() {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "Native catalog is workspace scoped".into(),
+            ));
+        }
+        runtime_workspace_context(&runtime, &workspace_id).await?;
+        let (agent, models) = runtime
+            .native_cli_models(&workspace_id)
+            .await
+            .map_err(|_| (StatusCode::BAD_GATEWAY, "CLI catalog unavailable".into()))?;
+        return Ok(Json(serde_json::json!({"agent": agent, "models": models})));
+    }
     agent_catalog(&runtime, &workspace_id, query.session_id.as_deref(), None).await
 }
 async fn select_agent_model(
@@ -460,11 +478,46 @@ async fn agent_catalog(
         .map_err(praxis_error)
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NativeQuery {
+    #[serde(default)]
+    native: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum AuthenticationAction {
+    Native(Action),
+    Resolve(ResolveCodingAgentAuthenticationRequest),
+}
+
+async fn native_login(
+    runtime: &PraxisRuntimeHost,
+    workspace: &str,
+    action: Action,
+) -> Result<Json<praxis_protocol::CodingAgentAuthentication>, (StatusCode, String)> {
+    runtime
+        .native_codex_auth(workspace, action)
+        .await
+        .map(Json)
+        .map_err(|_| {
+            (
+                StatusCode::BAD_GATEWAY,
+                "Codex authentication unavailable".to_owned(),
+            )
+        })
+}
+
 async fn coding_agent_authentication(
+    Query(query): Query<NativeQuery>,
     State(runtime): State<Arc<PraxisRuntimeHost>>,
     Path(workspace_id): Path<String>,
 ) -> Result<Json<praxis_protocol::CodingAgentAuthentication>, (StatusCode, String)> {
     runtime_workspace_context(&runtime, &workspace_id).await?;
+    if query.native {
+        return native_login(&runtime, &workspace_id, Action::Status).await;
+    }
     let manager = runtime
         .workspace_authentication(&workspace_id)
         .await
@@ -508,9 +561,15 @@ async fn set_coding_agent_authentication_method(
 async fn resolve_coding_agent_authentication(
     State(runtime): State<Arc<PraxisRuntimeHost>>,
     Path(workspace_id): Path<String>,
-    Json(request): Json<ResolveCodingAgentAuthenticationRequest>,
+    Json(action): Json<AuthenticationAction>,
 ) -> Result<Json<praxis_protocol::CodingAgentAuthentication>, (StatusCode, String)> {
     runtime_workspace_context(&runtime, &workspace_id).await?;
+    let request = match action {
+        AuthenticationAction::Native(command) => {
+            return native_login(&runtime, &workspace_id, command).await
+        }
+        AuthenticationAction::Resolve(request) => request,
+    };
     let manager = runtime
         .workspace_authentication(&workspace_id)
         .await
@@ -793,16 +852,22 @@ async fn list_sessions(
 async fn get_session(
     State(runtime): State<Arc<PraxisRuntimeHost>>,
     Path((workspace_id, session_id)): Path<(String, String)>,
-) -> Result<Json<praxis_protocol::ConversationSession>, (StatusCode, String)> {
+    Query(query): Query<NativeQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let (server, _) = runtime_workspace_context(&runtime, &workspace_id).await?;
-    server
-        .runtime_application()
-        .await
-        .map_err(internal_error)?
+    let app = server.runtime_application().await.map_err(internal_error)?;
+    if query.native {
+        return app
+            .native_binding(&session_id)
+            .await
+            .map(Json)
+            .map_err(praxis_error);
+    }
+    let session = app
         .get_praxis_session(&session_id)
         .await
-        .map(Json)
-        .map_err(praxis_error)
+        .map_err(praxis_error)?;
+    Ok(Json(serde_json::json!(session)))
 }
 
 async fn get_conversation_revision(
@@ -965,12 +1030,33 @@ async fn list_runtime_facts(
         .map_err(praxis_error)
 }
 
+#[derive(Deserialize)]
+pub(super) struct ListingQuery {
+    path: Option<String>,
+    search: Option<String>,
+}
+
 async fn list_files(
     State(runtime): State<Arc<PraxisRuntimeHost>>,
     Path(workspace_id): Path<String>,
-    Query(query): Query<WorkspacePathQuery>,
-) -> Result<Json<WorkspaceDirectoryListing>, (StatusCode, String)> {
+    Query(query): Query<ListingQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let (_, workspace_path) = runtime_workspace_context(&runtime, &workspace_id).await?;
+    project_files_query(workspace_path, query).await
+}
+
+pub(super) async fn project_files_query(
+    workspace_path: PathBuf,
+    query: ListingQuery,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    if let Some(encoded) = query.search {
+        return search::run(
+            workspace_path,
+            query.path.as_deref().unwrap_or(""),
+            &encoded,
+        )
+        .await;
+    }
     let (relative_path, mut entries) =
         list_workspace_directory(&workspace_path, query.path.as_deref().unwrap_or("")).await?;
     entries.sort_by(|left, right| {
@@ -978,10 +1064,10 @@ async fn list_files(
             .cmp(&file_kind_order(right.kind))
             .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
     });
-    Ok(Json(WorkspaceDirectoryListing {
+    Ok(Json(serde_json::json!(WorkspaceDirectoryListing {
         path: relative_path,
         entries,
-    }))
+    })))
 }
 
 async fn list_workspace_directory(
@@ -1053,19 +1139,187 @@ async fn workspace_diff(
         .map_err(internal_error)
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct GitQuery {
+    path: Option<String>,
+    branches: Option<BranchScope>,
+    repositories: Option<bool>,
+    staged: Option<String>,
+    unstaged: Option<String>,
+    history: Option<String>,
+    commit: Option<String>,
+    file: Option<String>,
+    original: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum BranchScope {
+    Local,
+    All,
+}
+
+fn git_roots(base: &StdPath) -> anyhow::Result<Vec<String>> {
+    let mut pending = vec![PathBuf::new()];
+    let mut roots = Vec::new();
+    let mut remaining = 20_000;
+    while let Some(path) = pending.pop() {
+        let handle = open_workspace_directory_handle(base, &path)?;
+        let dir = cap_std::fs::Dir::from_std_file(handle);
+        if dir.symlink_metadata(".git").is_ok() {
+            if crate::confined_git::open_confined_repository(&base.join(&path)).is_ok() {
+                anyhow::ensure!(roots.len() < 128, "Too many Git repositories");
+                roots.push(path.to_string_lossy().into_owned());
+            }
+            continue;
+        }
+        if path.components().count() >= 12 {
+            continue;
+        }
+        for entry in dir.entries()? {
+            anyhow::ensure!(remaining > 0, "Git repository scan limit exceeded");
+            remaining -= 1;
+            let entry = entry?;
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if name.starts_with('.')
+                || name.contains('\\')
+                || name.chars().any(char::is_control)
+                || matches!(
+                    name.as_str(),
+                    "node_modules" | "target" | "dist" | "build" | "__pycache__"
+                )
+            {
+                continue;
+            }
+            if entry.file_type()?.is_dir() {
+                pending.push(path.join(name));
+            }
+        }
+    }
+    roots.sort();
+    Ok(roots)
+}
+
+fn git_file_diff(root: &StdPath, target: &str, staged: bool) -> anyhow::Result<serde_json::Value> {
+    let (path, normalized) =
+        normalize_workspace_path(target).map_err(|_| anyhow::anyhow!("Invalid Git path"))?;
+    anyhow::ensure!(
+        !target.is_empty()
+            && normalized == target
+            && !target.contains('\\')
+            && !target
+                .split('/')
+                .any(|p| matches!(p, ".praxis" | ".git" | ".verdent-trash")),
+        "Invalid Git path"
+    );
+    let repo = crate::confined_git::open_confined_repository(root)?;
+    crate::confined_git::file_diff(&repo, &path, staged, MAX_FILE_BYTES, || {
+        use std::io::Read;
+        let file = match open_workspace_file_handle(root, &path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error.into()),
+        };
+        let mut bytes = Vec::new();
+        file.take((MAX_FILE_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)?;
+        Ok(bytes)
+    })
+}
+
 async fn workspace_git_status(
     State(runtime): State<Arc<PraxisRuntimeHost>>,
-    Query(query): Query<WorkspacePathQuery>,
+    Query(query): Query<GitQuery>,
     Path(workspace_id): Path<String>,
-) -> Result<Json<Option<WorkspaceGitStatus>>, (StatusCode, String)> {
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let (_, workspace_path) = runtime_workspace_context(&runtime, &workspace_id).await?;
+    project_git_query(workspace_path, query).await
+}
+
+pub(super) async fn project_git_query(
+    workspace_path: PathBuf,
+    query: GitQuery,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let workspace_path = match query.path {
         Some(path) => project_directory(&workspace_path, &path)?,
         None => workspace_path,
     };
-    project_git_status(&workspace_path)
+    let modes = [
+        query.repositories == Some(true),
+        query.branches.is_some(),
+        query.staged.is_some(),
+        query.unstaged.is_some(),
+        query.history.is_some(),
+        query.commit.is_some(),
+    ];
+    if modes.into_iter().filter(|enabled| *enabled).count() > 1 {
+        return Err(bad_request("Ambiguous Git query"));
+    }
+    if (query.file.is_some() && query.commit.is_none())
+        || (query.original.is_some() && query.file.is_none())
+    {
+        return Err(bad_request("Missing Git commit or file"));
+    }
+    if query.history.is_some() || query.commit.is_some() {
+        return tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            use crate::confined_git::{history, open_confined_repository};
+            let repo = open_confined_repository(&workspace_path)?;
+            if let Some(page) = query.history {
+                let (limit, offset) = serde_json::from_str(&page)?;
+                return history::history(&repo, limit, offset);
+            }
+            let hash = query.commit.as_deref().unwrap_or_default();
+            anyhow::ensure!(hash.len() == 40, "Invalid commit");
+            let id = git2::Oid::from_str(hash)?;
+            let head = repo.head()?.peel_to_commit()?.id();
+            anyhow::ensure!(
+                head == id || repo.graph_descendant_of(head, id)?,
+                "Commit outside HEAD history"
+            );
+            history::commit_files(
+                &repo,
+                hash,
+                query.file.as_deref().map(StdPath::new),
+                query.original.as_deref().map(StdPath::new),
+            )
+        })
+        .await
+        .map_err(internal_error)?
+        .map(Json)
+        .map_err(|_| bad_request("Git history unavailable"));
+    }
+    let staged = query.staged.is_some();
+    if let Some(target) = query.staged.or(query.unstaged) {
+        return tokio::task::spawn_blocking(move || {
+            git_file_diff(&workspace_path, &target, staged)
+        })
+        .await
+        .map_err(internal_error)?
+        .map(Json)
+        .map_err(|_| bad_request("Git file diff unavailable"));
+    }
+    if query.repositories == Some(true) {
+        let roots = tokio::task::spawn_blocking(move || git_roots(&workspace_path))
+            .await
+            .map_err(internal_error)?
+            .map_err(internal_error)?;
+        return Ok(Json(serde_json::json!({"repositories": roots})));
+    }
+    if let Some(scope) = query.branches {
+        return crate::acp::praxis_workspace::project_git_branches(
+            &workspace_path,
+            matches!(scope, BranchScope::All),
+        )
         .await
         .map(Json)
+        .map_err(internal_error);
+    }
+    project_git_status(&workspace_path)
+        .await
+        .map(|status| Json(serde_json::json!(status)))
         .map_err(internal_error)
 }
 
@@ -1258,7 +1512,7 @@ async fn stream_events(
     ))
 }
 
-fn sse_event(event: &WorkspaceEvent) -> Event {
+pub(super) fn sse_event(event: &WorkspaceEvent) -> Event {
     Event::default()
         .id(event.sequence.0.to_string())
         .event("workspace_event")
@@ -1875,6 +2129,66 @@ fn praxis_error(error: agent_client_protocol::Error) -> (StatusCode, String) {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn git_file_diff_is_confined_and_distinguishes_staging() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let repo = git2::Repository::init(root).unwrap();
+        let file = root.join("test.txt");
+        std::fs::write(&file, "index").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(std::path::Path::new("test.txt")).unwrap();
+        index.write().unwrap();
+        std::fs::write(&file, "worktree").unwrap();
+        let diff = |name, staged| super::git_file_diff(root, name, staged);
+        let staged = diff("test.txt", true).unwrap();
+        assert_eq!(staged["before"], "");
+        assert_eq!(staged["after"], "index");
+        let current = diff("test.txt", false).unwrap();
+        assert_eq!(current["before"], "index");
+        assert_eq!(current["after"], "worktree");
+        std::os::unix::fs::symlink(&file, root.join("link")).unwrap();
+        std::fs::hard_link(&file, root.join("alias")).unwrap();
+        for path in [
+            "link",
+            "alias",
+            ".git/config",
+            "../x",
+            ".praxis/key",
+            "dir/.git/config",
+            "/etc/passwd",
+        ] {
+            assert!(diff(path, false).is_err());
+        }
+        std::fs::remove_file(file).unwrap();
+        assert_eq!(diff("test.txt", false).unwrap()["after"], "");
+        std::fs::write(root.join("binary"), [0, 1]).unwrap();
+        assert_eq!(diff("binary", false).unwrap()["isBinary"], true);
+        std::fs::write(root.join("big"), vec![1; super::MAX_FILE_BYTES + 1]).unwrap();
+        assert!(diff("big", false).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_roots_stays_inside_project() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("project");
+        for dir in [
+            "project/子目录/repo",
+            "project/子目录/repo/inner",
+            "project/.praxis/private",
+            "project/build/output",
+            "outside",
+        ] {
+            git2::Repository::init(tmp.path().join(dir)).unwrap();
+        }
+        std::os::unix::fs::symlink(tmp.path().join("outside"), root.join("linked")).unwrap();
+        assert_eq!(super::git_roots(&root).unwrap(), ["子目录/repo"]);
+        git2::Repository::init(&root).unwrap();
+        assert_eq!(super::git_roots(&root).unwrap(), [""]);
+    }
+
     use super::*;
 
     #[test]

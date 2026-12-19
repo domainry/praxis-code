@@ -3038,7 +3038,8 @@ pub async fn cli() -> anyhow::Result<()> {
                         authorized_model_routes: vec![],
                         approved_plugins: vec![],
                         require_tool_approval: true,
-                        expires_at_unix: goose::local_service::codex_runner::now_unix_secs() + 28_800,
+                        expires_at_unix: goose::local_service::codex_runner::now_unix_secs()
+                            + 28_800,
                         revoked: false,
                     })
                 }

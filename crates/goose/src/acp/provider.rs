@@ -4491,7 +4491,9 @@ mod tests {
         assert!(output.status.success());
         let env = String::from_utf8(output.stdout).unwrap();
         assert!(env.lines().any(|line| line == "HOME=/home/praxis"));
-        assert!(env.lines().any(|line| line == "CODEX_HOME=/run/praxis-runtime/state/codex"));
+        assert!(env
+            .lines()
+            .any(|line| line == "CODEX_HOME=/run/praxis-runtime/state/codex"));
         assert!(!env.contains("never-inherit-this"));
         config.env.push(("HOME".into(), "/wrong".into()));
         assert!(spawn_acp_process(&config).await.is_err());

@@ -100,6 +100,11 @@ impl MessageAdmissionError {
 
 #[async_trait]
 pub trait MessageAdmission: Send + Sync {
+    /// None when the implementation cannot independently check its verifier.
+    fn probe_verifier(&self) -> Option<bool> {
+        None
+    }
+
     async fn admit(
         &self,
         request: MessageAdmissionRequest<'_>,

@@ -64,7 +64,7 @@ pub const REGISTERED_CLIS: &[RegisteredCliSpec] = &[
         id: "claude",
         display_name: "Claude Code (CC)",
         commands: &["claude"],
-        native_exec_supported: false,
+        native_exec_supported: true,
     },
     RegisteredCliSpec {
         id: "goose",
@@ -189,7 +189,10 @@ pub fn is_executable_file(path: &Path) -> (bool, bool) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        ((meta.permissions().mode() & 0o111) != 0 || is_win_wrapper, is_win_wrapper)
+        (
+            (meta.permissions().mode() & 0o111) != 0 || is_win_wrapper,
+            is_win_wrapper,
+        )
     }
     #[cfg(not(unix))]
     {
@@ -224,7 +227,11 @@ pub fn classify_source(path: &Path, custom: bool) -> String {
     }
 }
 
-fn run_command_with_timeout(path: &Path, args: &[&str], timeout: Duration) -> Option<std::process::Output> {
+fn run_command_with_timeout(
+    path: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> Option<std::process::Output> {
     let mut child = Command::new(path)
         .args(args)
         .env("BROWSER", "false")
@@ -358,6 +365,23 @@ pub fn discover_agents(
     probe_capabilities: bool,
 ) -> Vec<LocalAgentStatus> {
     let search_dirs = build_search_dirs(extra_dirs);
+    // Prefer the signed desktop CLI for the same model catalog as the Mac app.
+    // Explicit paths retain precedence in the candidate selection below.
+    #[cfg(target_os = "macos")]
+    let desktop = ["ChatGPT", "Codex"]
+        .iter()
+        .flat_map(|app| {
+            let root = PathBuf::from(format!("/Applications/{app}.app/Contents/Resources"));
+            [
+                root.join("codex-cli/CodexCLI.app/Contents/MacOS/codex"),
+                root.join("codex"),
+            ]
+        })
+        .find(|p| {
+            p.is_file()
+                && !is_inside_any_project(p, project_roots)
+                && super::codex_runner::signed_codex(p).is_some()
+        });
     REGISTERED_CLIS
         .iter()
         .map(|spec| {
@@ -392,6 +416,27 @@ pub fn discover_agents(
                 }
             }
 
+            #[cfg(target_os = "macos")]
+            if spec.id == "codex" {
+                if let Some(path) = desktop.as_ref() {
+                    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+                    if seen.insert(resolved.clone()) {
+                        candidates.push(LocalCliCandidate {
+                            command: "codex".into(),
+                            raw_path: path.clone(),
+                            version: if probe_capabilities {
+                                safe_probe_version(spec.id, &resolved)
+                            } else {
+                                None
+                            },
+                            source: classify_source(path, false),
+                            resolved_path: resolved,
+                            is_symlink: false,
+                            is_windows_wrapper: false,
+                        });
+                    }
+                }
+            }
             // 2. Search registered command names across safe directories.
             for cmd in spec.commands {
                 let names: Vec<String> = if cfg!(windows) {
@@ -439,6 +484,10 @@ pub fn discover_agents(
                 }
             }
 
+            // Relay npm wrappers can launch browser authentication even for --version.
+            if spec.id == "claude" {
+                candidates.retain(|c| !c.resolved_path.ends_with("claude-code/start.js"));
+            }
             let selected = selected_paths
                 .get(spec.id)
                 .and_then(|p| {

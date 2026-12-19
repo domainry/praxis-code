@@ -103,7 +103,8 @@ pub fn inspect_project(project_dir: &Path) -> ProjectInspectionReport {
             source: "go.mod".into(),
         });
     }
-    if project_dir.join("pyproject.toml").is_file() || project_dir.join("requirements.txt").is_file()
+    if project_dir.join("pyproject.toml").is_file()
+        || project_dir.join("requirements.txt").is_file()
     {
         tech_stack.push("Python".into());
         let pm = if project_dir.join("uv.lock").is_file() {
@@ -124,7 +125,12 @@ pub fn inspect_project(project_dir: &Path) -> ProjectInspectionReport {
     }
 
     let mut rule_files = Vec::new();
-    for rule in ["AGENTS.md", "CLAUDE.md", ".cursorrules", ".github/copilot-instructions.md"] {
+    for rule in [
+        "AGENTS.md",
+        "CLAUDE.md",
+        ".cursorrules",
+        ".github/copilot-instructions.md",
+    ] {
         if project_dir.join(rule).is_file() {
             rule_files.push(rule.into());
         }
@@ -184,8 +190,8 @@ pub fn scan_project_mcp_configs(project_dir: &Path) -> Vec<DiscoveredMcpServer> 
                 permissions.push("process:local-stdio".into());
             }
             // Detect whether env/headers contain potential secrets so they are NEVER imported in plaintext.
-            let had_redacted_secrets = has_secret_keys(cfg.get("env"))
-                || has_secret_keys(cfg.get("headers"));
+            let had_redacted_secrets =
+                has_secret_keys(cfg.get("env")) || has_secret_keys(cfg.get("headers"));
             found.push(DiscoveredMcpServer {
                 name: name.clone(),
                 source_file: rel.into(),
@@ -224,7 +230,10 @@ pub fn safe_clone_repository_with_auth(
     if !(url.starts_with("https://") || url.starts_with("git@") || url.starts_with("ssh://")) {
         return Err("仅支持 https://、ssh:// 或 git@ 格式的仓库地址".into());
     }
-    if url.chars().any(|c| c.is_whitespace() || c == ';' || c == '|' || c == '&') {
+    if url
+        .chars()
+        .any(|c| c.is_whitespace() || c == ';' || c == '|' || c == '&')
+    {
         return Err("仓库地址包含非法字符".into());
     }
     if dest_dir.exists() {

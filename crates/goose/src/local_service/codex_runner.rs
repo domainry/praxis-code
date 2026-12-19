@@ -65,13 +65,23 @@ pub fn load_authorized_skills(
 
     let personal_dir = grant.personal_skills_dir(data_dir);
     if personal_dir.is_dir() {
-        collect_skills_from_dir(&personal_dir, "personal", &grant.approved_plugins, &mut entries);
+        collect_skills_from_dir(
+            &personal_dir,
+            "personal",
+            &grant.approved_plugins,
+            &mut entries,
+        );
     }
 
     if let Some(proj) = authorized_project_dir {
         let proj_skills_dir = proj.join(".agents").join("skills");
         if proj_skills_dir.is_dir() {
-            collect_skills_from_dir(&proj_skills_dir, "project", &grant.approved_plugins, &mut entries);
+            collect_skills_from_dir(
+                &proj_skills_dir,
+                "project",
+                &grant.approved_plugins,
+                &mut entries,
+            );
         }
     }
     Ok(entries)
@@ -168,8 +178,7 @@ pub struct LocalProjectRegistry {
 
 impl LocalProjectRegistry {
     pub fn authorize(&mut self, dir: &Path) -> Result<PathBuf, String> {
-        let canonical =
-            fs::canonicalize(dir).map_err(|e| format!("无法访问项目目录：{}", e))?;
+        let canonical = fs::canonicalize(dir).map_err(|e| format!("无法访问项目目录：{}", e))?;
         if !canonical.is_dir() {
             return Err("授权目标必须是文件夹".into());
         }
@@ -212,8 +221,8 @@ impl LocalProjectRegistry {
         } else {
             root.join(target)
         };
-        let resolved = fs::canonicalize(&candidate)
-            .map_err(|e| format!("目标路径不可解析或不存在：{e}"))?;
+        let resolved =
+            fs::canonicalize(&candidate).map_err(|e| format!("目标路径不可解析或不存在：{e}"))?;
         if !resolved.starts_with(&root) {
             return Err("拒绝访问授权项目之外的路径或越界符号链接".into());
         }
@@ -268,6 +277,8 @@ pub struct LocalTaskRecord {
     pub status: LocalTaskStatus,
     pub events: Vec<String>,
     pub diff: String,
+    #[serde(default)]
+    pub checkpoint: super::checkpoint::Checkpoint,
     pub stop_reason: String,
     pub error: Option<String>,
     pub started_at_unix: u64,
@@ -303,6 +314,7 @@ pub fn build_codex_exec_args(
         args.push("-c".to_string());
         args.push(format!("model=\"{}\"", route.trim()));
     }
+    args.push("--".into());
     args.push(prompt.to_string());
     args
 }
@@ -360,6 +372,112 @@ pub fn capture_project_diff(project_dir: &Path) -> String {
         .unwrap_or_default()
 }
 
+// Only include new files reported by Codex. Do not stage files or expose unrelated untracked files.
+pub(super) fn task_diff(root: &Path, events: &[String]) -> String {
+    let mut diff = capture_project_diff(root);
+    let mut seen = BTreeSet::new();
+    for line in events {
+        let Ok(event) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if event["type"] != "item.completed" || event["item"]["type"] != "file_change" {
+            continue;
+        }
+        let Some(changes) = event["item"]["changes"].as_array() else {
+            continue;
+        };
+        for change in changes {
+            if change["kind"] != "add" {
+                continue;
+            }
+            let Some(name) = change["path"].as_str() else {
+                continue;
+            };
+            let file = root.join(name);
+            let Ok(path) = file.canonicalize() else {
+                continue;
+            };
+            let Ok(relative) = path.strip_prefix(root) else {
+                continue;
+            };
+            if path != file
+                || !path.is_file()
+                || !seen.insert(path.clone())
+                || path.metadata().map_or(true, |m| m.len() > 256 * 1024)
+            {
+                continue;
+            }
+            let Ok(check) = Command::new("git")
+                .current_dir(root)
+                .args([
+                    "--literal-pathspecs",
+                    "ls-files",
+                    "--others",
+                    "--exclude-standard",
+                    "--",
+                ])
+                .arg(relative)
+                .output()
+            else {
+                continue;
+            };
+            if !check.status.success() || check.stdout.is_empty() {
+                continue;
+            }
+            let Ok(out) = Command::new("git")
+                .current_dir(root)
+                .args([
+                    "diff",
+                    "--no-index",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--no-color",
+                    "--",
+                    "/dev/null",
+                ])
+                .arg(relative)
+                .output()
+            else {
+                continue;
+            };
+            if out.status.code() == Some(1) {
+                diff.push_str(&String::from_utf8_lossy(&out.stdout));
+            }
+        }
+    }
+    diff
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn signed_codex(path: &Path) -> Option<PathBuf> {
+    // macOS cannot nest Seatbelt profiles. Trust only OpenAI's signed executable
+    // to apply workspace-write to its tools, never the npm launcher itself.
+    let mut binary = path.canonicalize().ok()?;
+    if binary.ends_with("bin/codex.js") {
+        let package = binary.parent()?.parent()?;
+        let platform = match env::consts::ARCH {
+            "aarch64" => "arm64",
+            "x86_64" => "x64",
+            _ => return None,
+        };
+        let name = format!("codex-darwin-{platform}");
+        let suffix = format!("vendor/{}-apple-darwin/bin/codex", env::consts::ARCH);
+        binary = [
+            package.join("node_modules/@openai"),
+            package.parent()?.to_owned(),
+        ]
+        .iter()
+        .map(|base| base.join(&name).join(&suffix))
+        .find(|candidate| candidate.is_file())?
+        .canonicalize()
+        .ok()?;
+    }
+    let verified = Command::new("/usr/bin/codesign")
+        .args(["--verify","--strict",r#"-R=anchor apple generic and identifier "codex" and certificate leaf[subject.OU] = "2DC432GLL2""#])
+        .arg(&binary).output().ok()?.status.success();
+    verified.then_some(binary)
+}
+
 /// Terminate a running CLI child process tree on task cancellation (B07d/J07).
 pub fn kill_process_tree(pid: u32) -> bool {
     if pid == 0 {
@@ -367,13 +485,50 @@ pub fn kill_process_tree(pid: u32) -> bool {
     }
     #[cfg(unix)]
     {
-        Command::new("kill")
-            .args(["-9", &pid.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
+        let Ok(group) = i32::try_from(pid) else {
+            return false;
+        };
+        // SAFETY: only operate on a dedicated group leader we spawned. Stop it
+        // first so it cannot launch another command while we collect its children.
+        if group <= 1
+            || unsafe { libc::getpgid(group) != group || libc::kill(group, libc::SIGSTOP) != 0 }
+        {
+            return false;
+        }
+        // Codex can start each tool in its own process group. Follow only parent
+        // edges rooted at this CLI, never names or the desktop's process group.
+        if let Ok(snapshot) = Command::new("/bin/ps")
+            .args(["-axo", "pid=,ppid="])
+            .output()
+        {
+            let mut children = std::collections::HashMap::<i32, Vec<i32>>::new();
+            for line in String::from_utf8_lossy(&snapshot.stdout).lines() {
+                let mut fields = line
+                    .split_whitespace()
+                    .filter_map(|v| v.parse::<i32>().ok());
+                if let (Some(child), Some(parent)) = (fields.next(), fields.next()) {
+                    if child > 1 && child != group {
+                        children.entry(parent).or_default().push(child);
+                    }
+                }
+            }
+            let mut descendants = vec![group];
+            let mut index = 0;
+            while index < descendants.len() {
+                if let Some(pids) = children.remove(&descendants[index]) {
+                    descendants.extend(pids);
+                }
+                index += 1;
+            }
+            for child in descendants.into_iter().skip(1).rev() {
+                // SAFETY: child is a positive descendant PID from the OS snapshot.
+                unsafe {
+                    libc::kill(child, libc::SIGKILL);
+                }
+            }
+        }
+        // SAFETY: the stopped leader pins the task group until termination.
+        unsafe { libc::killpg(group, libc::SIGKILL) == 0 || libc::kill(group, libc::SIGKILL) == 0 }
     }
     #[cfg(windows)]
     {
@@ -414,7 +569,7 @@ pub fn render_macos_project_sandbox_profile(project_dir: &Path) -> String {
 /// Execute native Codex CLI synchronously (called from `tokio::task::spawn_blocking`)
 /// with real PID registration for cancellation, line-by-line live event streaming,
 /// OS-level project write-jail enforcement on macOS, and authorized skill/plugin scoping (B07c/B07d/B08/B09c/J07).
-pub fn run_native_codex_exec_tracked(
+pub(super) fn run_native_codex_exec_tracked(
     codex_path: &Path,
     project_dir: &Path,
     prompt: &str,
@@ -423,36 +578,139 @@ pub fn run_native_codex_exec_tracked(
     ephemeral_bearer: Option<&str>,
     authorized_skills_dir: Option<&Path>,
     approved_plugins: &[String],
+    session_file: Option<&Path>,
+    claude_fork: Option<(PathBuf, Option<PathBuf>)>,
+    claude: bool,
+    summary: bool,
+    mcp: &super::mcp::Config,
+    options: &super::cli_models::Options,
     on_spawn: impl FnOnce(u32),
     mut on_event: impl FnMut(&str),
 ) -> Result<(Vec<String>, String, String), String> {
-    let args = build_codex_exec_args(project_dir, prompt, model_route, "workspace-write");
+    let mut args = build_codex_exec_args(
+        project_dir,
+        "-",
+        options.model.as_deref().or(model_route),
+        if summary || options.read_only {
+            "read-only"
+        } else {
+            "workspace-write"
+        },
+    );
+    if !claude && !summary {
+        if let Some(effort) = &options.effort {
+            args.splice(
+                1..1,
+                [
+                    "-c".into(),
+                    format!("model_reasoning_effort={}", serde_json::json!(effort)),
+                ],
+            );
+        }
+    }
+    if summary {
+        args.splice(1..1, ["--disable".to_owned(), "shell_tool".to_owned()]);
+    }
+    let rules = if claude && !summary {
+        super::claude_session::project_rules(project_dir)?
+    } else {
+        None
+    };
+    let mut fork_source = None;
+    if let Some(file) = session_file.filter(|_| !claude) {
+        args.remove(
+            args.iter()
+                .position(|a| a == "--ephemeral")
+                .expect("default ephemeral flag"),
+        );
+        if file.exists() {
+            let id = fs::read_to_string(file).map_err(|e| e.to_string())?;
+            let thread = uuid::Uuid::parse_str(id.trim()).map_err(|_| "Codex 会话标识无效")?;
+            args.pop();
+            args.pop();
+            args.extend(["resume".into(), thread.to_string(), "--".into(), "-".into()]);
+        }
+    }
+    if claude {
+        args = [
+            "--print",
+            "--verbose",
+            "--output-format",
+            "stream-json",
+            "--permission-mode",
+            if options.read_only { "plan" } else { "default" },
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        if let Some(model) = &options.model {
+            args.extend(["--model".to_owned(), model.clone()]);
+        }
+        if !summary && !options.read_only && !options.roles.is_empty() {
+            args.extend([
+                "--agents".to_owned(),
+                super::subagents::claude(&options.roles),
+            ]);
+        }
+        if let Some(file) = options.claude_permissions.as_ref().filter(|_| !summary) {
+            args.extend([
+                "--settings".to_owned(),
+                file.path().to_str().ok_or("无效的权限文件路径")?.to_owned(),
+            ]);
+        }
+        if options.review {
+            args.push("--no-session-persistence".to_owned());
+        }
+        if options.read_only && !summary {
+            args.extend(["--tools", "Read,Glob,Grep", "--strict-mcp-config"].map(String::from));
+        }
+        if let Some(file) = session_file {
+            let source = claude_fork.as_ref().and_then(|(_, path)| path.as_deref());
+            fork_source = super::claude_session::resume_args(&mut args, file, source)?;
+        }
+        if summary {
+            args.extend(["--no-session-persistence", "--tools", ""].map(String::from));
+        }
+    }
+    let (_image_files, image_input) = super::cli_images::prepare_with_rules(
+        &options.images,
+        claude,
+        prompt,
+        &mut args,
+        rules.as_deref(),
+    )?;
+    if !summary {
+        mcp.add_args(&mut args, claude);
+    }
     let mut env_map = sanitized_codex_env(enterprise_route_url, ephemeral_bearer);
+    if claude {
+        env_map.remove("ANTHROPIC_BASE_URL");
+        env_map.remove("ANTHROPIC_AUTH_TOKEN");
+    }
     if let Some(dir) = authorized_skills_dir {
         env_map.insert(
             "PRAXIS_AUTHORIZED_SKILLS_DIR".into(),
             dir.to_string_lossy().into_owned(),
         );
     }
-    env_map.insert(
-        "PRAXIS_APPROVED_PLUGINS".into(),
-        approved_plugins.join(","),
-    );
+    env_map.insert("PRAXIS_APPROVED_PLUGINS".into(), approved_plugins.join(","));
 
     let mut cmd = {
         #[cfg(target_os = "macos")]
         {
-            let use_sandbox = env::var("PRAXIS_DISABLE_OS_SANDBOX").as_deref() != Ok("1")
-                && Path::new("/usr/bin/sandbox-exec").is_file();
-            if use_sandbox {
-                let canon_proj = fs::canonicalize(project_dir).unwrap_or_else(|_| project_dir.to_path_buf());
+            if claude {
+                let mut c = Command::new(codex_path);
+                c.args(&args);
+                c
+            } else if let Some(binary) = signed_codex(codex_path) {
+                let mut c = Command::new(binary);
+                c.args(&args);
+                c
+            } else {
+                let canon_proj = fs::canonicalize(project_dir).map_err(|e| e.to_string())?;
                 let profile = render_macos_project_sandbox_profile(&canon_proj);
                 let mut c = Command::new("/usr/bin/sandbox-exec");
                 c.arg("-p").arg(profile).arg(codex_path).args(&args);
-                c
-            } else {
-                let mut c = Command::new(codex_path);
-                c.args(&args);
                 c
             }
         }
@@ -464,18 +722,36 @@ pub fn run_native_codex_exec_tracked(
         }
     };
 
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     let mut child = cmd
         .current_dir(project_dir)
         .env_clear()
         .envs(&env_map)
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("启动 Codex CLI 失败：{e}"))?;
 
     on_spawn(child.id());
+    // Keep instructions, prompts and patches out of argv. Write concurrently so a CLI banner cannot fill stdout first.
+    let writer = child.stdin.take().map(|mut stdin| {
+        let input = image_input.unwrap_or_else(|| prompt.to_owned());
+        std::thread::spawn(move || std::io::Write::write_all(&mut stdin, input.as_bytes()))
+    });
 
+    let stderr = child.stderr.take();
+    let errors = std::thread::spawn(move || {
+        let mut buf = String::new();
+        if let Some(mut pipe) = stderr {
+            let _ = pipe.read_to_string(&mut buf);
+        }
+        buf
+    });
     let mut events = Vec::new();
     if let Some(stdout) = child.stdout.take() {
         let reader = BufReader::new(stdout);
@@ -488,17 +764,79 @@ pub fn run_native_codex_exec_tracked(
         }
     }
 
-    let mut stderr_buf = String::new();
-    if let Some(mut stderr) = child.stderr.take() {
-        let _ = stderr.read_to_string(&mut stderr_buf);
-    }
-
+    let stderr_buf = errors.join().unwrap_or_default();
+    let sent = writer.is_none_or(|writer| matches!(writer.join(), Ok(Ok(()))));
     let status = child
         .wait()
         .map_err(|e| format!("等待 Codex CLI 退出失败：{e}"))?;
 
-    let diff = capture_project_diff(project_dir);
+    if status.success() && !sent {
+        return Err(if summary {
+            "无法发送暂存差异"
+        } else {
+            "无法发送任务内容"
+        }
+        .into());
+    }
+    if claude {
+        let result = events
+            .iter()
+            .rev()
+            .filter_map(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+            .find(|event| event["type"] == "result")
+            .ok_or("Claude Code 未返回结果，请检查本机安装和登录状态")?;
+        if !status.success() || result["is_error"] == true {
+            return Err(result["result"]
+                .as_str()
+                .unwrap_or("Claude Code 执行失败")
+                .to_owned());
+        }
+        if let (Some(file), Some((marker, _))) = (session_file, claude_fork) {
+            super::claude_session::save(file, &marker, fork_source, &result, &events)?;
+        }
+        return Ok((
+            events,
+            if summary {
+                String::new()
+            } else {
+                capture_project_diff(project_dir)
+            },
+            "completed".into(),
+        ));
+    }
     if status.success() {
+        let last_edit = events
+            .iter()
+            .rev()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find(|event| {
+                event["type"] == "item.completed" && event["item"]["type"] == "file_change"
+            });
+        if last_edit.is_some_and(|event| event["item"]["status"] == "failed") {
+            return Err("Codex 文件修改失败，请检查项目写入权限与沙箱状态".into());
+        }
+        if let Some(file) = session_file {
+            for event in events
+                .iter()
+                .filter_map(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+            {
+                if event["type"] == "thread.started" {
+                    if let Some(id) = event["thread_id"]
+                        .as_str()
+                        .and_then(|s| uuid::Uuid::parse_str(s).ok())
+                    {
+                        fs::write(file, id.to_string())
+                            .map_err(|e| format!("保存 Codex 会话失败：{e}"))?;
+                        break;
+                    }
+                }
+            }
+        }
+        let diff = if summary {
+            String::new()
+        } else {
+            task_diff(project_dir, &events)
+        };
         Ok((events, diff, "completed".into()))
     } else {
         let stderr = stderr_buf.trim().to_string();
@@ -528,6 +866,12 @@ pub fn run_native_codex_exec(
         ephemeral_bearer,
         None,
         &[],
+        None,
+        None,
+        false,
+        false,
+        &super::mcp::Config::default(),
+        &super::cli_models::Options::default(),
         |_| {},
         |_| {},
     )
@@ -562,10 +906,96 @@ mod macos_sandbox_tests {
 
         let res = run_native_codex_exec(&bin, &proj, "test", None, None, None);
         assert!(res.is_ok(), "sandboxed exec failed: {res:?}");
-        assert_eq!(fs::read_to_string(proj.join("inside.txt")).unwrap().trim(), "inside");
+        assert_eq!(
+            fs::read_to_string(proj.join("inside.txt")).unwrap().trim(),
+            "inside"
+        );
         // Kernel Seatbelt MUST have prevented overwriting outside.txt through the symlink!
         assert_eq!(fs::read_to_string(&outside).unwrap(), "ORIGINAL");
 
         let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod interactive_tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn cancel_stops_the_command_group() {
+        use std::os::unix::process::CommandExt;
+        let mut child = Command::new("sh")
+            .args(["-c", "sleep 6 & echo ready; wait"])
+            .process_group(0)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        assert_eq!(lines.next().unwrap().unwrap(), "ready");
+        let start = std::time::Instant::now();
+        assert!(kill_process_tree(child.id()));
+        assert!(!child.wait().unwrap().success());
+        // The descendant also holds stdout open until it exits.
+        assert!(lines.next().is_none());
+        assert!(start.elapsed().as_secs() < 4);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn cancel_stops_tools_in_separate_groups() {
+        use std::os::unix::process::CommandExt;
+        let mut child = Command::new("/usr/bin/perl")
+            .args([
+                "-e",
+                "if (fork) { wait } else { setpgrp(0,0) or die; $|=1; print qq($$\n); sleep 6 }",
+            ])
+            .process_group(0)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let pid: i32 = lines.next().unwrap().unwrap().parse().unwrap();
+        // SAFETY: query the background job's group without sending a signal.
+        let separate = unsafe { libc::getpgid(pid) == pid };
+        let start = std::time::Instant::now();
+        assert!(kill_process_tree(child.id()));
+        assert!(!child.wait().unwrap().success());
+        assert!(lines.next().is_none());
+        assert!(start.elapsed().as_secs() < 4);
+        assert!(separate);
+    }
+
+    #[test]
+    fn new_file_diff_excludes_unrelated_files_and_does_not_stage() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        assert!(Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&root)
+            .status()
+            .unwrap()
+            .success());
+        fs::write(root.join("hello.txt"), "hello\n").unwrap();
+        fs::write(root.join("prior.txt"), "private").unwrap();
+        let event = serde_json::json!({"type":"item.completed","item":{"type":"file_change","changes":[
+            {"kind":"add","path":root.join("hello.txt")}
+        ]}});
+        let diff = task_diff(&root, &[event.to_string()]);
+        assert!(diff.contains("+hello"));
+        assert!(!diff.contains("private"));
+        assert!(Command::new("git")
+            .args(["ls-files"])
+            .current_dir(&root)
+            .output()
+            .unwrap()
+            .stdout
+            .is_empty());
+    }
+
+    #[test]
+    fn prompt_cannot_be_parsed_as_options() {
+        let args = build_codex_exec_args(Path::new("workspace"), "--help", None, "workspace-write");
+        assert!(args.ends_with(&["--".to_string(), "--help".to_string()]));
     }
 }

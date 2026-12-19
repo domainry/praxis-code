@@ -4,6 +4,7 @@
 compile_error!("Features `rustls-tls` and `native-tls` are mutually exclusive");
 
 pub mod acp;
+mod confined_git;
 pub use goose_acp_types::{custom_notifications, custom_requests};
 pub use oi_kit_agent::action_required_manager;
 pub mod agents;
@@ -45,7 +46,6 @@ pub mod recipe;
 pub mod recipe_deeplink;
 #[cfg(feature = "acp-http")]
 pub mod runtime;
-mod runtime_plugins;
 #[cfg(feature = "acp-http")]
 mod runtime_gateway;
 #[cfg(feature = "acp-http")]
@@ -53,6 +53,7 @@ mod runtime_git;
 #[cfg(feature = "acp-http")]
 mod runtime_metadata;
 pub(crate) mod runtime_monitoring;
+mod runtime_plugins;
 pub mod scheduler;
 pub mod scheduler_trait;
 pub mod security;

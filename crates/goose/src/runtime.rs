@@ -5,6 +5,10 @@ use crate::acp::transport::create_praxis_router;
 use crate::agents::GoosePlatform;
 use crate::config::paths::Paths;
 use crate::config::GooseMode;
+use crate::local_service::cli_models::{
+    self,
+    managed_codex::{Action, WorkspaceCodex},
+};
 use crate::providers::base::{
     ExternalAgentAuthentication, ManagedRuntimePreparation, ProviderCreationContext,
     ProviderExecutionRoute,
@@ -75,6 +79,7 @@ struct RuntimePrincipal {
 }
 
 struct RuntimeWorkspaceEntry {
+    codex: Arc<WorkspaceCodex>,
     workspace: RwLock<RuntimeWorkspace>,
     policy: RuntimeWorkspacePolicy,
     path: PathBuf,
@@ -279,6 +284,54 @@ impl PraxisRuntimeHost {
             .map(|entry| (Arc::clone(&entry.server), entry.path.clone()))
     }
 
+    pub(crate) async fn native_cli_models(
+        &self,
+        id: &str,
+    ) -> Result<(&'static str, Vec<serde_json::Value>)> {
+        let entry = self.require_workspace(&WorkspaceId(id.into())).await?;
+        let workspace = entry.workspace.read().await;
+        anyhow::ensure!(
+            workspace.status == RuntimeWorkspaceStatus::Ready,
+            "workspace unavailable"
+        );
+        let agent = native_cli_for_route(&entry.policy.execution)
+            .ok_or_else(|| anyhow::anyhow!("CLI unavailable"))?;
+        let binary = ensure_locked_coding_agent_binary(agent)?;
+        let models = cli_models::managed_catalog(
+            binary,
+            (agent == "codex").then_some(entry.codex.as_ref()),
+            &entry.path,
+        )
+        .await
+        .ok_or_else(|| anyhow::anyhow!("model list unavailable"))?;
+        Ok((agent, models))
+    }
+
+    pub(crate) async fn native_codex_auth(
+        &self,
+        id: &str,
+        action: Action,
+    ) -> Result<praxis_protocol::CodingAgentAuthentication> {
+        let entry = self.require_workspace(&WorkspaceId(id.into())).await?;
+        let workspace = entry.workspace.read().await;
+        anyhow::ensure!(
+            workspace.status == RuntimeWorkspaceStatus::Ready
+                && native_cli_for_route(&entry.policy.execution) == Some("codex"),
+            "Codex unavailable"
+        );
+        let cmd = cli_models::managed_command(
+            ensure_locked_coding_agent_binary("codex")?,
+            true,
+            &entry.path,
+        )
+        .ok_or_else(|| anyhow::anyhow!("Codex home unavailable"))?;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            entry.codex.auth(cmd, action),
+        )
+        .await?
+    }
+
     pub(crate) async fn workspace_authentication(
         &self,
         workspace_id: &str,
@@ -440,6 +493,7 @@ impl PraxisRuntimeHost {
                 AcpBuiltinSelection::from_requested(Vec::new())
             }
         };
+        let codex = Arc::new(WorkspaceCodex::default());
         let server = Arc::new(AcpServer::new_runtime_workspace(
             AcpServerFactoryConfig {
                 builtins,
@@ -453,6 +507,7 @@ impl PraxisRuntimeHost {
             },
             state_directory,
             RuntimeApplicationConfig {
+                codex: Arc::clone(&codex),
                 workspace_id: workspace.workspace_id.clone(),
                 provider,
                 model_config: model,
@@ -461,6 +516,7 @@ impl PraxisRuntimeHost {
         ));
         server.start_scheduler().await?;
         let entry = Arc::new(RuntimeWorkspaceEntry {
+            codex,
             workspace: RwLock::new(workspace.clone()),
             policy,
             path: workspace_path,
@@ -493,6 +549,7 @@ impl PraxisRuntimeHost {
             .map_err(|error| anyhow::anyhow!(error.message))?;
         *entry.checkpoint.write().await = activity.safe_checkpoint;
         let mut workspace = entry.workspace.write().await;
+        entry.codex.close().await;
         workspace.status = RuntimeWorkspaceStatus::Quiesced;
         workspace.updated_at = now_unix_millis();
         let result = RuntimeWorkspaceCommandResult {
@@ -560,6 +617,7 @@ impl PraxisRuntimeHost {
             "Runtime Workspace cannot be deleted while Runs are active"
         );
         let mut workspace = entry.workspace.write().await;
+        entry.codex.close().await;
         workspace.status = RuntimeWorkspaceStatus::Deleting;
         workspace.updated_at = now_unix_millis();
         let result_workspace = workspace.clone();
@@ -680,6 +738,7 @@ impl PraxisRuntimeHost {
             prepared_providers: self.provider_preparations.count().await,
             counts,
             message_admission_configured: true,
+            admission_probe: self.message_admission.probe_verifier(),
         })
     }
 
@@ -692,6 +751,7 @@ impl PraxisRuntimeHost {
                 Ok(activity) => {
                     *entry.checkpoint.write().await = activity.safe_checkpoint;
                     let mut workspace = entry.workspace.write().await;
+                    entry.codex.close().await;
                     workspace.status = RuntimeWorkspaceStatus::Quiesced;
                     workspace.updated_at = now_unix_millis();
                     let stored = StoredRuntimeWorkspace {
@@ -788,10 +848,10 @@ pub fn install_managed_runtime_process_boundary() -> Result<()> {
         .map_err(|_| anyhow::anyhow!("Praxis Runtime process boundary is already installed"))
 }
 
-#[cfg(unix)]
-mod member_egress;
 #[cfg(all(test, unix))]
 mod identity_wire;
+#[cfg(unix)]
+mod member_egress;
 #[cfg(unix)]
 mod member_ingress;
 
@@ -845,7 +905,8 @@ pub async fn serve(config: PraxisRuntimeConfig) -> Result<()> {
         )
         .await?,
     );
-    let member_key = member_bridge.as_ref()
+    let member_key = member_bridge
+        .as_ref()
         .map(|_| member_ingress::derive_key(&access_secret))
         .transpose()?;
     let router = create_praxis_router(
@@ -860,7 +921,11 @@ pub async fn serve(config: PraxisRuntimeConfig) -> Result<()> {
         .map(HeaderValue::from_static)
         .collect(),
     );
-    let ip = if member_key.is_some() { [127, 0, 0, 1] } else { [0, 0, 0, 0] };
+    let ip = if member_key.is_some() {
+        [127, 0, 0, 1]
+    } else {
+        [0, 0, 0, 0]
+    };
     let address = SocketAddr::from((ip, praxis_protocol::RUNTIME_SERVICE_PORT));
     let listener = tokio::net::TcpListener::bind(address).await?;
     let _ingress = member_key.map(|key| member_ingress::start(key, address.port()));
@@ -1667,7 +1732,18 @@ fn validate_runtime_credential_mounts() -> Result<()> {
     Ok(())
 }
 
-fn ensure_locked_coding_agent_binary(binary: &str) -> Result<()> {
+fn native_cli_for_route(execution: &RuntimeExecutionRoute) -> Option<&'static str> {
+    let RuntimeExecutionRoute::ExternalAgent(route) = execution else {
+        return None;
+    };
+    match route.provider.trim() {
+        crate::providers::codex_acp::CODEX_ACP_PROVIDER_NAME => Some("codex"),
+        crate::providers::claude_acp::CLAUDE_ACP_PROVIDER_NAME => Some("claude"),
+        _ => None,
+    }
+}
+
+pub(crate) fn ensure_locked_coding_agent_binary(binary: &str) -> Result<PathBuf> {
     let package_root = Path::new("/opt/praxis-coding-agents/node_modules").canonicalize()?;
     let binary_path = package_root.join(".bin").join(binary);
     let resolved_binary = binary_path.canonicalize()?;
@@ -1682,7 +1758,7 @@ fn ensure_locked_coding_agent_binary(binary: &str) -> Result<()> {
         "Praxis Runtime Coding Agent binary {} is not executable",
         binary_path.display()
     );
-    Ok(())
+    Ok(resolved_binary)
 }
 
 async fn prepare_repository(
@@ -2445,6 +2521,23 @@ mod tests {
                     .is_err(),
                 "accepted {key}={value}"
             );
+        }
+    }
+
+    #[test]
+    fn native_cli_comes_only_from_assigned_agent() {
+        for (provider, expected) in [
+            ("codex-acp", Some("codex")),
+            ("claude-acp", Some("claude")),
+            ("../../codex", None),
+            ("other", None),
+        ] {
+            let route = RuntimeExecutionRoute::ExternalAgent(RuntimeCodingAgentRoute {
+                provider: provider.into(),
+                mode: CodingAgentMode::Auto,
+                model: None,
+            });
+            assert_eq!(super::native_cli_for_route(&route), expected);
         }
     }
 

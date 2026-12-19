@@ -33,6 +33,7 @@ fn descriptor_and_snapshot_publish_closed_low_cardinality_runtime_contract() {
             fact_outbox_entries: 5,
             usage_outbox_entries: 2,
         },
+        admission_probe: None,
         message_admission_configured: false,
     });
     let snapshot_json = serde_json::to_value(&snapshot).unwrap();
@@ -99,6 +100,7 @@ fn snapshot_degrades_on_required_dependency_failure_and_never_exposes_payloads()
             fact_outbox_entries: 2,
             usage_outbox_entries: 1,
         },
+        admission_probe: None,
         message_admission_configured: true,
     });
     let serialized = serde_json::to_string(&snapshot).unwrap();
@@ -238,4 +240,25 @@ fn capacity_and_queue_observations_serialize_typed_fields_without_fabricating_un
     assert!(not_configured_queue_json.get("capacity_key").is_none());
     assert!(not_configured_queue_json.get("retry_count").is_none());
     assert!(not_configured_queue_json.get("dead_letter_count").is_none());
+}
+
+#[test]
+fn verifier_probe_fills_idle_window_without_masking_failed_admission() {
+    let monitoring = RuntimeMonitoring::new();
+    let mut facts = RuntimeMonitoringFacts {
+        message_admission_configured: true,
+        admission_probe: Some(true),
+        ..Default::default()
+    };
+    let state = |facts| {
+        serde_json::to_value(monitoring.snapshot(facts)).unwrap()["owners"][0]["dependencies"][2]
+            ["state"]
+            .clone()
+    };
+    assert_eq!(state(facts), "available");
+    monitoring.record_dependency(RuntimeDependencyKind::MessageAdmission, false);
+    assert_eq!(state(facts), "unavailable");
+    monitoring.record_dependency(RuntimeDependencyKind::MessageAdmission, true);
+    facts.admission_probe = Some(false);
+    assert_eq!(state(facts), "unavailable");
 }

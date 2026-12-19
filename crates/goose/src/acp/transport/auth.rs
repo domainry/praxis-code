@@ -182,7 +182,7 @@ pub async fn check_acp_token(
 }
 
 fn workspace_token_matches(token: &str, secret: &str, method: &str, path: &str) -> bool {
-    use praxis_protocol::{UnixMillis, verify_workspace_access_token, workspace_request_allowed};
+    use praxis_protocol::{verify_workspace_access_token, workspace_request_allowed, UnixMillis};
     let now = UnixMillis(chrono::Utc::now().timestamp_millis());
     let Ok(access) = verify_workspace_access_token(secret, token, now) else {
         return false;
@@ -267,9 +267,9 @@ pub(super) async fn check_control_token(
 #[cfg(test)]
 mod tests {
     use super::{
-        ACTIVITY_TOKEN_CONTEXT, CONTROL_TOKEN_CONTEXT, PraxisRuntimeSecret,
-        TEMPORARY_TOKEN_CONTEXT, activity_or_control_token_matches, query_contains_credential,
-        temporary_token_matches,
+        activity_or_control_token_matches, query_contains_credential, temporary_token_matches,
+        PraxisRuntimeSecret, ACTIVITY_TOKEN_CONTEXT, CONTROL_TOKEN_CONTEXT,
+        TEMPORARY_TOKEN_CONTEXT,
     };
     use axum::body::Body;
     use axum::extract::Request;

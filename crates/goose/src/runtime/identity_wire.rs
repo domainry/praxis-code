@@ -1,6 +1,6 @@
 //! Invoked by praxis-identity's TestGooseMemberIdentityWire with a one-use
 //! credential on stdin. All TLS traffic goes through the Unix socket bridge.
-use super::{RuntimeIdentityBootstrap, exchange_with_client, identity_client, member_egress};
+use super::{exchange_with_client, identity_client, member_egress, RuntimeIdentityBootstrap};
 use praxis_protocol::{RuntimeId, UnixMillis};
 use tokio::net::TcpListener;
 
@@ -40,13 +40,11 @@ async fn member_identity_wire() -> anyhow::Result<()> {
         "-p29ral-M4gSS3dw9LmQ3BcbnupDe1NkY9rgTyKg0G4"
     );
     principal.identity.exchange("praxis-llm-gateway").await?;
-    assert!(
-        principal
-            .identity
-            .exchange("praxis-git-broker")
-            .await
-            .is_err()
-    );
+    assert!(principal
+        .identity
+        .exchange("praxis-git-broker")
+        .await
+        .is_err());
     Ok(())
 }
 

@@ -1,9 +1,13 @@
 use super::*;
+use crate::local_service::cli_models::managed_codex::turn::{
+    ToolOutcome, Turn, TurnSink, PROVIDER,
+};
 use praxis_protocol::{
     ConversationContentBlock, ConversationRunAccepted, ConversationSession,
     ConversationSessionList, CreateConversationSessionRequest, Run as ProtocolRun,
     SteerConversationRunRequest, SubmitConversationPromptRequest,
 };
+use serde_json::json;
 
 const PRAXIS_TOOL_APPROVAL_TTL_MILLIS: i64 = 2 * 60 * 1000;
 
@@ -15,6 +19,7 @@ fn praxis_tool_approval_expiry(requested_at: DurableUnixMillis) -> Option<Durabl
 }
 
 struct PreparedPraxisRun {
+    native: Option<Turn>,
     accepted: ConversationRunAccepted,
     message: Message,
     cancel_token: CancellationToken,
@@ -30,7 +35,82 @@ enum PraxisRunStart {
     AlreadyActive,
 }
 
+struct NativeSink<'a> {
+    app: &'a RuntimeApplication,
+    session: &'a str,
+    run: &'a str,
+}
+
+impl TurnSink for NativeSink<'_> {
+    async fn thread(&self) -> anyhow::Result<Option<Uuid>> {
+        let Some((provider, id)) = self
+            .app
+            .project_manager()
+            .storage()
+            .external_agent_session_binding(self.session)
+            .await?
+        else {
+            return Ok(None);
+        };
+        anyhow::ensure!(provider == PROVIDER, "unexpected Codex binding");
+        Ok(Some(Uuid::parse_str(&id)?))
+    }
+    async fn bind(&self, thread: Uuid) -> anyhow::Result<()> {
+        self.app
+            .project_manager()
+            .storage()
+            .bind_external_agent_session(self.session, PROVIDER, &thread.to_string(), false)
+            .await
+    }
+    async fn tool_started(&self, id: Uuid, kind: &'static str) -> anyhow::Result<()> {
+        let message = Message::assistant()
+            .with_tool_request_with_metadata(
+                id.to_string(),
+                Ok(CallToolRequestParams::new("external_tool")),
+                None,
+                Some(json!({"goose.acp.kind":kind})),
+            )
+            .with_generated_id();
+        self.app
+            .append_agent_message_event(self.session, self.run, &message)
+            .await
+            .map_err(|_| anyhow::anyhow!("cannot store Codex tool request"))
+    }
+    async fn tool_finished(&self, id: Uuid, outcome: ToolOutcome) -> anyhow::Result<()> {
+        let result = match outcome {
+            ToolOutcome::Completed => CallToolResult::success(Vec::new()),
+            ToolOutcome::Failed => CallToolResult::error(Vec::new()),
+            ToolOutcome::Denied => {
+                let mut result = CallToolResult::error(Vec::new());
+                result.structured_content = Some(json!({"reason":"workspace_permission_denied"}));
+                result
+            }
+        };
+        let message = Message::assistant()
+            .with_tool_response(id.to_string(), Ok(result))
+            .with_generated_id();
+        self.app
+            .append_agent_message_event(self.session, self.run, &message)
+            .await
+            .map_err(|_| anyhow::anyhow!("cannot store Codex tool result"))
+    }
+    async fn text(&self, text: &str) -> anyhow::Result<()> {
+        self.app
+            .append_agent_message_event(
+                self.session,
+                self.run,
+                &Message::assistant().with_text(text).with_generated_id(),
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("cannot store Codex reply"))
+    }
+}
+
 impl RuntimeApplication {
+    fn is_codex_route(&self) -> bool {
+        matches!(&self.route.provider,RuntimeApplicationProvider::ExternalAgent(name) if name==crate::providers::codex_acp::CODEX_ACP_PROVIDER_NAME)
+    }
+
     pub(crate) fn project_manager(&self) -> &crate::session::SessionManager {
         &self.services.session_manager
     }
@@ -70,6 +150,17 @@ impl RuntimeApplication {
                 .await
                 .map_err(|_| reject())?;
             if let Some(model) = selection {
+                if self
+                    .project_manager()
+                    .get_session(id, false)
+                    .await
+                    .map_err(|_| reject())?
+                    .provider_name
+                    .as_deref()
+                    == Some(PROVIDER)
+                {
+                    return Err(reject());
+                }
                 if pinned != ACP_CURRENT_MODEL
                     || !models.iter().any(|m| m == model)
                     || self.runs().agent_run_id(id).is_some()
@@ -134,6 +225,38 @@ impl RuntimeApplication {
         }
         let tags = validate_praxis_tags(&request.tags)?;
 
+        let native = request.tags.get("praxis.nativeCli");
+        let mut model_config = self.route.model_config.clone();
+        if let Some(cli) = native {
+            if cli != "codex" || !self.is_codex_route() {
+                return Err(agent_client_protocol::Error::invalid_params()
+                    .data("Native CLI is not assigned to this workspace"));
+            }
+            if let Some(model) = request.tags.get("praxis.model") {
+                if !crate::local_service::cli_models::valid(model)
+                    || model == "default"
+                    || (model_config.model_name != crate::acp::ACP_CURRENT_MODEL
+                        && &model_config.model_name != model)
+                {
+                    return Err(agent_client_protocol::Error::invalid_params()
+                        .data("Model not allowed by workspace"));
+                }
+                model_config.model_name = model.clone();
+            }
+            if let Some(effort) = request.tags.get("praxis.effort") {
+                if model_config.model_name == crate::acp::ACP_CURRENT_MODEL
+                    || !crate::local_service::cli_models::valid(effort)
+                {
+                    return Err(
+                        agent_client_protocol::Error::invalid_params().data("Invalid Codex effort")
+                    );
+                }
+                model_config
+                    .request_params
+                    .get_or_insert_with(Default::default)
+                    .insert("effort".to_owned(), json!(effort));
+            }
+        }
         let config = Config::global();
         let mode = self.route.mode;
         let session = self
@@ -143,8 +266,12 @@ impl RuntimeApplication {
             .await
             .internal_err_ctx("Failed to create Praxis Session")?;
         let configured = async {
-            let provider = self.route.provider.name().to_string();
-            let model_config = self.route.model_config.clone();
+            let provider = if native.is_some() {
+                PROVIDER
+            } else {
+                self.route.provider.name()
+            }
+            .to_string();
             let extension_data = enabled_extensions_data(
                 &session,
                 selected_builtin_extensions(config, &self.builtin_selection)?,
@@ -244,6 +371,29 @@ impl RuntimeApplication {
             workspace_id: self.local_state.workspace_id().clone(),
             sessions: result,
         })
+    }
+
+    pub(crate) async fn native_binding(
+        &self,
+        id: &str,
+    ) -> Result<serde_json::Value, agent_client_protocol::Error> {
+        let session = self
+            .project_manager()
+            .get_session(id, false)
+            .await
+            .map_err(|_| agent_client_protocol::Error::resource_not_found(Some(id.into())))?;
+        if !self.is_codex_route() || session.provider_name.as_deref() != Some(PROVIDER) {
+            return Err(agent_client_protocol::Error::invalid_params()
+                .data("Session is not bound to native Codex"));
+        }
+        let model = session
+            .model_config
+            .ok_or_else(agent_client_protocol::Error::invalid_params)?;
+        Ok(
+            json!({"workspaceId":self.workspace_id(),"sessionId":session.id,"nativeCli":"codex",
+            "model":(model.model_name!=crate::acp::ACP_CURRENT_MODEL).then_some(model.model_name),
+            "effort":model.request_params.as_ref().and_then(|v|v.get("effort"))}),
+        )
     }
 
     pub(crate) async fn get_praxis_session(
@@ -375,6 +525,34 @@ impl RuntimeApplication {
                 .map_err(|_| invalid())?;
         }
         validate_praxis_content(&request.content)?;
+        let native = if task.provider_name.as_deref() == Some(PROVIDER) {
+            let config = task
+                .model_config
+                .as_ref()
+                .ok_or_else(agent_client_protocol::Error::invalid_params)?;
+            let pinned = &self.route.model_config.model_name;
+            if !self.is_codex_route()
+                || (pinned != crate::acp::ACP_CURRENT_MODEL && pinned != &config.model_name)
+            {
+                return Err(agent_client_protocol::Error::invalid_params()
+                    .data("Native Codex configuration no longer allowed"));
+            }
+            let input = native_input(&request.content)?;
+            Some(Turn {
+                cwd: task.working_dir.clone(),
+                input,
+                model: (config.model_name != crate::acp::ACP_CURRENT_MODEL)
+                    .then(|| config.model_name.clone()),
+                effort: config
+                    .request_params
+                    .as_ref()
+                    .and_then(|p| p.get("effort"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned),
+            })
+        } else {
+            None
+        };
         crate::message_admission::validate_message_id(&request.message_id)
             .invalid_params_err_ctx("Invalid Praxis HTTP message ID")?;
         let admission_message =
@@ -461,6 +639,7 @@ impl RuntimeApplication {
             return Err(error);
         }
         Ok(PreparedPraxisPrompt::Execute(Box::new(PreparedPraxisRun {
+            native,
             accepted,
             message,
             cancel_token,
@@ -519,6 +698,37 @@ impl RuntimeApplication {
             run_id: run_id.clone(),
             cancel_token: cancel_token.clone(),
         };
+        if let Some(turn) = prepared.native {
+            let sink = NativeSink {
+                app: self,
+                session: &session_id,
+                run: &run_id,
+            };
+            let result = self
+                .route
+                .codex
+                .run(&session_id, &run_id, turn, &sink, &cancel_token)
+                .await;
+            let (status, error) = if cancel_token.is_cancelled() {
+                (DurableRunStatus::Cancelled, None)
+            } else if result.is_ok() {
+                (DurableRunStatus::Completed, None)
+            } else {
+                (
+                    DurableRunStatus::Failed,
+                    Some(DurableRunError {
+                        code: "native_codex_failed".into(),
+                        message: "Codex 未完成任务，请检查云端登录和工作区权限".into(),
+                        retryable: false,
+                    }),
+                )
+            };
+            let finished = self
+                .finish_durable_run(&run_id, status, error.as_ref())
+                .await;
+            self.clear_active_run(&session_id, &run_id).await;
+            return finished;
+        }
         if let RuntimeApplicationProvider::NativeModel(provider) = &self.route.provider {
             if let Err(_) = self
                 .services
@@ -786,9 +996,31 @@ impl RuntimeApplication {
             return Err(agent_client_protocol::Error::invalid_params()
                 .data("expectedRunId does not match the Run path"));
         }
+        let native = self
+            .project_manager()
+            .get_session(session_id, false)
+            .await
+            .map_err(|_| agent_client_protocol::Error::invalid_params())?
+            .provider_name
+            .as_deref()
+            == Some(PROVIDER);
         validate_praxis_content(&request.content)?;
         crate::message_admission::validate_message_id(&request.message_id)
             .invalid_params_err_ctx("Invalid Praxis HTTP steer message ID")?;
+        let _guard = self.model_lock(session_id).lock_owned().await;
+        let target = if native {
+            let active = self
+                .route
+                .codex
+                .active_turn(session_id, run_id)
+                .ok_or_else(|| {
+                    agent_client_protocol::Error::invalid_params()
+                        .data("Native Codex turn is inactive")
+                })?;
+            Some((active, native_input(&request.content)?))
+        } else {
+            None
+        };
         let active_run_id = self.require_active_run(session_id, run_id).await?;
         let admission_message =
             crate::message_admission::canonical_praxis_message(&request.content)
@@ -803,7 +1035,7 @@ impl RuntimeApplication {
         if let Some(admission) = &self.message_admission {
             let admission_artifact =
                 required_admission_artifact(request.admission_artifact.as_deref())?;
-            admission
+            let admitted = admission
                 .admit(crate::message_admission::MessageAdmissionRequest {
                     workspace_id: &self.local_state.workspace_id().0,
                     session_id,
@@ -815,8 +1047,12 @@ impl RuntimeApplication {
                     use_kind: crate::message_admission::MessageAdmissionUse::Steer,
                     proposed_run_id: &active_run_id,
                 })
-                .await
-                .map_err(message_admission_http_error)?;
+                .await;
+            crate::runtime_monitoring::global_monitoring().record_dependency(
+                crate::runtime_monitoring::RuntimeDependencyKind::MessageAdmission,
+                admitted.is_ok(),
+            );
+            admitted.map_err(message_admission_http_error)?;
         }
         let message_id = request.message_id.as_str();
         let message = praxis_message(&request.content).with_id(request.message_id.clone());
@@ -832,7 +1068,15 @@ impl RuntimeApplication {
             )
             .await
             .map_err(message_command_http_error)?;
-        if !already_committed && self.services.steer(session_id, message).await.is_err() {
+        if let Some((active, input)) = target {
+            active
+                .steer(message_id, input, already_committed)
+                .await
+                .map_err(|_| {
+                    agent_client_protocol::Error::internal_error()
+                        .data("Native Codex steer unconfirmed")
+                })?;
+        } else if !already_committed && self.services.steer(session_id, message).await.is_err() {
             if let Some(token) = self.runs().agent_cancel_token(session_id) {
                 token.cancel();
             }
@@ -1240,6 +1484,29 @@ fn validate_praxis_tags(
         .collect()
 }
 
+fn native_input(
+    content: &[ConversationContentBlock],
+) -> Result<Vec<serde_json::Value>, agent_client_protocol::Error> {
+    let mut input = Vec::new();
+    for block in content {
+        match block {
+            ConversationContentBlock::Image { mime_type, data } => {
+                input.push(json!({"type":"image","url":format!("data:{mime_type};base64,{data}")}))
+            }
+            _ => {
+                let message = praxis_message(std::slice::from_ref(block));
+                let text = message
+                    .content
+                    .first()
+                    .and_then(|c| c.as_text())
+                    .ok_or_else(agent_client_protocol::Error::invalid_params)?;
+                input.push(json!({"type":"text","text":text,"text_elements":[]}));
+            }
+        }
+    }
+    Ok(input)
+}
+
 fn praxis_message(content: &[ConversationContentBlock]) -> Message {
     let mut message = Message::user();
     for block in content {
@@ -1295,6 +1562,7 @@ mod tests {
 
     fn runtime_application_config(services: &StateMachineServices) -> RuntimeApplicationConfig {
         RuntimeApplicationConfig {
+            codex: Arc::default(),
             workspace_id: services.session_manager.storage().workspace_id().clone(),
             provider: RuntimeApplicationProvider::ExternalAgent("test".to_string()),
             model_config: oi_kit_providers::model::ModelConfig::new("test-model"),
@@ -1556,6 +1824,243 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(chunks, ["first", "last"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn native_cli_turn_preserves_admission_binding_and_durable_events() {
+        use crate::local_service::cli_models::managed_codex::Action;
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().to_path_buf();
+        let services = StateMachineServices::with_config(acp_services_config(
+            Arc::new(SessionManager::new(cwd.clone())),
+            cwd.clone(),
+            true,
+            GoosePlatform::PraxisRuntime,
+        ));
+        let mut route = runtime_application_config(&services);
+        route.provider = RuntimeApplicationProvider::ExternalAgent("codex-acp".into());
+        let admission = Arc::new(RecordingAdmission::default());
+        let app = RuntimeApplication::new(
+            services.clone(),
+            AcpBuiltinSelection::default(),
+            cwd.clone(),
+            route,
+            Some(admission.clone()),
+        );
+        let mut create = CreateConversationSessionRequest {
+            title: Some("native".into()),
+            tags: std::collections::BTreeMap::from([
+                ("praxis.nativeCli".into(), "codex".into()),
+                ("praxis.model".into(), "other".into()),
+                ("praxis.effort".into(), "medium".into()),
+            ]),
+        };
+        assert!(app.create_praxis_session(create.clone()).await.is_err());
+        create
+            .tags
+            .insert("praxis.model".into(), "test-model".into());
+        let session = app.create_praxis_session(create).await.unwrap();
+        let id = &session.session_id.0;
+        let binding = app.native_binding(id).await.unwrap();
+        assert_eq!(binding["nativeCli"], "codex");
+        assert_eq!(binding["effort"], "medium");
+        let mut request = SubmitConversationPromptRequest {
+            message_id: "native-msg-001".into(),
+            admission_artifact: None,
+            content: vec![ConversationContentBlock::Text {
+                text: "say hello".into(),
+            }],
+        };
+        assert!(app
+            .prepare_praxis_prompt(id, request.clone())
+            .await
+            .is_err());
+        assert_eq!(admission.calls.load(Ordering::SeqCst), 0);
+        let thread = Uuid::now_v7();
+        let mut cmd = tokio::process::Command::new("sh");
+        let reply = json!({"thread":{"id":thread.to_string()},"cwd":cwd,"runtimeWorkspaceRoots":[cwd],
+            "model":"test-model","modelProvider":"openai","approvalPolicy":"on-request","approvalsReviewer":"user",
+            "activePermissionProfile":{"id":"praxis-runtime"},"sandbox":{"type":"workspaceWrite","networkAccess":false,"writableRoots":[],"excludeSlashTmp":true,"excludeTmpdirEnvVar":true}});
+        cmd.env("READY", cwd.join("turn-ready")).env("THREAD",thread.to_string()).env("REPLY",reply.to_string()).arg("-c").arg(r#"
+            set -e
+            read -r init
+            echo '{"id":1,"result":{}}'
+            read -r ready
+            read -r account
+            echo '{"id":2,"result":{"account":{"type":"chatgpt"}}}'
+            for n in 3 6 10; do
+                read -r login
+                echo "$login" | grep -q account/read
+                echo '{"id":'$n',"result":{"account":{"type":"chatgpt"}}}'
+                read -r start
+                if test $n = 3; then echo "$start" | grep -q thread/start
+                else echo "$start" | grep -q thread/resume; echo "$start" | grep -q "$THREAD"; fi
+                echo '{"id":'$((n+1))',"result":'$REPLY'}'
+                read -r turn
+                echo "$turn" | grep -q 'say hello'
+                echo "$turn" | grep -q '"effort":"medium"'
+                echo '{"id":'$((n+2))',"result":{"turn":{"id":"turn"}}}'
+                echo '{"id":101,"method":"item/commandExecution/requestApproval","params":{"threadId":"'$THREAD'","turnId":"turn","itemId":"private-denied","command":"private-command"}}'
+                read -r denied
+                echo "$denied" | grep -q '"decision":"decline"'
+                echo '{"method":"item/completed","params":{"threadId":"'$THREAD'","turnId":"turn","item":{"type":"commandExecution","id":"private-denied","status":"completed","exitCode":0}}}'
+                echo '{"id":102,"method":"item/fileChange/requestApproval","params":{"threadId":"other","turnId":"turn","itemId":"private-foreign"}}'
+                read -r denied
+                echo "$denied" | grep -q '"decision":"decline"'
+                for phase in started completed completed; do
+                    echo '{"method":"item/'$phase'","params":{"threadId":"'$THREAD'","turnId":"turn","item":{"id":"private-id","type":"commandExecution","command":"private-argument","status":"completed","exitCode":1,"aggregatedOutput":"private-output"}}}'
+                done
+                echo '{"method":"item/completed","params":{"threadId":"'$THREAD'","turnId":"turn","item":{"id":"private-edit","type":"fileChange","status":"completed","changes":[{"path":"private-file"}]}}}'
+                echo '{"method":"item/agentMessage/delta","params":{"threadId":"other","turnId":"turn","itemId":"x","delta":"wrong"}}'
+                echo '{"method":"item/agentMessage/delta","params":{"threadId":"'$THREAD'","turnId":"turn","itemId":"x","delta":"hello"}}'
+                if test $n = 6; then
+                    touch "$READY"
+                    read -r first
+                    read -r second
+                    echo '{"method":"item/agentMessage/delta","params":{"threadId":"'$THREAD'","turnId":"turn","itemId":"y","delta":"during-read"}}'
+                    for req in "$second" "$first"; do
+                        rid=$(printf '%s' "$req" | sed -n 's/.*"id":"\(read-[a-f0-9-]*\)".*/\1/p')
+                        test -n "$rid"
+                        case "$req" in
+                            *account/read*) echo '{"id":"'$rid'","result":{"account":{"type":"chatgpt","email":"private-email"}}}' ;;
+                            *model/list*) echo '{"id":"'$rid'","result":{"data":[{"model":"test-model","hidden":false}],"nextCursor":null}}' ;;
+                            *) exit 45 ;;
+                        esac
+                    done
+                    read -r steer
+                    echo "$steer" | grep -q turn/steer
+                    echo "$steer" | grep -q '"expectedTurnId":"turn"'
+                    echo "$steer" | grep -q '"clientUserMessageId":"native-steer-001"'
+                    echo "$steer" | grep -q "$THREAD"
+                    echo "$steer" | grep -q 'adjust the task'
+                    rid=$(printf '%s' "$steer" | sed -n 's/.*"id":"\(read-[a-f0-9-]*\)".*/\1/p')
+                    test -n "$rid"
+                    echo '{"id":"'$rid'","result":{"turnId":"turn"}}'
+                    read -r stop
+                    echo "$stop" | grep -q turn/interrupt
+                    echo "$stop" | grep -q '"turnId":"turn"'
+                    echo "$stop" | grep -q "$THREAD"
+                    echo '{"id":9,"result":{}}'
+                    echo '{"method":"turn/completed","params":{"threadId":"'$THREAD'","turn":{"id":"turn","status":"interrupted"}}}'
+                    continue
+                fi
+                echo '{"method":"item/completed","params":{"threadId":"'$THREAD'","turnId":"turn","item":{"id":"x","type":"agentMessage","text":"hello"}}}'
+                echo '{"method":"turn/completed","params":{"threadId":"'$THREAD'","turn":{"id":"turn","status":"completed"}}}'
+            done
+        "#);
+        app.route.codex.auth(cmd, Action::Start {}).await.unwrap();
+        request.admission_artifact = Some("fixture-admission".into());
+        let storage = services.session_manager.storage();
+        for i in 1..=3 {
+            request.message_id = format!("native-message-{i}");
+            let PreparedPraxisPrompt::Execute(prepared) = app
+                .prepare_praxis_prompt(id, request.clone())
+                .await
+                .unwrap()
+            else {
+                panic!("expected new run")
+            };
+            let run = prepared.accepted.run_id.clone();
+            if i == 2 {
+                let stop = async {
+                    while !cwd.join("turn-ready").exists() {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                    let unused = || tokio::process::Command::new("must-not-spawn");
+                    let (auth, models) = tokio::join!(
+                        app.route.codex.auth(unused(), Action::Status),
+                        app.route.codex.models(unused()),
+                    );
+                    let auth = auth.unwrap();
+                    assert_eq!(
+                        auth.state,
+                        praxis_protocol::CodingAgentAuthenticationState::Authenticated
+                    );
+                    assert!(!serde_json::to_string(&auth)
+                        .unwrap()
+                        .contains("private-email"));
+                    assert_eq!(models.unwrap()[0]["id"], "test-model");
+                    let count = sqlx::query_scalar::<_,i64>("SELECT count(*) FROM workspace_events WHERE session_id = ? AND json_extract(event_json,'$.payload.update.body.content[0].text') = 'during-read'")
+                        .bind(id).fetch_one(storage.pool().await.unwrap()).await.unwrap();
+                    assert_eq!(count, 1);
+                    let mut steer = SteerConversationRunRequest {
+                        expected_run_id: run.clone(),
+                        message_id: "native-steer-001".into(),
+                        content: vec![ConversationContentBlock::Text {
+                            text: "adjust the task".into(),
+                        }],
+                        admission_artifact: None,
+                    };
+                    assert!(app
+                        .steer_praxis_run(id, &run.0, steer.clone())
+                        .await
+                        .is_err());
+                    assert!(app.route.codex.active_turn("other", &run.0).is_none());
+                    assert!(app.route.codex.active_turn(id, "old").is_none());
+                    steer.admission_artifact = Some("fixture-admission".into());
+                    for _ in 0..2 {
+                        let accepted = app
+                            .steer_praxis_run(id, &run.0, steer.clone())
+                            .await
+                            .unwrap();
+                        assert_eq!(accepted.run_id, run);
+                    }
+                    app.stop_praxis_run(
+                        &praxis_protocol::CommandId("stop-native-2".into()),
+                        id,
+                        &run.0,
+                        "user",
+                    )
+                    .await
+                    .unwrap();
+                };
+                tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    let (result, ()) = tokio::join!(app.execute_praxis_run(*prepared), stop);
+                    result.unwrap();
+                })
+                .await
+                .unwrap();
+                assert_eq!(
+                    storage.get_run(&run).await.unwrap().unwrap().status,
+                    DurableRunStatus::Cancelled
+                );
+                continue;
+            }
+            app.execute_praxis_run(*prepared).await.unwrap();
+            assert_eq!(
+                storage.get_run(&run).await.unwrap().unwrap().status,
+                DurableRunStatus::Completed
+            );
+            assert_eq!(
+                storage.external_agent_session_binding(id).await.unwrap(),
+                Some((PROVIDER.to_owned(), thread.to_string()))
+            );
+            let chunks=sqlx::query_scalar::<_,String>("SELECT json_extract(event_json,'$.payload.update.body.content[0].text') FROM workspace_events WHERE session_id = ? AND json_extract(event_json, '$.payload.runId') = ? AND json_extract(event_json,'$.payload.update.body.role')='assistant' AND json_extract(event_json,'$.payload.update.body.content[0].type')='text' ORDER BY event_seq")
+                .bind(id).bind(&run.0).fetch_all(storage.pool().await.unwrap()).await.unwrap();
+            assert_eq!(chunks, ["hello"]);
+            let tools = sqlx::query_scalar::<_,String>("SELECT json_extract(event_json,'$.payload.update.body.content[0]') FROM workspace_events WHERE session_id = ? AND json_extract(event_json, '$.payload.runId') = ? AND json_extract(event_json,'$.payload.update.body.content[0].type') IN ('toolRequest','toolResponse') ORDER BY event_seq")
+                .bind(id).bind(&run.0).fetch_all(storage.pool().await.unwrap()).await.unwrap();
+            assert_eq!(tools.len(), 6);
+            let denied: serde_json::Value = serde_json::from_str(&tools[1]).unwrap();
+            assert_eq!(
+                denied["toolResult"]["value"]["structuredContent"]["reason"],
+                "workspace_permission_denied"
+            );
+            for (pair, kind, failed) in [
+                (&tools[..2], "execute", true),
+                (&tools[2..4], "execute", true),
+                (&tools[4..], "edit", false),
+            ] {
+                assert!(!pair.join("").contains("private-"));
+                let start: serde_json::Value = serde_json::from_str(&pair[0]).unwrap();
+                let result: serde_json::Value = serde_json::from_str(&pair[1]).unwrap();
+                assert_eq!(start["_meta"]["goose.acp.kind"], kind);
+                assert_eq!(start["id"], result["id"]);
+                assert_eq!(result["toolResult"]["value"]["isError"], failed);
+            }
+        }
+        assert_eq!(admission.calls.load(Ordering::SeqCst), 5);
     }
 
     #[tokio::test]

@@ -104,6 +104,7 @@ acp-http = ["dep:agent-client-protocol-http", "dep:flate2"]
 workspace = true
 
 [dependencies]
+zip = { version = "9", default-features = false, features = ["deflate"] }
 lru = { workspace = true }
 rmcp = { workspace = true, features = [
     "auth",
@@ -207,6 +208,7 @@ schemars = { workspace = true, features = [
 shellexpand = { workspace = true }
 indexmap = { version = "2.9", default-features = false, features = ["serde", "std"] }
 ignore = { workspace = true }
+similar = "2.7"
 rayon = { workspace = true }
 tree-sitter = { workspace = true, optional = true }
 tree-sitter-go = { workspace = true, optional = true }
@@ -241,6 +243,8 @@ zeroize = "1.8.2"
 git2 = { version = "0.20.3", default-features = false, features = ["vendored-libgit2"] }
 pulldown-cmark = { version = "0.13.6", default-features = false, features = ["html"] }
 flate2 = { version = "1.1.11", optional = true }
+cap-std = "3.4.5"
+trash = "5.4.2"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 winapi = { workspace = true, features = ["accctrl", "aclapi", "fileapi", "handleapi", "jobapi2", "minwinbase", "processthreadsapi", "sddl", "securitybaseapi", "synchapi", "winbase", "winerror"] }
@@ -258,6 +262,9 @@ keyring = { workspace = true, features = ["sync-secret-service"], optional = tru
 
 [target."cfg(unix)".dependencies]
 libc = { version = "0.2.182", default-features = false, features = ["std"] }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
 serial_test = { workspace = true }

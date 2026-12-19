@@ -79,6 +79,7 @@ pub(crate) struct RuntimeMonitoringFacts {
     pub(crate) prepared_providers: u64,
     pub(crate) counts: WorkspaceMonitoringCounts,
     pub(crate) message_admission_configured: bool,
+    pub(crate) admission_probe: Option<bool>,
 }
 
 #[derive(Clone, Copy)]
@@ -277,6 +278,20 @@ impl RuntimeMonitoring {
             ]
         };
 
+        let mut admission_source = "runtime_message_admission";
+        let mut message_admission = message_admission;
+        if let Some(healthy) = facts.admission_probe {
+            let idle = message_admission
+                .observed_at
+                .is_none_or(|at| observed_at.saturating_sub(at) > DEPENDENCY_FRESHNESS_MILLIS);
+            if idle || !healthy {
+                admission_source = "runtime_admission_verifier_probe";
+                message_admission = DependencyRecord {
+                    observed_at: Some(observed_at),
+                    healthy,
+                };
+            }
+        }
         let dependencies = [
             dependency_observation(
                 DEPENDENCY_KEYS[0],
@@ -298,7 +313,7 @@ impl RuntimeMonitoring {
                 DEPENDENCY_KEYS[2],
                 "message_admission",
                 facts.message_admission_configured,
-                "runtime_message_admission",
+                admission_source,
                 message_admission,
                 observed_at,
             ),
